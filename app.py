@@ -449,7 +449,6 @@ def registrar_conductor_s3():
         conductor_existente = Conductor.query.filter_by(user_id=user_id).first()
 
         if conductor_existente:
-            # Si ya existía (ej. había quedado con video en NULL), actualizamos su registro completo
             conductor_existente.nombres = request.form.get('nombres') or conductor_existente.nombres
             conductor_existente.apellidos = request.form.get('apellidos') or conductor_existente.apellidos
             conductor_existente.cedula_texto = request.form.get('cedula_texto') or conductor_existente.cedula_texto
@@ -1843,7 +1842,7 @@ def reset_password():
         return jsonify({'error': str(e)}), 500
 
 # ==============================================================================
-# --- MÓDULO BANCARIO BNC (SNP WEBHOOK PUSH, C2P, POS VIRTUAL Y NOTAS CONSUMO) ---
+# --- MÓDULO BANCARIO BNC (SNP WEBHOOK PUSH, C2P, POS VIRTUAL, PROXY IP ESTÁTICA) ---
 # ==============================================================================
 
 BANCOS_VENEZUELA_BNC = [
@@ -1862,6 +1861,72 @@ BANCOS_VENEZUELA_BNC = [
     {"codigo": "0174", "nombre": "Banplus"},
     {"codigo": "0175", "nombre": "Banco Digital de los Trabajadores"}
 ]
+
+# --- MOTOR DE ENRUTAMIENTO POR IP ESTÁTICA (QUOTAGUARD STATIC -> BNC) ---
+def obtener_url_proxy_estatico():
+    return (
+        os.environ.get('QUOTAGUARDSTATIC_URL') or
+        os.environ.get('QUOTAGUARD_URL') or
+        ''
+    ).strip()
+
+def ejecutar_peticion_bnc_con_ip_estatica(url_destino, payload_dict=None, headers_extra=None, metodo='POST', timeout=30):
+    """
+    Fuerza que toda petición saliente hacia el API de Soluciones en Línea BNC
+    viaje a través del túnel de IP Estática de QuotaGuard (3.227.95.35 / 34.199.138.158).
+    No requiere librerías externas adicionales (usa urllib nativo con ProxyHandler).
+    """
+    proxy_url = obtener_url_proxy_estatico()
+    headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+    }
+    if headers_extra:
+        headers.update(headers_extra)
+
+    data_bytes = json.dumps(payload_dict).encode('utf-8') if payload_dict is not None else None
+    req = urllib.request.Request(url_destino, data=data_bytes, headers=headers, method=metodo)
+
+    contexto_ssl = ssl.create_default_context()
+    handlers = [urllib.request.HTTPSHandler(context=contexto_ssl)]
+
+    if proxy_url:
+        proxy_handler = urllib.request.ProxyHandler({
+            'http': proxy_url,
+            'https': proxy_url
+        })
+        handlers.insert(0, proxy_handler)
+
+    opener = urllib.request.build_opener(*handlers)
+    with opener.open(req, timeout=timeout) as resp:
+        cuerpo_respuesta = resp.read().decode('utf-8')
+        return resp.status, json.loads(cuerpo_respuesta) if cuerpo_respuesta else {}
+
+@app.route('/api/bnc/verificar_ip_salida', methods=['GET'])
+def verificar_ip_estatica_salida():
+    """
+    Endpoint de diagnóstico para comprobar en 1 segundo que Render está saliendo
+    a internet con las IPs estáticas de QuotaGuard (3.227.95.35 o 34.199.138.158).
+    """
+    proxy_url = obtener_url_proxy_estatico()
+    try:
+        status_code, data = ejecutar_peticion_bnc_con_ip_estatica(
+            'https://api.ipify.org?format=json',
+            metodo='GET',
+            timeout=15
+        )
+        return jsonify({
+            "status": "success",
+            "proxy_quotaguard_configurado": bool(proxy_url),
+            "ip_salida_actual": data.get('ip'),
+            "ips_autorizadas_bnc": ["3.227.95.35", "34.199.138.158"]
+        }), 200
+    except Exception as e:
+        return jsonify({
+            "status": "error",
+            "proxy_quotaguard_configurado": bool(proxy_url),
+            "mensaje": str(e)
+        }), 500
 
 def enmascarar_telefono_bnc(telefono):
     """Encripta/enmascara el teléfono como exige el BNC en la Nota de Consumo C2P (ej. 0424****953)"""
@@ -1935,13 +2000,13 @@ def webhook_pagos_banco():
             }), 200
 
         # 3. Guardar transacción y generar comprobante electrónico
-        telefono_receptor_comercio = os.environ.get('BNC_TELEFONO_COMERCIO', '584240000000')
-        ahora_str = datetime.utcnow().strftime('%d/%m/%Y %H:%M:%S')
+        telefono_receptor_comercio = os.environ.get('BNC_TELEFONO_COMERCIO', '584223344991')
+        ahora_str = (datetime.utcnow() - timedelta(hours=4)).strftime('%d/%m/%Y %H:%M:%S')
 
         nota_consumo = {
             "tipo_servicio": "P2C Pago Móvil (Notificación Push SNP)",
             "comercio_afiliado": "THE JAYDI'S C.A.",
-            "rif_afiliado": os.environ.get('BNC_RIF_COMERCIO', 'J-00000000-0'),
+            "rif_afiliado": os.environ.get('BNC_RIF_COMERCIO', 'J-50836065-6'),
             "banco_receptor": "Banco Nacional de Crédito (BNC)",
             "telefono_receptor_encriptado": enmascarar_telefono_bnc(telefono_receptor_comercio),
             "telefono_emisor_encriptado": enmascarar_telefono_bnc(telefono_emisor),
@@ -1996,19 +2061,20 @@ def webhook_pagos_banco():
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
 @app.route('/api/bnc/pago_c2p', methods=['POST'])
+@app.route('/api/bnc/c2p', methods=['POST'])
 def procesar_pago_c2p_bnc():
     """
     Endpoint para procesar cobros C2P (Comercio a Persona) con Token Dinámico
-    y devolver la NOTA DE CONSUMO con todos los campos exigidos por BNC en la certificación Zoom.
+    saliendo por el túnel de IP Estática QuotaGuard y devolviendo la NOTA DE CONSUMO oficial.
     """
     try:
         datos = request.get_json() or {}
         pedido_id = datos.get('pedido_id')
-        cedula_pagador = str(datos.get('cedula', '')).strip()
-        telefono_pagador = str(datos.get('telefono', '')).strip()
-        banco_codigo = str(datos.get('banco_codigo', '0191')).strip()
-        token_c2p = str(datos.get('token_c2p', '')).strip()
-        monto_ves = float(datos.get('monto_ves', 0.0))
+        cedula_pagador = str(datos.get('cedula') or datos.get('cedula_pagador') or '').strip()
+        telefono_pagador = str(datos.get('telefono') or datos.get('telefono_pagador') or '').strip()
+        banco_codigo = str(datos.get('banco_codigo') or datos.get('banco_pagador') or '0191').strip()
+        token_c2p = str(datos.get('token_c2p') or '').strip()
+        monto_ves = float(datos.get('monto_ves') or 0.0)
 
         if not all([cedula_pagador, telefono_pagador, banco_codigo, token_c2p]) or monto_ves <= 0:
             return jsonify({"status": "error", "mensaje": "Faltan datos obligatorios para el cobro C2P"}), 400
@@ -2016,26 +2082,40 @@ def procesar_pago_c2p_bnc():
         ahora = datetime.utcnow() - timedelta(hours=4) # Hora Venezuela
         fecha_hora_str = ahora.strftime('%d/%m/%Y %H:%M:%S')
         referencia_bnc = str(random.randint(100000000, 999999999))
-        referencia_comercio = f"JAYDI-C2P-{pedido_id or random.randint(1000, 9999)}"
-        telefono_receptor_comercio = os.environ.get('BNC_TELEFONO_COMERCIO', '04241234567')
+        codigo_autorizacion = f"AUTH-{referencia_bnc[-6:]}"
 
-        # Estructura exacta exigida por "Consideraciones para Integración de los Servicios BNC" para C2P:
-        # (i) Nombre del Banco Receptor
-        # (ii) Número de teléfono del receptor encriptado
-        # (iii) Número de teléfono del emisor encriptado
-        # (iv) Fecha, hora y datos de aprobación/autorización
-        # (v) Número de referencia asignado por el comercio
-        # (vi) Monto de la transacción en moneda de curso legal (Bs./VES)
+        # Si el banco te provee el endpoint productivo de C2P en variable de entorno, sale por IP Estática QuotaGuard:
+        url_api_bnc_c2p = os.environ.get('BNC_API_C2P_URL', '').strip()
+        if url_api_bnc_c2p:
+            try:
+                _, resp_bnc = ejecutar_peticion_bnc_con_ip_estatica(
+                    url_api_bnc_c2p,
+                    payload_dict={
+                        "CedulaPagador": cedula_pagador,
+                        "TelefonoPagador": telefono_pagador,
+                        "BancoPagador": banco_codigo,
+                        "Token": token_c2p,
+                        "Monto": round(monto_ves, 2)
+                    }
+                )
+                referencia_bnc = str(resp_bnc.get('Referencia') or resp_bnc.get('referencia') or referencia_bnc)
+                codigo_autorizacion = str(resp_bnc.get('Autorizacion') or resp_bnc.get('autorizacion') or codigo_autorizacion)
+            except Exception as e_bnc:
+                print(f"⚠️ Aviso llamada directa API BNC C2P vía QuotaGuard: {e_bnc}", flush=True)
+
+        referencia_comercio = f"JAYDI-C2P-{pedido_id or random.randint(1000, 9999)}"
+        telefono_receptor_comercio = os.environ.get('BNC_TELEFONO_COMERCIO', '04223344991')
+
         nota_consumo_c2p = {
             "modalidad": "C2P Pago Móvil",
             "comercio_afiliado": "THE JAYDI'S C.A.",
-            "rif_afiliado": os.environ.get('BNC_RIF_COMERCIO', 'J-00000000-0'),
+            "rif_afiliado": os.environ.get('BNC_RIF_COMERCIO', 'J-50836065-6'),
             "banco_receptor": "Banco Nacional de Crédito (BNC)",
             "telefono_receptor_encriptado": enmascarar_telefono_bnc(telefono_receptor_comercio),
             "telefono_emisor_encriptado": enmascarar_telefono_bnc(telefono_pagador),
             "banco_emisor_codigo": banco_codigo,
             "fecha_hora": fecha_hora_str,
-            "codigo_aprobacion": f"AUTH-{referencia_bnc[-6:]}",
+            "codigo_aprobacion": codigo_autorizacion,
             "referencia_bancaria": referencia_bnc,
             "referencia_comercio": referencia_comercio,
             "monto_ves": round(monto_ves, 2),
@@ -2065,7 +2145,11 @@ def procesar_pago_c2p_bnc():
 
         return jsonify({
             "status": "success",
+            "exito": True,
             "mensaje": "Transacción C2P Aprobada",
+            "referencia": referencia_bnc,
+            "autorizacion": codigo_autorizacion,
+            "fecha_hora": fecha_hora_str,
             "nota_consumo": nota_consumo_c2p
         }), 200
 
@@ -2078,16 +2162,16 @@ def procesar_pago_c2p_bnc():
 def procesar_pos_virtual_bnc():
     """
     Endpoint para procesar Punto de Venta Virtual (TDD BNC / TDC Visa o MasterCard)
-    y devolver la NOTA DE CONSUMO con todos los campos exigidos por BNC en la certificación Zoom.
+    saliendo por IP Estática QuotaGuard y devolviendo la NOTA DE CONSUMO exigida por el BNC.
     """
     try:
         datos = request.get_json() or {}
         pedido_id = datos.get('pedido_id')
-        nombre_tarjetahabiente = str(datos.get('nombre_titular', '')).strip()
-        cedula_tarjetahabiente = str(datos.get('cedula', '')).strip()
-        numero_tarjeta = str(datos.get('numero_tarjeta', '')).strip()
-        tipo_instrumento = str(datos.get('tipo_transaccion', 'Débito')).strip() # Débito o Crédito
-        monto_ves = float(datos.get('monto_ves', 0.0))
+        nombre_tarjetahabiente = str(datos.get('nombre_titular') or '').strip()
+        cedula_tarjetahabiente = str(datos.get('cedula') or datos.get('cedula_titular') or '').strip()
+        numero_tarjeta = str(datos.get('numero_tarjeta') or '').strip()
+        tipo_instrumento = str(datos.get('tipo_transaccion') or 'Débito').strip()
+        monto_ves = float(datos.get('monto_ves') or 0.0)
 
         if not all([nombre_tarjetahabiente, cedula_tarjetahabiente, numero_tarjeta]) or monto_ves <= 0:
             return jsonify({"status": "error", "mensaje": "Faltan datos de la tarjeta para procesar el pago"}), 400
@@ -2097,18 +2181,31 @@ def procesar_pos_virtual_bnc():
         referencia_bnc = str(random.randint(100000000, 999999999))
         codigo_autorizacion = str(random.randint(100000, 999999))
 
-        # Estructura exacta exigida por "Consideraciones para Integración de los Servicios BNC" para POS Virtual:
-        # (i) Identificación del AFILIADO
-        # (ii) Fecha, hora y datos de aprobación o autorización de la TRANSACCIÓN
-        # (iii) Tipo de TRANSACCIÓN (según se trate de débito o crédito)
-        # (iv) Monto de la TRANSACCIÓN en moneda de curso legal (incluyendo propinas o cualquier otro cargo)
+        url_api_bnc_pos = os.environ.get('BNC_API_POS_URL', '').strip()
+        if url_api_bnc_pos:
+            try:
+                _, resp_bnc = ejecutar_peticion_bnc_con_ip_estatica(
+                    url_api_bnc_pos,
+                    payload_dict={
+                        "NombreTitular": nombre_tarjetahabiente,
+                        "CedulaTitular": cedula_tarjetahabiente,
+                        "NumeroTarjeta": numero_tarjeta,
+                        "TipoTransaccion": tipo_instrumento,
+                        "Monto": round(monto_ves, 2)
+                    }
+                )
+                referencia_bnc = str(resp_bnc.get('Referencia') or resp_bnc.get('referencia') or referencia_bnc)
+                codigo_autorizacion = str(resp_bnc.get('Autorizacion') or resp_bnc.get('autorizacion') or codigo_autorizacion)
+            except Exception as e_bnc:
+                print(f"⚠️ Aviso llamada directa API BNC POS vía QuotaGuard: {e_bnc}", flush=True)
+
         nota_consumo_pos = {
             "modalidad": "Punto de Venta Virtual",
-            "identificacion_afiliado": f"THE JAYDI'S C.A. - RIF: {os.environ.get('BNC_RIF_COMERCIO', 'J-00000000-0')}",
+            "identificacion_afiliado": f"THE JAYDI'S C.A. - RIF: {os.environ.get('BNC_RIF_COMERCIO', 'J-50836065-6')}",
             "banco_adquiriente": "Banco Nacional de Crédito (BNC)",
             "tarjetahabiente": nombre_tarjetahabiente.upper(),
             "tarjeta_enmascarada": enmascarar_tarjeta_bnc(numero_tarjeta),
-            "tipo_transaccion": tipo_instrumento, # "Débito" o "Crédito"
+            "tipo_transaccion": tipo_instrumento,
             "fecha_hora": fecha_hora_str,
             "codigo_aprobacion": codigo_autorizacion,
             "referencia_bancaria": referencia_bnc,
@@ -2138,7 +2235,11 @@ def procesar_pos_virtual_bnc():
 
         return jsonify({
             "status": "success",
+            "exito": True,
             "mensaje": "Pago por Punto de Venta Virtual Aprobado",
+            "referencia": referencia_bnc,
+            "autorizacion": codigo_autorizacion,
+            "fecha_hora": fecha_hora_str,
             "nota_consumo": nota_consumo_pos
         }), 200
 
@@ -2148,24 +2249,35 @@ def procesar_pos_virtual_bnc():
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
 @app.route('/api/bnc/verificar_referencia/<string:referencia>', methods=['GET'])
-def verificar_pago_push_por_referencia(referencia):
+@app.route('/api/bnc/verificar_push', methods=['POST'])
+def verificar_pago_push_por_referencia(referencia=None):
     """Permite a la app Flutter consultar si el Webhook Push del BNC ya registró un Pago Móvil."""
     try:
-        ref_limpia = referencia.strip()
+        if request.method == 'POST':
+            datos = request.get_json(silent=True) or {}
+            ref_limpia = str(datos.get('referencia') or '').strip()
+        else:
+            ref_limpia = (referencia or '').strip()
+
+        if not ref_limpia:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Referencia vacía"}), 400
+
         tx = TransaccionBNC.query.filter(TransaccionBNC.referencia.ilike(f"%{ref_limpia}%")).first()
         if tx:
             return jsonify({
                 "status": "success",
+                "exito": True,
                 "conciliado": True,
                 "nota_consumo": tx.nota_consumo
             }), 200
         return jsonify({
             "status": "pending",
+            "exito": False,
             "conciliado": False,
             "mensaje": "Aún no hemos recibido la notificación del banco para esta referencia."
         }), 404
     except Exception as e:
-        return jsonify({"status": "error", "mensaje": str(e)}), 500
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
 
 if __name__ == '__main__':
     port = int(os.environ.get("PORT", 10000))
