@@ -1,4 +1,6 @@
 import os
+import re
+import hmac
 import json
 import ssl
 import urllib.request
@@ -16,6 +18,7 @@ from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
 from datetime import datetime, timedelta
 from sqlalchemy import text, or_
+from sqlalchemy.exc import IntegrityError
 from werkzeug.utils import secure_filename
 
 # --- IMPORTAR SOCKET.IO ---
@@ -31,20 +34,23 @@ CORS(app)
 # --- INICIALIZAR SOCKET.IO ---
 socketio = SocketIO(app, cors_allowed_origins="*")
 
-# --- CONFIGURACIÓN DE LA BASE DE DATOS (NEON) ---
-DATABASE_URL = os.environ.get('DATABASE_URL', '')
+# --- CONFIGURACIÓN DE LA BASE DE DATOS (NEON / FALLBACK LOCAL) ---
+DATABASE_URL = os.environ.get('DATABASE_URL', '').strip()
 
-if DATABASE_URL.startswith("postgres://"):
+if not DATABASE_URL:
+    DATABASE_URL = 'sqlite:///jaydi_local.db'
+elif DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
 app.config['SQLALCHEMY_DATABASE_URI'] = DATABASE_URL
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
 # LA VACUNA ANTI-DESCONEXIÓN PARA EXPRESS Y DELIVERY
-app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
-    "pool_pre_ping": True,  
-    "pool_recycle": 300,    
-}
+if DATABASE_URL.startswith("postgresql://"):
+    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
+        "pool_pre_ping": True,
+        "pool_recycle": 300,
+    }
 
 db = SQLAlchemy(app)
 
@@ -89,7 +95,8 @@ def upload_document_to_s3(file_obj, filename):
         return None
 
 def get_presigned_url(object_key, expiration=3600):
-    if not object_key: return None
+    if not object_key:
+        return None
     try:
         url = s3_client.generate_presigned_url(
             'get_object',
@@ -104,19 +111,19 @@ def get_presigned_url(object_key, expiration=3600):
 # --- MODELOS DE DATOS ---
 
 class Usuario(db.Model):
-    __tablename__ = 'usuario' 
+    __tablename__ = 'usuario'
     id = db.Column(db.Integer, primary_key=True)
     nombre = db.Column(db.String(100), nullable=False)
-    apellido = db.Column(db.String(100)) 
-    telefono = db.Column(db.String(20))   
+    apellido = db.Column(db.String(100))
+    telefono = db.Column(db.String(20))
     email = db.Column(db.String(120), unique=True, nullable=False)
-    password = db.Column(db.String(255), nullable=False) 
+    password = db.Column(db.String(255), nullable=False)
     sexo = db.Column(db.String(50), default='Prefiero no decir')
-    rol = db.Column(db.String(20), default='cliente') 
+    rol = db.Column(db.String(20), default='cliente')
     verificado = db.Column(db.Boolean, default=False)
     saldo = db.Column(db.Float, default=0.0)
-    foto_perfil = db.Column(db.Text, nullable=True) 
-    vehiculo = db.Column(db.String(50), nullable=True) 
+    foto_perfil = db.Column(db.Text, nullable=True)
+    vehiculo = db.Column(db.String(50), nullable=True)
     placa = db.Column(db.String(20), nullable=True)
     viajes_completados = db.Column(db.Integer, default=0)
     latitud = db.Column(db.Float, nullable=True)
@@ -140,12 +147,12 @@ class Conductor(db.Model):
     seguro_key = db.Column(db.String(255), nullable=False)
     carnet_circulacion_key = db.Column(db.String(255), nullable=False)
     video_vehiculo_key = db.Column(db.String(255), nullable=True)
-    estado = db.Column(db.String(20), default='pending') 
-    
+    estado = db.Column(db.String(20), default='pending')
+
     banco_pago = db.Column(db.String(100), nullable=True)
     cedula_pago = db.Column(db.String(50), nullable=True)
     telefono_pago = db.Column(db.String(50), nullable=True)
-    
+
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
 class Comercio(db.Model):
@@ -164,7 +171,7 @@ class Producto(db.Model):
     descripcion = db.Column(db.Text)
     precio = db.Column(db.Float, nullable=False)
     stock = db.Column(db.Integer, default=0)
-    imagen_url = db.Column(db.String(500)) 
+    imagen_url = db.Column(db.String(500))
     comercio_id = db.Column(db.Integer, db.ForeignKey('comercio.id'), nullable=False)
 
 class Pedido(db.Model):
@@ -180,7 +187,7 @@ class Pedido(db.Model):
     longitud_actual = db.Column(db.Float, nullable=True)
     latitud_destino = db.Column(db.Float, nullable=True)
     longitud_destino = db.Column(db.Float, nullable=True)
-    datos_pago = db.Column(db.JSON, nullable=True) 
+    datos_pago = db.Column(db.JSON, nullable=True)
     razon_cancelacion = db.Column(db.Text, nullable=True)
     calificacion_conductor = db.Column(db.Integer, nullable=True)
     resena_conductor = db.Column(db.Text, nullable=True)
@@ -192,7 +199,7 @@ class Mensaje(db.Model):
     __tablename__ = 'mensajes'
     id = db.Column(db.Integer, primary_key=True)
     pedido_id = db.Column(db.Integer, db.ForeignKey('pedidos.id'), nullable=False)
-    remitente_tipo = db.Column(db.String(20), nullable=False) 
+    remitente_tipo = db.Column(db.String(20), nullable=False)
     texto = db.Column(db.Text, nullable=False)
     fecha = db.Column(db.DateTime, default=datetime.utcnow)
 
@@ -208,15 +215,16 @@ class CodigoOTP(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     email = db.Column(db.String(120), nullable=False)
     codigo = db.Column(db.String(6), nullable=False)
-    proposito = db.Column(db.String(50), nullable=False) 
+    proposito = db.Column(db.String(50), nullable=False)
     fecha_expiracion = db.Column(db.DateTime, nullable=False)
 
-# --- MODELO BNC PARA CONCILIACIÓN E IDEMPOTENCIA (EVITAR DUPLICADOS) ---
+# --- MODELO BNC PARA CONCILIACIÓN E IDEMPOTENCIA (EVITAR DUPLICADOS Y SEPARAR DEV/PROD) ---
 class TransaccionBNC(db.Model):
     __tablename__ = 'transacciones_bnc'
     id = db.Column(db.Integer, primary_key=True)
     referencia = db.Column(db.String(100), unique=True, nullable=False)
-    tipo_operacion = db.Column(db.String(50), default='SNP_P2C') # SNP_P2C, C2P, POS_VIRTUAL
+    ambiente = db.Column(db.String(10), default='PROD', nullable=False)  # 'DEV' o 'PROD'
+    tipo_operacion = db.Column(db.String(50), default='SNP_P2C')         # SNP_P2C, C2P, POS_VIRTUAL
     monto = db.Column(db.Float, nullable=False)
     moneda = db.Column(db.String(10), default='VES')
     telefono_emisor = db.Column(db.String(50), nullable=True)
@@ -252,12 +260,14 @@ def sincronizar_columnas_bd():
         "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS telefono_pago VARCHAR(50);",
         "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS video_vehiculo_key VARCHAR(255);",
         "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS anio_vehiculo INTEGER;",
+        "ALTER TABLE transacciones_bnc ADD COLUMN IF NOT EXISTS ambiente VARCHAR(10) DEFAULT 'PROD';",
         "ALTER TABLE transacciones_bnc ADD COLUMN IF NOT EXISTS tipo_operacion VARCHAR(50) DEFAULT 'SNP_P2C';",
         "ALTER TABLE transacciones_bnc ADD COLUMN IF NOT EXISTS moneda VARCHAR(10) DEFAULT 'VES';",
         "ALTER TABLE transacciones_bnc ADD COLUMN IF NOT EXISTS telefono_emisor VARCHAR(50);",
         "ALTER TABLE transacciones_bnc ADD COLUMN IF NOT EXISTS banco_emisor VARCHAR(50);",
         "ALTER TABLE transacciones_bnc ADD COLUMN IF NOT EXISTS pedido_id INTEGER;",
         "ALTER TABLE transacciones_bnc ADD COLUMN IF NOT EXISTS nota_consumo JSON;",
+        "UPDATE transacciones_bnc SET ambiente = 'PROD' WHERE ambiente IS NULL;",
         "DELETE FROM mensajes WHERE pedido_id IN (SELECT id FROM pedidos WHERE direccion_entrega ILIKE '%Dirección no registrada%' OR direccion_entrega ILIKE '%Direccion no registrada%');",
         "DELETE FROM pedidos WHERE direccion_entrega ILIKE '%Dirección no registrada%' OR direccion_entrega ILIKE '%Direccion no registrada%';"
     ]
@@ -271,7 +281,7 @@ def sincronizar_columnas_bd():
 with app.app_context():
     db.create_all()
     sincronizar_columnas_bd()
-    print("¡Base de Datos de Neon Sincronizada, Limpia de Ejemplos y Lista con Módulo BNC!", flush=True)
+    print("¡Base de Datos Sincronizada, Limpia y Lista con Módulo BNC (DEV + PROD)!", flush=True)
 
 # --- MOTOR DE ENVÍO DE CORREOS MULTICANAL ---
 def enviar_correo_otp(destinatario, codigo, proposito):
@@ -406,20 +416,19 @@ def handle_send_message(data):
 def registrar_conductor_s3():
     try:
         user_id_raw = request.form.get('user_id')
-        
+
         if not user_id_raw:
             return jsonify({"status": "error", "mensaje": "Falta el ID de usuario"}), 400
-            
+
         try:
             user_id = int(user_id_raw)
         except ValueError:
             return jsonify({"status": "error", "mensaje": "El formato del ID de usuario es inválido"}), 400
-        
+
         usuario = Usuario.query.get(user_id)
         if not usuario:
             return jsonify({"status": "error", "mensaje": "Usuario principal no encontrado"}), 404
 
-        # Subida de documentos e imágenes base
         archivos_requeridos = ['cert_medico', 'licencia', 'cedula_img', 'seguro', 'carnet_circulacion']
         for doc in archivos_requeridos:
             if doc not in request.files or request.files[doc].filename == '':
@@ -433,16 +442,14 @@ def registrar_conductor_s3():
                 return jsonify({"status": "error", "mensaje": f"Error subiendo {doc} a la nube AWS S3"}), 500
             keys[doc] = s3_key
 
-        # Subida obligatoria del Video del Vehículo
         video_obj = request.files.get('video_vehiculo') or request.files.get('videoVehiculo')
         if not video_obj or video_obj.filename == '':
             return jsonify({"status": "error", "mensaje": "Falta el video de inspección del vehículo"}), 400
-        
+
         video_s3_key = upload_document_to_s3(video_obj, video_obj.filename)
         if not video_s3_key:
             return jsonify({"status": "error", "mensaje": "Error subiendo el video a AWS S3"}), 500
 
-        # Captura del Año del Vehículo
         anio_vehiculo_raw = request.form.get('anio_vehiculo') or request.form.get('anioVehiculo')
         anio_vehiculo = int(anio_vehiculo_raw) if (anio_vehiculo_raw and str(anio_vehiculo_raw).isdigit()) else None
 
@@ -480,9 +487,9 @@ def registrar_conductor_s3():
                 estado='pending'
             )
             db.session.add(nuevo_conductor)
-        
-        usuario.rol = 'repartidor_s3' 
-        
+
+        usuario.rol = 'repartidor_s3'
+
         db.session.commit()
         return jsonify({"status": "success", "mensaje": "Solicitud de conductor enviada y documentos/video seguros en S3"}), 201
 
@@ -497,26 +504,26 @@ def guardar_datos_pago_conductor():
         datos = request.get_json()
         if not datos:
             return jsonify({"status": "error", "mensaje": "Sin datos JSON"}), 400
-            
+
         user_id = datos.get('user_id')
         banco = datos.get('banco')
         cedula = datos.get('cedula')
         telefono = datos.get('telefono')
-        
+
         if not all([user_id, banco, cedula, telefono]):
             return jsonify({"status": "error", "mensaje": "Faltan datos bancarios"}), 400
-            
+
         conductor = Conductor.query.filter_by(user_id=user_id).first()
         if not conductor:
             return jsonify({"status": "error", "mensaje": "Conductor no encontrado"}), 404
-            
+
         conductor.banco_pago = banco
         conductor.cedula_pago = cedula
         conductor.telefono_pago = telefono
         db.session.commit()
-        
+
         return jsonify({"status": "success", "mensaje": "Datos de pago actualizados en Neon"}), 200
-        
+
     except Exception as e:
         db.session.rollback()
         print("ERROR EN DATOS PAGO CONDUCTOR:\n", traceback.format_exc(), flush=True)
@@ -528,7 +535,7 @@ def obtener_datos_pago_conductor(user_id):
         conductor = Conductor.query.filter_by(user_id=user_id).first()
         if not conductor:
             return jsonify({"status": "error", "mensaje": "Conductor no encontrado"}), 404
-        
+
         return jsonify({
             "status": "success",
             "banco": conductor.banco_pago or "",
@@ -544,12 +551,12 @@ def obtener_datos_pago_conductor(user_id):
 @app.route('/api/admin/conductores', methods=['GET'])
 def obtener_todos_conductores():
     try:
-        estado = request.args.get('estado') 
+        estado = request.args.get('estado')
         if estado:
             conductores = Conductor.query.filter_by(estado=estado).all()
         else:
             conductores = Conductor.query.all()
-        
+
         resultado = []
         for c in conductores:
             u = Usuario.query.get(c.user_id)
@@ -584,13 +591,14 @@ def obtener_todos_conductores():
 def aprobar_conductor_s3(conductor_id):
     try:
         conductor = Conductor.query.get(conductor_id)
-        if not conductor: return jsonify({"error": "Conductor no encontrado"}), 404
-        
+        if not conductor:
+            return jsonify({"error": "Conductor no encontrado"}), 404
+
         conductor.estado = 'approved'
         usuario = Usuario.query.get(conductor.user_id)
         if usuario:
             usuario.verificado = True
-        
+
         db.session.commit()
         return jsonify({"status": "success", "mensaje": "Conductor aprobado para recibir carreras"}), 200
     except Exception as e:
@@ -601,13 +609,14 @@ def aprobar_conductor_s3(conductor_id):
 def suspender_conductor(conductor_id):
     try:
         conductor = Conductor.query.get(conductor_id)
-        if not conductor: return jsonify({"error": "Conductor no encontrado"}), 404
-        
+        if not conductor:
+            return jsonify({"error": "Conductor no encontrado"}), 404
+
         conductor.estado = 'suspended'
         usuario = Usuario.query.get(conductor.user_id)
         if usuario:
             usuario.verificado = False
-        
+
         db.session.commit()
         return jsonify({"status": "success", "mensaje": "Conductor suspendido correctamente"}), 200
     except Exception as e:
@@ -619,11 +628,11 @@ def obtener_chats_conductor(user_id):
     try:
         pedidos = Pedido.query.filter_by(repartidor_id=user_id).order_by(Pedido.fecha_creacion.desc()).all()
         historial_completo = []
-        
+
         for p in pedidos:
             mensajes = Mensaje.query.filter_by(pedido_id=p.id).order_by(Mensaje.fecha.asc()).all()
             cli = Usuario.query.get(p.id_usuario)
-            
+
             historial_completo.append({
                 "pedido_id": p.id,
                 "fecha": p.fecha_creacion.strftime('%Y-%m-%d %H:%M') if p.fecha_creacion else "Desconocida",
@@ -644,7 +653,7 @@ def obtener_chats_conductor(user_id):
                     "hora": m.fecha.strftime('%H:%M:%S')
                 } for m in mensajes]
             })
-            
+
         return jsonify(historial_completo), 200
     except Exception as e:
         return jsonify({"status": "error", "mensaje": str(e)}), 500
@@ -655,7 +664,7 @@ def obtener_chats_conductor(user_id):
 def index():
     return jsonify({
         "status": "online",
-        "mensaje": "Servidor Único Jaydi (Express + Delivery + Rides + BNC) funcionando 24/7"
+        "mensaje": "Servidor Único Jaydi (Express + Delivery + Rides + BNC SNP DEV/PROD) funcionando 24/7"
     })
 
 @app.route('/uploads/documentos/user_<int:user_id>/<filename>')
@@ -669,7 +678,7 @@ def ver_imagen_producto(filename):
 
 @app.route('/admin')
 def admin_page():
-    return render_template('admin.html') 
+    return render_template('admin.html')
 
 @app.route('/actualizar_bd_perfil')
 def actualizar_bd_perfil():
@@ -683,22 +692,22 @@ def actualizar_bd_perfil():
 # --- LÓGICA DE REGISTRO Y LOGIN ---
 
 @app.route('/registrar', methods=['POST'])
-@app.route('/registro', methods=['POST']) 
+@app.route('/registro', methods=['POST'])
 def registrar():
     try:
         datos = request.get_json()
         if not datos:
             return jsonify({"status": "error", "mensaje": "Datos JSON no recibidos", "error": "No JSON payload"}), 400
-            
+
         email = datos.get('email', '').strip().lower()
         if not email:
             return jsonify({"status": "error", "mensaje": "El correo es obligatorio"}), 400
 
         if Usuario.query.filter_by(email=email).first():
             return jsonify({"status": "error", "mensaje": "Este correo ya está registrado", "error": "El email ya existe"}), 400
-        
+
         nuevo_rol = datos.get('rol', 'cliente')
-        sexo_ingresado = datos.get('sexo', 'Prefiero no decir') 
+        sexo_ingresado = datos.get('sexo', 'Prefiero no decir')
 
         nuevo_usuario = Usuario(
             nombre=datos.get('nombre'),
@@ -712,11 +721,11 @@ def registrar():
         )
         db.session.add(nuevo_usuario)
         db.session.commit()
-        
+
         user_data = {
-            "id": str(nuevo_usuario.id), 
-            "nombre": nuevo_usuario.nombre, 
-            "apellido": nuevo_usuario.apellido, 
+            "id": str(nuevo_usuario.id),
+            "nombre": nuevo_usuario.nombre,
+            "apellido": nuevo_usuario.apellido,
             "email": nuevo_usuario.email,
             "sexo": nuevo_usuario.sexo,
             "status": "pendiente",
@@ -735,20 +744,20 @@ def login():
         datos = request.get_json()
         if not datos:
             return jsonify({"status": "error", "mensaje": "Datos JSON vacíos"}), 400
-            
+
         email = datos.get('email', '').strip().lower()
         usuario = Usuario.query.filter_by(email=email).first()
-        
+
         if usuario and check_password_hash(usuario.password, datos.get('password', '')):
             usuario.ultima_conexion = datetime.utcnow()
             db.session.commit()
-            
+
             user_data = {
-                "id": str(usuario.id), 
-                "nombre": usuario.nombre, 
+                "id": str(usuario.id),
+                "nombre": usuario.nombre,
                 "apellido": usuario.apellido or "",
-                "email": usuario.email, 
-                "sexo": usuario.sexo or "Prefiero no decir", 
+                "email": usuario.email,
+                "sexo": usuario.sexo or "Prefiero no decir",
                 "rol": usuario.rol,
                 "status": "aprobado" if usuario.verificado else "pendiente",
                 "es_verificado": usuario.verificado
@@ -780,14 +789,14 @@ def gestionar_perfil(user_id):
                 "nombre": usuario.nombre,
                 "apellido": usuario.apellido or "",
                 "email": usuario.email,
-                "sexo": usuario.sexo or "Prefiero no decir", 
+                "sexo": usuario.sexo or "Prefiero no decir",
                 "telefono": usuario.telefono or "",
                 "foto_perfil": usuario.foto_perfil or "",
                 "vehiculo": usuario.vehiculo or "",
                 "placa": usuario.placa or "",
                 "viajes_completados": usuario.viajes_completados or 0,
                 "saldo": usuario.saldo or 0.0,
-                "latitud": usuario.latitud or 10.3445, 
+                "latitud": usuario.latitud or 10.3445,
                 "longitud": usuario.longitud or -67.0432,
                 "status": "aprobado" if usuario.verificado else "pendiente",
                 "es_verificado": usuario.verificado
@@ -822,7 +831,7 @@ def gestionar_perfil(user_id):
 def subir_documento():
     if 'file' not in request.files:
         return jsonify({"error": "No hay archivo"}), 400
-    
+
     file = request.files['file']
     user_id = request.form.get('user_id')
     tipo = request.form.get('tipo', 'documento')
@@ -843,7 +852,7 @@ def subir_documento():
         else:
             nuevo_doc = DocumentoRepartidor(user_id=user_id, tipo_documento=tipo, ruta_archivo_servidor=ruta_publica)
             db.session.add(nuevo_doc)
-            
+
         db.session.commit()
         return jsonify({"status": "success", "message": f"{tipo} guardado"}), 200
     except Exception as e:
@@ -858,7 +867,7 @@ def obtener_productos():
     try:
         productos = Producto.query.all()
         return jsonify([{
-            "id": p.id, "nombre": p.nombre, "precio": p.precio, 
+            "id": p.id, "nombre": p.nombre, "precio": p.precio,
             "imagen": p.imagen_url, "comercio": p.comercio.nombre if p.comercio else "Jaydi"
         } for p in productos]), 200
     except Exception as e:
@@ -870,7 +879,7 @@ def admin_subir_producto():
     try:
         if 'imagen' not in request.files:
             return jsonify({"status": "error", "mensaje": "No se incluyó el archivo de imagen"}), 400
-        
+
         file = request.files['imagen']
         if file.filename == '':
             return jsonify({"status": "error", "mensaje": "Nombre de archivo de imagen vacío"}), 400
@@ -899,9 +908,9 @@ def admin_subir_producto():
             primer_comercio = Comercio.query.first()
             if not primer_comercio:
                 nuevo_comercio = Comercio(
-                    nombre="Tienda Principal Jaydi", 
-                    rif="J-00000000-0", 
-                    direccion="Sede Central Los Teques", 
+                    nombre="Tienda Principal Jaydi",
+                    rif="J-00000000-0",
+                    direccion="Sede Central Los Teques",
                     categoria="General"
                 )
                 db.session.add(nuevo_comercio)
@@ -913,7 +922,7 @@ def admin_subir_producto():
         extension = file.filename.rsplit('.', 1)[1].lower() if '.' in file.filename else 'jpg'
         timestamp_unico = int(datetime.utcnow().timestamp())
         nombre_seguro_archivo = secure_filename(f"prod_{timestamp_unico}_{random.randint(100, 999)}.{extension}")
-        
+
         ruta_guardado_fisico = os.path.join(UPLOAD_FOLDER_PRODUCTOS, nombre_seguro_archivo)
         file.save(ruta_guardado_fisico)
 
@@ -951,7 +960,7 @@ def admin_subir_producto():
 def finalizar_pedido():
     try:
         datos = request.get_json()
-        
+
         if not datos or isinstance(datos, list):
             return jsonify({"mensaje": "Error: Cuerpo de la solicitud inválido"}), 400
 
@@ -985,18 +994,18 @@ def finalizar_pedido():
             id_usuario=usuario_existe.id,
             direccion_entrega=str(datos.get('direccion_entrega', 'Los Teques, Centro')),
             total=total_float,
-            estado='verificando_pago', 
+            estado='verificando_pago',
             latitud_actual=lat_orig,
             longitud_actual=lon_orig,
             latitud_destino=lat_dest,
             longitud_destino=lon_dest,
-            datos_pago=datos_pago 
+            datos_pago=datos_pago
         )
         db.session.add(nuevo_pedido)
         db.session.commit()
-        
+
         return jsonify({"mensaje": "Pedido recibido", "id": nuevo_pedido.id}), 201
-        
+
     except Exception as e:
         db.session.rollback()
         print(">>> ERROR CRÍTICO EN FINALIZAR PEDIDO:", flush=True)
@@ -1129,7 +1138,7 @@ def obtener_mis_viajes_cliente(usuario_id):
             meta = v.datos_pago if isinstance(v.datos_pago, dict) else {}
             cliente = Usuario.query.get(v.id_usuario)
             repartidor = Usuario.query.get(v.repartidor_id) if v.repartidor_id else None
-            
+
             resultado.append({
                 "id": v.id,
                 "cliente_id": v.id_usuario,
@@ -1171,7 +1180,7 @@ def cancelar_viaje():
     try:
         datos = request.get_json()
         pedido_id = datos.get('pedido_id')
-        rol = datos.get('rol') 
+        rol = datos.get('rol')
         razon = datos.get('razon', 'Sin especificar')
 
         pedido = Pedido.query.get(pedido_id)
@@ -1187,7 +1196,7 @@ def cancelar_viaje():
             pedido.estado = 'agendado' if es_agendado else 'pendiente'
             pedido.repartidor_id = None
             pedido.razon_cancelacion = f"Conductor canceló: {razon}"
-            
+
         db.session.commit()
         return jsonify({"status": "success", "mensaje": "Viaje actualizado correctamente"}), 200
     except Exception as e:
@@ -1391,7 +1400,7 @@ def obtener_pedido(pedido_id):
             cliente = Usuario.query.get(pedido.id_usuario)
             repartidor = Usuario.query.get(pedido.repartidor_id) if pedido.repartidor_id else None
             meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
-            
+
             return jsonify({
                 "id": pedido.id,
                 "cliente_id": pedido.id_usuario,
@@ -1454,8 +1463,8 @@ def pedidos_disponibles():
 
             cliente = Usuario.query.get(p.id_usuario)
             resultado.append({
-                "id": p.id, 
-                "cliente": p.id_usuario, 
+                "id": p.id,
+                "cliente": p.id_usuario,
                 "direccion": p.direccion_entrega,
                 "origen": meta.get("origen", "Ubicación del cliente"),
                 "destino": meta.get("destino", p.direccion_entrega),
@@ -1476,16 +1485,17 @@ def pedidos_disponibles():
         print("ERROR EN PEDIDOS DISPONIBLES:\n", traceback.format_exc(), flush=True)
         return jsonify({"mensaje": str(e)}), 500
 
-@app.route('/aceptar_pedido/<int:pedido_id>', methods=['POST']) 
-@app.route('/aceptar_pedido', methods=['POST']) 
+@app.route('/aceptar_pedido/<int:pedido_id>', methods=['POST'])
+@app.route('/aceptar_pedido', methods=['POST'])
 def aceptar_pedido(pedido_id=None):
     try:
         datos = request.get_json()
-        if not datos: return jsonify({"status": "error", "mensaje": "Datos vacíos"}), 400
+        if not datos:
+            return jsonify({"status": "error", "mensaje": "Datos vacíos"}), 400
 
         id_ped = pedido_id if pedido_id else datos.get('pedido_id')
         repartidor_id = datos.get('repartidor_id')
-        
+
         repartidor = Usuario.query.get(repartidor_id)
         if not repartidor or not repartidor.verificado:
             return jsonify({"status": "error", "error": "Cuenta de repartidor no verificada o inexistente"}), 403
@@ -1516,7 +1526,7 @@ def estado_pedido(id_pedido):
             cliente = Usuario.query.get(pedido.id_usuario)
             repartidor = Usuario.query.get(pedido.repartidor_id) if pedido.repartidor_id else None
             meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
-            
+
             return jsonify({
                 "id": pedido.id,
                 "estado": pedido.estado,
@@ -1548,7 +1558,8 @@ def estado_pedido(id_pedido):
 def actualizar_ubicacion_post():
     try:
         datos = request.get_json()
-        if not datos: return jsonify({"mensaje": "Sin datos"}), 400
+        if not datos:
+            return jsonify({"mensaje": "Sin datos"}), 400
 
         pedido = Pedido.query.get(datos.get('id_pedido'))
         if pedido:
@@ -1582,7 +1593,7 @@ def get_pagos_pendientes():
         lista = []
         for p in pedidos:
             pago_seguro = p.datos_pago if p.datos_pago else {"metodo": "No reportado", "referencia": "N/A", "tasa_bcv": 0}
-            
+
             lista.append({
                 "id": p.id,
                 "total": float(p.total),
@@ -1598,12 +1609,12 @@ def admin_aprobar_pago(pedido_id):
         pedido = Pedido.query.get(pedido_id)
         if not pedido:
             return jsonify({"error": "Pedido no encontrado"}), 404
-            
+
         if pedido.estado == 'verificando_pago':
-            pedido.estado = 'pendiente' 
+            pedido.estado = 'pendiente'
             db.session.commit()
             return jsonify({
-                "status": "success", 
+                "status": "success",
                 "mensaje": f"Pago del pedido {pedido_id} verificado. Orden enviada a los domiciliarios."
             }), 200
         else:
@@ -1650,7 +1661,7 @@ def api_repartidores():
                 "nombre": r.nombre,
                 "apellido": r.apellido or "",
                 "correo": r.email,
-                "email": r.email, 
+                "email": r.email,
                 "telefono": r.telefono,
                 "saldo": r.saldo,
                 "es_verificado": r.verificado,
@@ -1729,11 +1740,13 @@ def obtener_mensajes(pedido_id):
 def enviar_mensaje():
     try:
         datos = request.get_json()
-        if not datos: return jsonify({"error": "Sin datos"}), 400
+        if not datos:
+            return jsonify({"error": "Sin datos"}), 400
 
         pedido_id = datos.get('pedido_id')
         pedido = Pedido.query.get(pedido_id)
-        if not pedido: return jsonify({'error': 'Pedido no encontrado'}), 404
+        if not pedido:
+            return jsonify({'error': 'Pedido no encontrado'}), 404
         if pedido.estado == 'pendiente' or not pedido.repartidor_id:
             return jsonify({'error': 'El chat se activará cuando un conductor acepte el viaje.'}), 403
         if pedido.estado == 'entregado':
@@ -1774,7 +1787,7 @@ def solicitar_otp():
             user = Usuario.query.filter_by(email=email).first()
             if not user:
                 return jsonify({'error': 'Este correo no está registrado en Jaydi'}), 404
-        
+
         if proposito == 'registro':
             user = Usuario.query.filter_by(email=email).first()
             if user:
@@ -1842,7 +1855,7 @@ def reset_password():
         return jsonify({'error': str(e)}), 500
 
 # ==============================================================================
-# --- MÓDULO BANCARIO BNC (SNP WEBHOOK PUSH, C2P, POS VIRTUAL, PROXY IP ESTÁTICA) ---
+# --- MÓDULO BANCARIO BNC (SNP WEBHOOK PUSH DEV/PROD, C2P, POS VIRTUAL, PROXY) ---
 # ==============================================================================
 
 BANCOS_VENEZUELA_BNC = [
@@ -1874,7 +1887,6 @@ def ejecutar_peticion_bnc_con_ip_estatica(url_destino, payload_dict=None, header
     """
     Fuerza que toda petición saliente hacia el API de Soluciones en Línea BNC
     viaje a través del túnel de IP Estática de QuotaGuard (3.227.95.35 / 34.199.138.158).
-    No requiere librerías externas adicionales (usa urllib nativo con ProxyHandler).
     """
     proxy_url = obtener_url_proxy_estatico()
     headers = {
@@ -1929,7 +1941,7 @@ def verificar_ip_estatica_salida():
         }), 500
 
 def enmascarar_telefono_bnc(telefono):
-    """Encripta/enmascara el teléfono como exige el BNC en la Nota de Consumo C2P (ej. 0424****953)"""
+    """Enmascara el teléfono como exige el BNC en la Nota de Consumo (ej. 0424****953)"""
     limpio = ''.join(filter(str.isdigit, str(telefono or '')))
     if len(limpio) >= 7:
         return f"{limpio[:4]}****{limpio[-3:]}"
@@ -1942,123 +1954,304 @@ def enmascarar_tarjeta_bnc(numero_tarjeta):
         return f"**** **** **** {limpio[-4:]}"
     return "**** **** **** 0000"
 
-@app.route('/api/bnc/bancos', methods=['GET'])
-def listar_bancos_bnc():
-    return jsonify({"status": "success", "bancos": BANCOS_VENEZUELA_BNC}), 200
+def normalizar_digitos(valor):
+    return ''.join(filter(str.isdigit, str(valor or '')))
 
-@app.route('/api/pagos/webhook', methods=['POST'])
-@app.route('/api/bnc/webhook-snp', methods=['POST'])
-def webhook_pagos_banco():
+def parsear_monto_bnc(valor):
+    """
+    Soporta montos numéricos, formato estándar ('1250.50'),
+    formato venezolano ('1.250,50') y con prefijo ('Bs 1.250,50').
+    """
+    if valor is None:
+        return 0.0
+    if isinstance(valor, (int, float)):
+        return float(valor)
+
+    texto = re.sub(r'[^\d.,-]', '', str(valor).strip())
+    if not texto:
+        return 0.0
+
     try:
-        # 1. Validación por Header x-api-key (Configuración SNP BNC)
-        api_key_recibida = request.headers.get('x-api-key')
-        api_key_esperada = os.environ.get('BNC_API_KEY', 'jaydi_bnc_live_837492')
+        if ',' in texto and '.' in texto:
+            if texto.rfind(',') > texto.rfind('.'):
+                texto = texto.replace('.', '').replace(',', '.')
+            else:
+                texto = texto.replace(',', '')
+        elif ',' in texto:
+            partes = texto.split(',')
+            if len(partes) == 2 and len(partes[1]) <= 2:
+                texto = texto.replace(',', '.')
+            else:
+                texto = texto.replace(',', '')
+        return float(texto)
+    except ValueError:
+        return 0.0
 
-        if api_key_recibida != api_key_esperada:
-            print(f"⚠️ Intento no autorizado en Webhook BNC. Key recibida: {api_key_recibida}", flush=True)
-            return jsonify({"status": "error", "mensaje": "No autorizado (x-api-key inválida)"}), 401
+def extraer_campo_bnc(datos, nombres_exactos, subcadenas=None):
+    """
+    Busca valores de forma insensible a mayúsculas/guiones en el JSON recibido
+    (incluyendo estructuras anidadas como data, payload, notificacion, movimiento).
+    """
+    if not isinstance(datos, dict):
+        return None
+
+    def _aplanar_dicts(obj):
+        encontrados = [obj]
+        for k, v in obj.items():
+            if isinstance(v, dict):
+                encontrados.extend(_aplanar_dicts(v))
+        return encontrados
+
+    dicts_a_revisar = _aplanar_dicts(datos)
+    objetivos = {n.lower().replace('_', '').replace('-', '') for n in nombres_exactos}
+
+    for d in dicts_a_revisar:
+        for k, v in d.items():
+            if v is None or isinstance(v, (dict, list)):
+                continue
+            k_norm = str(k).lower().replace('_', '').replace('-', '')
+            if k_norm in objetivos and str(v).strip() != '':
+                return v
+
+    if subcadenas:
+        for d in dicts_a_revisar:
+            for k, v in d.items():
+                if v is None or isinstance(v, (dict, list)):
+                    continue
+                k_norm = str(k).lower()
+                if any(sub in k_norm for sub in subcadenas) and str(v).strip() != '':
+                    return v
+
+    return None
+
+def _procesar_webhook_snp(ambiente):
+    """
+    Motor unificado pero estrictamente aislado para webhooks SNP del BNC:
+    - ambiente='DEV'  -> Valida SOLO BNC_API_KEY_DEV, guarda con prefijo DEV-, NO concilia pedidos reales.
+    - ambiente='PROD' -> Valida SOLO BNC_API_KEY, guarda en PROD y concilia pedidos reales en espera.
+    """
+    try:
+        api_key_recibida = (request.headers.get('x-api-key') or '').strip()
+
+        if ambiente == 'DEV':
+            api_key_esperada = (os.environ.get('BNC_API_KEY_DEV') or 'jaydi_bnc_dev_948271').strip()
+        else:
+            api_key_esperada = (os.environ.get('BNC_API_KEY') or 'jaydi_bnc_live_837492').strip()
+
+        if not api_key_recibida or not hmac.compare_digest(api_key_recibida, api_key_esperada):
+            key_mascara = f"{api_key_recibida[:6]}***" if len(api_key_recibida) >= 6 else "***"
+            print(f"⚠️ [{ambiente}] Intento no autorizado en Webhook BNC SNP. Header x-api-key: {key_mascara}", flush=True)
+            return jsonify({
+                "status": "error",
+                "ok": False,
+                "code": "401",
+                "mensaje": f"No autorizado (x-api-key inválida para ambiente {ambiente})"
+            }), 401
 
         datos_banco = request.get_json(silent=True)
+        if datos_banco is None:
+            raw_body = request.get_data(as_text=True) or ''
+            try:
+                datos_banco = json.loads(raw_body) if raw_body.strip() else None
+            except Exception:
+                datos_banco = None
+
         if not datos_banco:
-            return jsonify({"status": "error", "mensaje": "Payload vacío"}), 400
-
-        print(f">>> WEBHOOK BNC SNP RECIBIDO: {datos_banco}", flush=True)
-
-        referencia = str(
-            datos_banco.get('referencia') or
-            datos_banco.get('Referencia') or
-            datos_banco.get('Reference') or
-            datos_banco.get('numeroReferencia') or ''
-        ).strip()
-
-        monto_raw = (
-            datos_banco.get('monto') or
-            datos_banco.get('Monto') or
-            datos_banco.get('Amount') or 0.0
-        )
-        telefono_emisor = str(
-            datos_banco.get('telefono') or
-            datos_banco.get('telefonoEmisor') or
-            datos_banco.get('Phone') or ''
-        ).strip()
-
-        try:
-            monto = float(monto_raw)
-        except (ValueError, TypeError):
-            monto = 0.0
-
-        if not referencia:
-            return jsonify({"status": "error", "mensaje": "Falta el número de referencia"}), 400
-
-        # 2. Control de Idempotencia (Para no duplicar notificaciones como exige el BNC)
-        tx_existente = TransaccionBNC.query.filter_by(referencia=referencia).first()
-        if tx_existente:
+            print(f"⚠️ [{ambiente}] Webhook BNC SNP recibido con payload vacío o JSON inválido.", flush=True)
             return jsonify({
-                "status": "success",
-                "mensaje": "Notificación ya procesada anteriormente",
-                "referencia": referencia
-            }), 200
+                "status": "error",
+                "ok": False,
+                "code": "400",
+                "mensaje": "Payload JSON vacío o mal formado"
+            }), 400
 
-        # 3. Guardar transacción y generar comprobante electrónico
-        telefono_receptor_comercio = os.environ.get('BNC_TELEFONO_COMERCIO', '584223344991')
-        ahora_str = (datetime.utcnow() - timedelta(hours=4)).strftime('%d/%m/%Y %H:%M:%S')
+        print(f">>> [{ambiente}] WEBHOOK BNC SNP RECIBIDO | Payload: {json.dumps(datos_banco, ensure_ascii=False)}", flush=True)
 
-        nota_consumo = {
-            "tipo_servicio": "P2C Pago Móvil (Notificación Push SNP)",
-            "comercio_afiliado": "THE JAYDI'S C.A.",
-            "rif_afiliado": os.environ.get('BNC_RIF_COMERCIO', 'J-50836065-6'),
-            "banco_receptor": "Banco Nacional de Crédito (BNC)",
-            "telefono_receptor_encriptado": enmascarar_telefono_bnc(telefono_receptor_comercio),
-            "telefono_emisor_encriptado": enmascarar_telefono_bnc(telefono_emisor),
-            "fecha_hora": ahora_str,
-            "codigo_aprobacion": referencia,
-            "referencia_comercio": f"JAYDI-{referencia[-6:]}",
-            "monto_ves": round(monto, 2),
-            "moneda": "VES"
-        }
+        # Soportar tanto objeto único JSON {...} como lista de notificaciones [{...}]
+        elementos = datos_banco if isinstance(datos_banco, list) else [datos_banco]
+        resultados = []
 
-        nueva_tx = TransaccionBNC(
-            referencia=referencia,
-            tipo_operacion='SNP_P2C',
-            monto=monto,
-            moneda='VES',
-            telefono_emisor=telefono_emisor,
-            nota_consumo=nota_consumo,
-            datos_completos=datos_banco
-        )
-        db.session.add(nueva_tx)
+        for item in elementos:
+            if not isinstance(item, dict):
+                continue
 
-        # 4. Conciliación automática si existe un pedido esperando validación con esa referencia
-        pedidos_en_espera = Pedido.query.filter_by(estado='verificando_pago').all()
-        pedido_conciliado_id = None
-        for p in pedidos_en_espera:
-            meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
-            ref_pedido = str(meta.get('referencia', '')).strip()
-            if ref_pedido and (ref_pedido in referencia or referencia in ref_pedido):
-                p.estado = 'pendiente'
-                nueva_tx.pedido_id = p.id
-                pedido_conciliado_id = p.id
-                break
+            referencia_raw = extraer_campo_bnc(
+                item,
+                [
+                    'referencia', 'reference', 'nroreferencia', 'numeroreferencia',
+                    'referencenumber', 'referencea', 'referenceb', 'referencec',
+                    'controlnumber', 'ref', 'codigoreferencia', 'transactionid',
+                    'movementid', 'idtransaccion', 'idmovimiento', 'id'
+                ],
+                subcadenas=['ref']
+            )
+            referencia = str(referencia_raw or '').strip()
 
-        db.session.commit()
+            if not referencia:
+                return jsonify({
+                    "status": "error",
+                    "ok": False,
+                    "code": "400",
+                    "mensaje": "Falta el número de referencia en el cuerpo JSON"
+                }), 400
 
-        socketio.emit('pago_bnc_aprobado', {
-            "referencia": referencia,
-            "monto": monto,
-            "pedido_id": pedido_conciliado_id,
-            "nota_consumo": nota_consumo
-        })
+            monto_raw = extraer_campo_bnc(
+                item,
+                ['monto', 'amount', 'valor', 'importe', 'total', 'montotransaccion', 'montoves'],
+                subcadenas=['mont', 'amount']
+            )
+            monto = parsear_monto_bnc(monto_raw)
 
+            telefono_emisor = str(extraer_campo_bnc(
+                item,
+                [
+                    'telefono', 'telefonoemisor', 'telefonoorigen', 'phone',
+                    'phonenumber', 'debtorphone', 'clientphone', 'cellphone',
+                    'celular', 'nrotelefono', 'telef'
+                ],
+                subcadenas=['telef', 'phone']
+            ) or '').strip()
+
+            banco_emisor = str(extraer_campo_bnc(
+                item,
+                ['banco', 'bancoemisor', 'bancoorigen', 'bank', 'bankcode', 'codigobanco', 'debtorbank'],
+                subcadenas=['banc', 'bank']
+            ) or '').strip()
+
+            moneda = str(extraer_campo_bnc(
+                item,
+                ['moneda', 'currency', 'tipomoneda', 'divisa']
+            ) or 'VES').strip().upper()[:10]
+
+            # Aislamiento de llave única entre DEV y PROD
+            referencia_almacenada = f"DEV-{referencia}" if ambiente == 'DEV' else referencia
+
+            # 1. Control de Idempotencia previo
+            tx_existente = TransaccionBNC.query.filter_by(referencia=referencia_almacenada).first()
+            if tx_existente:
+                resultados.append({
+                    "referencia": referencia,
+                    "duplicada": True,
+                    "ambiente": ambiente
+                })
+                continue
+
+            # 2. Comprobante electrónico (Nota de Consumo)
+            telefono_receptor_comercio = os.environ.get('BNC_TELEFONO_COMERCIO', '584223344991')
+            ahora_str = (datetime.utcnow() - timedelta(hours=4)).strftime('%d/%m/%Y %H:%M:%S')
+
+            nota_consumo = {
+                "ambiente": ambiente,
+                "tipo_servicio": "P2C Pago Móvil (Notificación Push SNP)",
+                "comercio_afiliado": "THE JAYDI'S C.A.",
+                "rif_afiliado": os.environ.get('BNC_RIF_COMERCIO', 'J-50836065-6'),
+                "banco_receptor": "Banco Nacional de Crédito (BNC)",
+                "telefono_receptor_encriptado": enmascarar_telefono_bnc(telefono_receptor_comercio),
+                "telefono_emisor_encriptado": enmascarar_telefono_bnc(telefono_emisor),
+                "banco_emisor": banco_emisor or "No indicado",
+                "fecha_hora": ahora_str,
+                "codigo_aprobacion": referencia,
+                "referencia_comercio": f"JAYDI-{ambiente}-{referencia[-6:]}",
+                "monto_ves": round(monto, 2),
+                "moneda": moneda
+            }
+
+            nueva_tx = TransaccionBNC(
+                referencia=referencia_almacenada,
+                ambiente=ambiente,
+                tipo_operacion='SNP_P2C_DEV' if ambiente == 'DEV' else 'SNP_P2C',
+                monto=monto,
+                moneda=moneda,
+                telefono_emisor=telefono_emisor,
+                banco_emisor=banco_emisor or None,
+                nota_consumo=nota_consumo,
+                datos_completos=item
+            )
+            db.session.add(nueva_tx)
+
+            # 3. Conciliación automática ESTRICTAMENTE solo en ambiente PROD
+            pedido_conciliado_id = None
+            if ambiente == 'PROD':
+                ref_banco_digitos = normalizar_digitos(referencia)
+                if len(ref_banco_digitos) >= 4:
+                    pedidos_en_espera = Pedido.query.filter_by(estado='verificando_pago').all()
+                    for p in pedidos_en_espera:
+                        meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
+                        ref_pedido_digitos = normalizar_digitos(meta.get('referencia', ''))
+                        if len(ref_pedido_digitos) >= 4 and (
+                            ref_banco_digitos == ref_pedido_digitos or
+                            ref_banco_digitos.endswith(ref_pedido_digitos) or
+                            ref_pedido_digitos.endswith(ref_banco_digitos)
+                        ):
+                            p.estado = 'pendiente'
+                            nueva_tx.pedido_id = p.id
+                            pedido_conciliado_id = p.id
+                            break
+
+            try:
+                db.session.commit()
+            except IntegrityError:
+                db.session.rollback()
+                resultados.append({
+                    "referencia": referencia,
+                    "duplicada": True,
+                    "ambiente": ambiente
+                })
+                continue
+
+            evento_socket = 'pago_bnc_dev_recibido' if ambiente == 'DEV' else 'pago_bnc_aprobado'
+            socketio.emit(evento_socket, {
+                "ambiente": ambiente,
+                "referencia": referencia,
+                "monto": monto,
+                "moneda": moneda,
+                "pedido_id": pedido_conciliado_id,
+                "nota_consumo": nota_consumo
+            })
+
+            resultados.append({
+                "referencia": referencia,
+                "duplicada": False,
+                "ambiente": ambiente,
+                "pedido_conciliado_id": pedido_conciliado_id
+            })
+
+        ref_principal = resultados[0]["referencia"] if resultados else ""
         return jsonify({
             "status": "success",
+            "ok": True,
+            "code": "200",
+            "ambiente": ambiente,
             "mensaje": "Notificación recibida y procesada exitosamente",
-            "referencia": referencia
+            "referencia": ref_principal,
+            "procesadas": len(resultados)
         }), 200
 
     except Exception as e:
         db.session.rollback()
-        print("ERROR EN WEBHOOK BANCARIO:\n", traceback.format_exc(), flush=True)
-        return jsonify({"status": "error", "mensaje": str(e)}), 500
+        print(f"ERROR EN WEBHOOK BANCARIO [{ambiente}]:\n", traceback.format_exc(), flush=True)
+        return jsonify({
+            "status": "error",
+            "ok": False,
+            "code": "500",
+            "mensaje": str(e)
+        }), 500
+
+@app.route('/api/bnc/bancos', methods=['GET'])
+def listar_bancos_bnc():
+    return jsonify({"status": "success", "bancos": BANCOS_VENEZUELA_BNC}), 200
+
+# --- WEBHOOK SNP DESARROLLO (EXCLUSIVO PARA AMBIENTE DE PRUEBAS BNC) ---
+@app.route('/api/bnc/dev/webhook', methods=['POST'])
+def webhook_pagos_banco_dev():
+    return _procesar_webhook_snp('DEV')
+
+# --- WEBHOOK SNP PRODUCCIÓN (EXCLUSIVO PARA AMBIENTE REAL BNC) ---
+@app.route('/api/pagos/webhook', methods=['POST'])
+@app.route('/api/bnc/webhook-snp', methods=['POST'])
+@app.route('/api/bnc/webhook', methods=['POST'])
+def webhook_pagos_banco_prod():
+    return _procesar_webhook_snp('PROD')
 
 @app.route('/api/bnc/pago_c2p', methods=['POST'])
 @app.route('/api/bnc/c2p', methods=['POST'])
@@ -2079,12 +2272,11 @@ def procesar_pago_c2p_bnc():
         if not all([cedula_pagador, telefono_pagador, banco_codigo, token_c2p]) or monto_ves <= 0:
             return jsonify({"status": "error", "mensaje": "Faltan datos obligatorios para el cobro C2P"}), 400
 
-        ahora = datetime.utcnow() - timedelta(hours=4) # Hora Venezuela
+        ahora = datetime.utcnow() - timedelta(hours=4)  # Hora Venezuela
         fecha_hora_str = ahora.strftime('%d/%m/%Y %H:%M:%S')
         referencia_bnc = str(random.randint(100000000, 999999999))
         codigo_autorizacion = f"AUTH-{referencia_bnc[-6:]}"
 
-        # Si el banco te provee el endpoint productivo de C2P en variable de entorno, sale por IP Estática QuotaGuard:
         url_api_bnc_c2p = os.environ.get('BNC_API_C2P_URL', '').strip()
         if url_api_bnc_c2p:
             try:
@@ -2125,6 +2317,7 @@ def procesar_pago_c2p_bnc():
 
         nueva_tx = TransaccionBNC(
             referencia=referencia_bnc,
+            ambiente='PROD',
             tipo_operacion='C2P',
             monto=monto_ves,
             moneda='VES',
@@ -2176,7 +2369,7 @@ def procesar_pos_virtual_bnc():
         if not all([nombre_tarjetahabiente, cedula_tarjetahabiente, numero_tarjeta]) or monto_ves <= 0:
             return jsonify({"status": "error", "mensaje": "Faltan datos de la tarjeta para procesar el pago"}), 400
 
-        ahora = datetime.utcnow() - timedelta(hours=4) # Hora Venezuela
+        ahora = datetime.utcnow() - timedelta(hours=4)  # Hora Venezuela
         fecha_hora_str = ahora.strftime('%d/%m/%Y %H:%M:%S')
         referencia_bnc = str(random.randint(100000000, 999999999))
         codigo_autorizacion = str(random.randint(100000, 999999))
@@ -2217,6 +2410,7 @@ def procesar_pos_virtual_bnc():
 
         nueva_tx = TransaccionBNC(
             referencia=referencia_bnc,
+            ambiente='PROD',
             tipo_operacion='POS_VIRTUAL',
             monto=monto_ves,
             moneda='VES',
@@ -2251,18 +2445,29 @@ def procesar_pos_virtual_bnc():
 @app.route('/api/bnc/verificar_referencia/<string:referencia>', methods=['GET'])
 @app.route('/api/bnc/verificar_push', methods=['POST'])
 def verificar_pago_push_por_referencia(referencia=None):
-    """Permite a la app Flutter consultar si el Webhook Push del BNC ya registró un Pago Móvil."""
+    """Permite a la app Flutter consultar si el Webhook Push de PRODUCCIÓN del BNC ya registró un Pago Móvil."""
     try:
         if request.method == 'POST':
             datos = request.get_json(silent=True) or {}
-            ref_limpia = str(datos.get('referencia') or '').strip()
+            ref_limpia = normalizar_digitos(datos.get('referencia') or '')
         else:
-            ref_limpia = (referencia or '').strip()
+            ref_limpia = normalizar_digitos(referencia or '')
 
-        if not ref_limpia:
-            return jsonify({"status": "error", "exito": False, "mensaje": "Referencia vacía"}), 400
+        if len(ref_limpia) < 4:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "Debes ingresar al menos los últimos 4 dígitos de la referencia"
+            }), 400
 
-        tx = TransaccionBNC.query.filter(TransaccionBNC.referencia.ilike(f"%{ref_limpia}%")).first()
+        tx = TransaccionBNC.query.filter(
+            TransaccionBNC.ambiente == 'PROD',
+            or_(
+                TransaccionBNC.referencia == ref_limpia,
+                TransaccionBNC.referencia.ilike(f"%{ref_limpia}")
+            )
+        ).order_by(TransaccionBNC.procesado_en.desc()).first()
+
         if tx:
             return jsonify({
                 "status": "success",
