@@ -2484,6 +2484,10 @@ def verificar_pago_push_por_referencia(referencia=None):
     except Exception as e:
         return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
 
+@app.route('/privacy')
+def privacy():
+ return render_template('privacidad.html')
+
 if __name__ == '__main__':
     port = int(os.environ.get("PORT", 10000))
     socketio.run(app, host='0.0.0.0', port=port, allow_unsafe_werkzeug=True)
