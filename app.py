@@ -3,6 +3,7 @@ import re
 import hmac
 import json
 import ssl
+import shutil
 import urllib.request
 import traceback
 import smtplib
@@ -107,6 +108,16 @@ def get_presigned_url(object_key, expiration=3600):
     except Exception as e:
         print(f"Error generando Presigned URL: {e}", flush=True)
         return None
+
+def delete_document_from_s3(object_key):
+    """Eliminación segura en AWS S3 sin interrumpir el borrado de cuenta si el archivo no existe."""
+    if not object_key:
+        return
+    try:
+        if os.environ.get('AWS_ACCESS_KEY_ID') and os.environ.get('AWS_SECRET_ACCESS_KEY'):
+            s3_client.delete_object(Bucket=BUCKET_NAME, Key=object_key)
+    except Exception as e:
+        print(f"⚠️ Aviso eliminando objeto S3 ({object_key}): {e}", flush=True)
 
 # --- MODELOS DE DATOS ---
 
@@ -773,11 +784,129 @@ def login():
         print("ERROR EN LOGIN:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": "Error en el servidor", "error": str(e)}), 500
 
+# --- ELIMINACIÓN PERMANENTE DE CUENTA (CUMPLIMIENTO APPLE GUIDELINE 5.1.1(v)) ---
+
+def _eliminar_cuenta_usuario(user_id):
+    """
+    Elimina permanentemente una cuenta de usuario y todos sus datos asociados
+    en Neon PostgreSQL, AWS S3 y almacenamiento local, respetando todas las
+    llaves foráneas sin dejar registros huérfanos ni romper conciliaciones BNC.
+    """
+    try:
+        usuario = Usuario.query.get(user_id)
+        if not usuario:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "Usuario no encontrado"
+            }), 404
+
+        datos = request.get_json(silent=True) or {}
+        password_ingresada = datos.get('password')
+
+        if not password_ingresada or not isinstance(password_ingresada, str) or not password_ingresada.strip():
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "Debes ingresar tu contraseña actual para confirmar la eliminación de la cuenta."
+            }), 400
+
+        clave_valida = (
+            check_password_hash(usuario.password, password_ingresada) or
+            check_password_hash(usuario.password, password_ingresada.strip())
+        )
+        if not clave_valida:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "Contraseña incorrecta. No se pudo eliminar la cuenta."
+            }), 401
+
+        email_usuario = usuario.email
+
+        # 1. Eliminar perfil de conductor y sus documentos KYC en AWS S3
+        conductor = Conductor.query.filter_by(user_id=user_id).first()
+        if conductor:
+            s3_keys = [
+                conductor.cert_medico_key,
+                conductor.licencia_key,
+                conductor.cedula_img_key,
+                conductor.seguro_key,
+                conductor.carnet_circulacion_key,
+                conductor.video_vehiculo_key,
+            ]
+            for key in s3_keys:
+                delete_document_from_s3(key)
+            db.session.delete(conductor)
+
+        # 2. Eliminar documentos locales de repartidor (BD + disco)
+        DocumentoRepartidor.query.filter_by(user_id=user_id).delete(synchronize_session=False)
+        user_folder = os.path.join(UPLOAD_FOLDER, f"user_{user_id}")
+        if os.path.exists(user_folder):
+            shutil.rmtree(user_folder, ignore_errors=True)
+
+        # 3. Desvincular pedidos donde el usuario actuó como repartidor
+        pedidos_repartidor = Pedido.query.filter_by(repartidor_id=user_id).all()
+        for p in pedidos_repartidor:
+            p.repartidor_id = None
+            if p.estado in ('aceptado', 'en camino'):
+                meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
+                es_agendado = bool(meta.get('fecha_programada'))
+                p.estado = 'agendado' if es_agendado else 'pendiente'
+                p.razon_cancelacion = 'Conductor eliminó su cuenta'
+
+        # 4. Limpiar pedidos creados como cliente (respetando FK de transacciones_bnc y mensajes)
+        pedidos_cliente = Pedido.query.filter_by(id_usuario=user_id).all()
+        ids_pedidos_cliente = [p.id for p in pedidos_cliente]
+        if ids_pedidos_cliente:
+            TransaccionBNC.query.filter(
+                TransaccionBNC.pedido_id.in_(ids_pedidos_cliente)
+            ).update({'pedido_id': None}, synchronize_session=False)
+
+            Mensaje.query.filter(
+                Mensaje.pedido_id.in_(ids_pedidos_cliente)
+            ).delete(synchronize_session=False)
+
+            Pedido.query.filter(
+                Pedido.id.in_(ids_pedidos_cliente)
+            ).delete(synchronize_session=False)
+
+        # 5. Eliminar códigos OTP pendientes del correo
+        CodigoOTP.query.filter_by(email=email_usuario).delete(synchronize_session=False)
+
+        # 6. Aplicar bajas dependientes antes de borrar el usuario principal
+        db.session.flush()
+        db.session.delete(usuario)
+        db.session.commit()
+
+        print(f"🗑️ CUENTA ELIMINADA PERMANENTEMENTE DE NEON: {email_usuario} (ID: {user_id})", flush=True)
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "mensaje": "Tu cuenta y todos tus datos asociados fueron eliminados permanentemente."
+        }), 200
+
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR ELIMINANDO CUENTA:\n", traceback.format_exc(), flush=True)
+        return jsonify({
+            "status": "error",
+            "exito": False,
+            "mensaje": f"No se pudo completar la eliminación de la cuenta: {str(e)}"
+        }), 500
+
+@app.route('/api/usuario/eliminar/<int:user_id>', methods=['POST', 'DELETE'])
+def eliminar_cuenta_endpoint(user_id):
+    return _eliminar_cuenta_usuario(user_id)
+
 # --- PERFIL Y DOCUMENTOS ---
 
-@app.route('/api/perfil/<int:user_id>', methods=['GET', 'PUT'])
-@app.route('/perfil/<int:user_id>', methods=['GET', 'PUT'])
+@app.route('/api/perfil/<int:user_id>', methods=['GET', 'PUT', 'DELETE'])
+@app.route('/perfil/<int:user_id>', methods=['GET', 'PUT', 'DELETE'])
 def gestionar_perfil(user_id):
+    if request.method == 'DELETE':
+        return _eliminar_cuenta_usuario(user_id)
+
     try:
         usuario = Usuario.query.get(user_id)
         if not usuario:
@@ -2483,10 +2612,61 @@ def verificar_pago_push_por_referencia(referencia=None):
         }), 404
     except Exception as e:
         return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+@app.route('/api/usuario/recibos/<int:usuario_id>', methods=['GET'])
+def obtener_recibos_usuario(usuario_id):
+    try:
+        usuario = Usuario.query.get(usuario_id)
+        if not usuario:
+            return jsonify([]), 200
+
+        pedidos = Pedido.query.filter_by(id_usuario=usuario_id).order_by(
+            Pedido.fecha_creacion.desc()
+        ).limit(50).all()
+
+        recibos = []
+        for p in pedidos:
+            meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
+            tx = TransaccionBNC.query.filter_by(pedido_id=p.id).first()
+            nota = tx.nota_consumo if (tx and isinstance(tx.nota_consumo, dict)) else {}
+
+            tasa = float(meta.get('tasa_bcv') or 0.0)
+            monto_usd = float(p.total or 0.0)
+            monto_ves = float(nota.get('monto_ves') or meta.get('monto_ves') or (monto_usd * tasa))
+            referencia = str(
+                nota.get('referencia_bancaria')
+                or nota.get('codigo_aprobacion')
+                or (tx.referencia if tx else '')
+                or meta.get('referencia')
+                or f'PEDIDO-{p.id}'
+            )
+
+            recibos.append({
+                'numero_recibo': str(nota.get('referencia_comercio') or meta.get('numero_recibo') or f'JAYDI-{p.id}'),
+                'pedido_id': p.id,
+                'fecha_hora': str(nota.get('fecha_hora') or (p.fecha_creacion.strftime('%d/%m/%Y %H:%M:%S') if p.fecha_creacion else '')),
+                'cliente_nombre': usuario.nombre,
+                'tipo_servicio': str(meta.get('tipo_servicio') or 'Servicio Jaydi Express'),
+                'origen': str(meta.get('origen') or ''),
+                'destino': str(meta.get('destino') or p.direccion_entrega or ''),
+                'distancia_km': str(meta.get('distancia_km') or ''),
+                'metodo_pago': str(nota.get('modalidad') or nota.get('tipo_servicio') or meta.get('metodo') or 'Pago Móvil BNC'),
+                'referencia': referencia,
+                'codigo_aprobacion': str(nota.get('codigo_aprobacion') or referencia),
+                'telefono_emisor': str((tx.telefono_emisor if tx else '') or meta.get('telefono_emisor') or usuario.telefono or ''),
+                'monto_usd': monto_usd,
+                'tasa_bcv': tasa,
+                'monto_ves': monto_ves,
+                'estado_transaccion': str(nota.get('estado_transaccion') or p.estado or 'REGISTRADA').upper(),
+            })
+
+        return jsonify(recibos), 200
+    except Exception as e:
+        print("ERROR EN OBTENER RECIBOS:\n", traceback.format_exc(), flush=True)
+        return jsonify([]), 500
 
 @app.route('/privacy')
 def privacy():
- return render_template('privacidad.html')
+    return render_template('privacidad.html')
 
 if __name__ == '__main__':
     port = int(os.environ.get("PORT", 10000))
