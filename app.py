@@ -18,7 +18,7 @@ from flask_sqlalchemy import SQLAlchemy
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
 from datetime import datetime, timedelta
-from sqlalchemy import text, or_
+from sqlalchemy import text, or_, func, UniqueConstraint
 from sqlalchemy.exc import IntegrityError
 from werkzeug.utils import secure_filename
 
@@ -34,6 +34,19 @@ CORS(app)
 
 # --- INICIALIZAR SOCKET.IO ---
 socketio = SocketIO(app, cors_allowed_origins="*")
+
+# --- REGLAS FINANCIERAS GLOBALES ---
+COMISION_PLATAFORMA_PCT = float(os.environ.get('JAYDI_COMISION_PCT', '15.0'))
+MONTO_MINIMO_RETIRO_USD = float(os.environ.get('JAYDI_MIN_RETIRO_USD', '1.0'))
+EMPRESA_RAZON_SOCIAL = "THE JAYDI'S C.A."
+EMPRESA_RIF = os.environ.get('BNC_RIF_COMERCIO', 'J-50836065-6')
+
+# Caché en memoria para la tasa BCV oficial (se renueva cada 30 minutos)
+_BCV_CACHE = {
+    "tasa": 0.0,
+    "actualizado_en": None,
+    "fuente": "sin_consultar"
+}
 
 # --- CONFIGURACIÓN DE LA BASE DE DATOS (NEON / FALLBACK LOCAL) ---
 DATABASE_URL = os.environ.get('DATABASE_URL', '').strip()
@@ -118,6 +131,194 @@ def delete_document_from_s3(object_key):
             s3_client.delete_object(Bucket=BUCKET_NAME, Key=object_key)
     except Exception as e:
         print(f"⚠️ Aviso eliminando objeto S3 ({object_key}): {e}", flush=True)
+
+# --- UTILIDADES DE TIEMPO (VENEZUELA UTC-4) Y TASA BCV ---
+
+def ahora_venezuela():
+    """Hora oficial de Venezuela (VET, UTC-4 sin horario de verano)."""
+    return datetime.utcnow() - timedelta(hours=4)
+
+def utc_a_venezuela_str(dt_utc, formato="%d/%m/%Y %H:%M:%S"):
+    if not dt_utc:
+        return ahora_venezuela().strftime(formato)
+    return (dt_utc - timedelta(hours=4)).strftime(formato)
+
+def obtener_tasa_bcv_actual(forzar=False):
+    """
+    Obtiene la tasa oficial del dólar BCV con caché de 30 minutos y múltiples respaldos
+    para nunca bloquear un cierre de carrera, propina o retiro.
+    """
+    ahora = datetime.utcnow()
+    if (
+        not forzar
+        and _BCV_CACHE["tasa"] > 0
+        and _BCV_CACHE["actualizado_en"]
+        and (ahora - _BCV_CACHE["actualizado_en"]).total_seconds() < 1800
+    ):
+        return _BCV_CACHE["tasa"], _BCV_CACHE["fuente"]
+
+    urls_bcv = [
+        ("https://ve.dolarapi.com/v1/dolares/oficial", "dolarapi_bcv"),
+        ("https://pydolarve.org/api/v1/dollar?page=bcv", "pydolarve_bcv"),
+    ]
+    contexto_ssl = ssl.create_default_context()
+
+    for url, fuente in urls_bcv:
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "JaydiExpressServer/1.0", "Accept": "application/json"},
+                method="GET"
+            )
+            with urllib.request.urlopen(req, timeout=5, context=contexto_ssl) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    tasa_detectada = 0.0
+                    if isinstance(data, dict):
+                        if data.get("promedio"):
+                            tasa_detectada = float(data["promedio"])
+                        elif data.get("price"):
+                            tasa_detectada = float(data["price"])
+                        elif isinstance(data.get("monitors"), dict):
+                            usd = data["monitors"].get("usd") or {}
+                            if usd.get("price"):
+                                tasa_detectada = float(usd["price"])
+                    if tasa_detectada > 0:
+                        _BCV_CACHE["tasa"] = round(tasa_detectada, 4)
+                        _BCV_CACHE["actualizado_en"] = ahora
+                        _BCV_CACHE["fuente"] = fuente
+                        return _BCV_CACHE["tasa"], fuente
+        except Exception as e:
+            print(f"⚠️ Aviso consultando tasa BCV ({fuente}): {e}", flush=True)
+
+    # Respaldo 1: último valor en caché
+    if _BCV_CACHE["tasa"] > 0:
+        return _BCV_CACHE["tasa"], "cache_previo"
+
+    # Respaldo 2: última tasa registrada en el libro contable
+    try:
+        ultima_tx = WalletTransaccion.query.filter(
+            WalletTransaccion.tasa_bcv > 0
+        ).order_by(WalletTransaccion.created_at.desc()).first()
+        if ultima_tx and ultima_tx.tasa_bcv > 0:
+            _BCV_CACHE["tasa"] = round(float(ultima_tx.tasa_bcv), 4)
+            _BCV_CACHE["actualizado_en"] = ahora
+            _BCV_CACHE["fuente"] = "bd_reciente"
+            return _BCV_CACHE["tasa"], "bd_reciente"
+    except Exception:
+        pass
+
+    # Respaldo 3: variable de entorno configurable en Render
+    try:
+        fallback_env = float(os.environ.get('TASA_BCV_FALLBACK', '0') or 0)
+        if fallback_env > 0:
+            return round(fallback_env, 4), "env_fallback"
+    except ValueError:
+        pass
+
+    return 0.0, "no_disponible"
+
+def es_metodo_efectivo(metodo_texto):
+    m = str(metodo_texto or '').strip().lower()
+    return any(k in m for k in ('efectivo', 'cash', 'mano', 'divisa fisica', 'divisa física'))
+
+def calcular_nivel_conductor(viajes_completados, promedio_estrellas):
+    """
+    Calcula el nivel real del conductor basado en viajes culminados y calificación real.
+    - Bronce: 0 - 19 viajes
+    - Plata: 20 - 49 viajes y >= 4.3 estrellas
+    - Oro: 50 - 149 viajes y >= 4.6 estrellas
+    - Diamante: 150+ viajes y >= 4.8 estrellas
+    """
+    viajes = int(viajes_completados or 0)
+    rating = float(promedio_estrellas or 5.0)
+
+    if viajes >= 150 and rating >= 4.8:
+        return {
+            "nivel": "Diamante",
+            "nivel_color": "#00B4D8",
+            "siguiente_nivel": None,
+            "viajes_objetivo": 150,
+            "viajes_faltantes": 0,
+            "rating_requerido": 4.8,
+            "progreso": 1.0,
+            "beneficio": "Nivel máximo alcanzado: prioridad en solicitudes y soporte VIP."
+        }
+    elif viajes >= 50 and rating >= 4.6:
+        progreso = min(1.0, max(0.0, (viajes - 50) / 100.0))
+        return {
+            "nivel": "Oro",
+            "nivel_color": "#F59E0B",
+            "siguiente_nivel": "Diamante",
+            "viajes_objetivo": 150,
+            "viajes_faltantes": max(0, 150 - viajes),
+            "rating_requerido": 4.8,
+            "progreso": round(progreso, 2),
+            "beneficio": "Alcanza 150 viajes y 4.8★ para subir a Diamante."
+        }
+    elif viajes >= 20 and rating >= 4.3:
+        progreso = min(1.0, max(0.0, (viajes - 20) / 30.0))
+        return {
+            "nivel": "Plata",
+            "nivel_color": "#94A3B8",
+            "siguiente_nivel": "Oro",
+            "viajes_objetivo": 50,
+            "viajes_faltantes": max(0, 50 - viajes),
+            "rating_requerido": 4.6,
+            "progreso": round(progreso, 2),
+            "beneficio": "Alcanza 50 viajes y 4.6★ para subir a Oro."
+        }
+    else:
+        progreso = min(1.0, max(0.0, viajes / 20.0))
+        return {
+            "nivel": "Bronce",
+            "nivel_color": "#CD7F32",
+            "siguiente_nivel": "Plata",
+            "viajes_objetivo": 20,
+            "viajes_faltantes": max(0, 20 - viajes),
+            "rating_requerido": 4.3,
+            "progreso": round(progreso, 2),
+            "beneficio": "Completa 20 viajes con 4.3★ o más para ascender a Plata."
+        }
+
+def obtener_estado_ventana_retiro():
+    """
+    Regla estricta de negocio validada en el servidor:
+    El botón de retiro SOLO se habilita los SÁBADOS desde las 6:00 PM (18:00:00)
+    hasta exactamente las 11:59:59 PM (23:59:59) hora de Venezuela (UTC-4).
+    """
+    ahora_ve = ahora_venezuela()
+    modo_pruebas_retiro = os.environ.get('ALLOW_TEST_WITHDRAWAL', 'false').strip().lower() == 'true'
+
+    # En Python weekday(): Lunes=0, ..., Viernes=4, Sábado=5, Domingo=6
+    en_horario_real = (ahora_ve.weekday() == 5 and 18 <= ahora_ve.hour <= 23)
+    en_ventana = en_horario_real or modo_pruebas_retiro
+
+    if en_horario_real:
+        cierre = ahora_ve.replace(hour=23, minute=59, second=59, microsecond=0)
+        segundos_para_cierre = max(0, int((cierre - ahora_ve).total_seconds()))
+        proxima_dt = ahora_ve
+        segundos_para_ventana = 0
+    else:
+        dias_hasta_sabado = (5 - ahora_ve.weekday()) % 7
+        proxima_dt = (ahora_ve + timedelta(days=dias_hasta_sabado)).replace(
+            hour=18, minute=0, second=0, microsecond=0
+        )
+        if proxima_dt <= ahora_ve:
+            proxima_dt = proxima_dt + timedelta(days=7)
+        segundos_para_ventana = max(0, int((proxima_dt - ahora_ve).total_seconds()))
+        segundos_para_cierre = 0
+
+    return {
+        "en_ventana_retiro": en_ventana,
+        "en_horario_real_sabado": en_horario_real,
+        "modo_pruebas_retiro": modo_pruebas_retiro,
+        "ventana_texto": "Sábados de 6:00 PM a 11:59 PM (Hora Venezuela)",
+        "hora_servidor_ve": ahora_ve.strftime("%d/%m/%Y %I:%M:%S %p"),
+        "proxima_ventana": proxima_dt.strftime("%d/%m/%Y 06:00 PM"),
+        "segundos_para_ventana": 0 if en_ventana else segundos_para_ventana,
+        "segundos_para_cierre": segundos_para_cierre,
+    }
 
 # --- MODELOS DE DATOS ---
 
@@ -205,6 +406,13 @@ class Pedido(db.Model):
     calificacion_cliente = db.Column(db.Integer, nullable=True)
     resena_cliente = db.Column(db.Text, nullable=True)
     notificado_conductor_fin = db.Column(db.Boolean, default=False)
+    # --- CAMPOS FINANCIEROS DEL VIAJE ---
+    propina_usd = db.Column(db.Float, default=0.0)
+    comision_porcentaje = db.Column(db.Float, default=15.0)
+    comision_usd = db.Column(db.Float, default=0.0)
+    neto_conductor_usd = db.Column(db.Float, default=0.0)
+    tasa_bcv_cierre = db.Column(db.Float, default=0.0)
+    fecha_culminacion = db.Column(db.DateTime, nullable=True)
 
 class Mensaje(db.Model):
     __tablename__ = 'mensajes'
@@ -245,6 +453,59 @@ class TransaccionBNC(db.Model):
     datos_completos = db.Column(db.JSON, nullable=True)
     procesado_en = db.Column(db.DateTime, default=datetime.utcnow)
 
+# --- MODELO DE SOLICITUDES DE RETIRO (PAGO MÓVIL SÁBADOS 6:00 PM - 11:59 PM) ---
+class SolicitudRetiro(db.Model):
+    __tablename__ = 'solicitudes_retiro'
+    id = db.Column(db.Integer, primary_key=True)
+    conductor_user_id = db.Column(db.Integer, db.ForeignKey('usuario.id'), nullable=False, index=True)
+    monto_usd = db.Column(db.Float, nullable=False)
+    tasa_bcv = db.Column(db.Float, default=0.0, nullable=False)
+    monto_ves = db.Column(db.Float, default=0.0, nullable=False)
+    banco_pago = db.Column(db.String(100), nullable=False)
+    cedula_pago = db.Column(db.String(50), nullable=False)
+    telefono_pago = db.Column(db.String(50), nullable=False)
+    conductor_nombre_completo = db.Column(db.String(150), nullable=True)
+    conductor_cedula = db.Column(db.String(50), nullable=True)
+    estado = db.Column(db.String(30), default='pendiente', nullable=False)  # pendiente, pagado, rechazado
+    referencia_pago = db.Column(db.String(100), nullable=True)
+    nota_admin = db.Column(db.Text, nullable=True)
+    numero_recibo = db.Column(db.String(60), unique=True, nullable=False)
+    modo_simulacion = db.Column(db.Boolean, default=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    procesado_at = db.Column(db.DateTime, nullable=True)
+
+# --- LIBRO CONTABLE INMUTABLE (MONEDERO CONDUCTOR + HISTORIAL DE PAGOS CLIENTE) ---
+class WalletTransaccion(db.Model):
+    __tablename__ = 'wallet_transacciones'
+    __table_args__ = (
+        UniqueConstraint('user_id', 'pedido_id', 'tipo', name='uq_wallet_user_pedido_tipo'),
+    )
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('usuario.id'), nullable=False, index=True)
+    rol_cuenta = db.Column(db.String(20), nullable=False, default='conductor')  # 'conductor' o 'cliente'
+    pedido_id = db.Column(db.Integer, db.ForeignKey('pedidos.id'), nullable=True, index=True)
+    retiro_id = db.Column(db.Integer, db.ForeignKey('solicitudes_retiro.id'), nullable=True)
+    contraparte_nombre = db.Column(db.String(120), nullable=True)
+    tipo = db.Column(db.String(40), nullable=False)
+    # Tipos conductor: carrera_digital, carrera_efectivo, propina_recibida, retiro, reverso_retiro
+    # Tipos cliente:   pago_carrera_cliente, propina_enviada_cliente
+    es_efectivo = db.Column(db.Boolean, default=False)
+    afecta_saldo = db.Column(db.Boolean, default=True)
+    monto_bruto_usd = db.Column(db.Float, default=0.0)
+    comision_porcentaje = db.Column(db.Float, default=0.0)
+    comision_usd = db.Column(db.Float, default=0.0)
+    monto_neto_usd = db.Column(db.Float, default=0.0)
+    tasa_bcv = db.Column(db.Float, default=0.0)
+    monto_bruto_ves = db.Column(db.Float, default=0.0)
+    comision_ves = db.Column(db.Float, default=0.0)
+    monto_neto_ves = db.Column(db.Float, default=0.0)
+    metodo_pago = db.Column(db.String(60), default='Pago Móvil')
+    numero_recibo = db.Column(db.String(60), unique=True, nullable=False)
+    descripcion = db.Column(db.Text, nullable=True)
+    estado = db.Column(db.String(30), default='confirmado')  # confirmado, pendiente, pagado, rechazado
+    datos_recibo = db.Column(db.JSON, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+
 def sincronizar_columnas_bd():
     comandos_sql = [
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS sexo VARCHAR(50) DEFAULT 'Prefiero no decir';",
@@ -266,6 +527,12 @@ def sincronizar_columnas_bd():
         "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS calificacion_cliente INTEGER;",
         "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS resena_cliente TEXT;",
         "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS notificado_conductor_fin BOOLEAN DEFAULT FALSE;",
+        "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS propina_usd FLOAT DEFAULT 0.0;",
+        "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS comision_porcentaje FLOAT DEFAULT 15.0;",
+        "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS comision_usd FLOAT DEFAULT 0.0;",
+        "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS neto_conductor_usd FLOAT DEFAULT 0.0;",
+        "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS tasa_bcv_cierre FLOAT DEFAULT 0.0;",
+        "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS fecha_culminacion TIMESTAMP;",
         "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS banco_pago VARCHAR(100);",
         "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS cedula_pago VARCHAR(50);",
         "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS telefono_pago VARCHAR(50);",
@@ -292,7 +559,440 @@ def sincronizar_columnas_bd():
 with app.app_context():
     db.create_all()
     sincronizar_columnas_bd()
-    print("¡Base de Datos Sincronizada, Limpia y Lista con Módulo BNC (DEV + PROD)!", flush=True)
+    print("¡Base de Datos Sincronizada con Módulo BNC + Libro Contable Wallet + Retiros!", flush=True)
+
+# --- MOTOR CONTABLE (LEDGER REAL PARA CONDUCTORES Y CLIENTES) ---
+
+def _obtener_snapshot_conductor(conductor_user_id):
+    """Recopila los datos fiscales/operativos reales del conductor para incrustar en el recibo PDF."""
+    u = Usuario.query.get(conductor_user_id) if conductor_user_id else None
+    c = Conductor.query.filter_by(user_id=conductor_user_id).first() if conductor_user_id else None
+
+    if c:
+        nombre_completo = f"{(c.nombres or '').strip()} {(c.apellidos or '').strip()}".strip()
+        if not nombre_completo and u:
+            nombre_completo = f"{u.nombre} {u.apellido or ''}".strip()
+        cedula = c.cedula_texto or c.cedula_pago or "No registrada"
+        telefono = c.telefono or (u.telefono if u else "") or "No registrado"
+        banco_pago = c.banco_pago or ""
+        cedula_pago = c.cedula_pago or ""
+        telefono_pago = c.telefono_pago or ""
+    elif u:
+        nombre_completo = f"{u.nombre} {u.apellido or ''}".strip()
+        cedula = "No registrada"
+        telefono = u.telefono or "No registrado"
+        banco_pago = ""
+        cedula_pago = ""
+        telefono_pago = ""
+    else:
+        nombre_completo = "Conductor Jaydi"
+        cedula = "No registrada"
+        telefono = "No registrado"
+        banco_pago = ""
+        cedula_pago = ""
+        telefono_pago = ""
+
+    return {
+        "conductor_id": conductor_user_id,
+        "nombre_completo": nombre_completo,
+        "usuario_alias": u.nombre if u else nombre_completo,
+        "cedula": cedula,
+        "telefono": telefono,
+        "vehiculo": (u.vehiculo if u else "") or "Vehículo registrado",
+        "placa": (u.placa if u else "") or "N/A",
+        "banco_pago": banco_pago,
+        "cedula_pago": cedula_pago,
+        "telefono_pago": telefono_pago,
+        "pago_movil_completo": bool(banco_pago.strip() and cedula_pago.strip() and telefono_pago.strip()),
+    }
+
+def _recalcular_saldo_conductor(conductor_user_id):
+    """Recalcula el saldo real retirable sumando exclusivamente asientos del libro contable."""
+    total = db.session.query(
+        func.coalesce(func.sum(WalletTransaccion.monto_neto_usd), 0.0)
+    ).filter(
+        WalletTransaccion.user_id == conductor_user_id,
+        WalletTransaccion.rol_cuenta == 'conductor',
+        WalletTransaccion.afecta_saldo.is_(True),
+        WalletTransaccion.estado.in_(['confirmado', 'pendiente', 'pagado'])
+    ).scalar()
+    saldo_limpio = round(max(0.0, float(total or 0.0)), 2)
+
+    u = Usuario.query.get(conductor_user_id)
+    if u:
+        u.saldo = saldo_limpio
+    return saldo_limpio
+
+def _registrar_asientos_de_viaje_entregado(pedido, tasa_override=0.0):
+    """
+    Crea de forma idempotente (sin duplicados) los asientos contables del conductor (-15% comisión)
+    y del cliente para un viaje culminado, incrustando la factura/recibo completo listo para PDF.
+    """
+    if not pedido or pedido.estado != 'entregado':
+        return None
+
+    texto_dir = (pedido.direccion_entrega or "").lower()
+    if "dirección no registrada" in texto_dir or "direccion no registrada" in texto_dir:
+        return None
+
+    meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
+    metodo_pago = str(meta.get('metodo') or meta.get('metodo_pago') or 'Pago Móvil').strip()
+    efectivo = es_metodo_efectivo(metodo_pago)
+
+    monto_bruto = round(float(pedido.total or 0.0), 2)
+    tasa = float(tasa_override or pedido.tasa_bcv_cierre or meta.get('tasa_bcv') or 0.0)
+    if tasa <= 0:
+        tasa, _ = obtener_tasa_bcv_actual()
+    tasa = round(float(tasa or 0.0), 4)
+
+    comision_pct = round(float(pedido.comision_porcentaje or COMISION_PLATAFORMA_PCT), 2)
+    comision_usd = round(monto_bruto * (comision_pct / 100.0), 2)
+    neto_conductor_usd = round(monto_bruto - comision_usd, 2)
+
+    monto_bruto_ves = round(monto_bruto * tasa, 2) if tasa > 0 else round(float(meta.get('monto_ves') or 0.0), 2)
+    comision_ves = round(comision_usd * tasa, 2) if tasa > 0 else round(monto_bruto_ves * (comision_pct / 100.0), 2)
+    neto_conductor_ves = round(monto_bruto_ves - comision_ves, 2)
+
+    # Guardar totales contables en el pedido
+    pedido.comision_porcentaje = comision_pct
+    pedido.comision_usd = comision_usd
+    pedido.neto_conductor_usd = neto_conductor_usd
+    if tasa > 0 and not pedido.tasa_bcv_cierre:
+        pedido.tasa_bcv_cierre = tasa
+    if not pedido.fecha_culminacion:
+        pedido.fecha_culminacion = pedido.fecha_creacion or datetime.utcnow()
+
+    cliente = Usuario.query.get(pedido.id_usuario)
+    cliente_nombre = f"{cliente.nombre} {cliente.apellido or ''}".strip() if cliente else "Cliente Jaydi"
+    conductor_snap = _obtener_snapshot_conductor(pedido.repartidor_id)
+    fecha_ve = utc_a_venezuela_str(pedido.fecha_culminacion or pedido.fecha_creacion)
+    fecha_solo_dia = utc_a_venezuela_str(pedido.fecha_culminacion or pedido.fecha_creacion, "%d/%m/%Y")
+
+    origen = str(meta.get('origen') or 'Ubicación del cliente')
+    destino = str(meta.get('destino') or pedido.direccion_entrega or '')
+    tipo_servicio = str(meta.get('tipo_servicio') or 'Viajes')
+    distancia_km = str(meta.get('distancia_km') or '--')
+
+    tx_conductor = None
+
+    # 1. ASIENTO DEL CONDUCTOR (SOLO SI HAY CONDUCTOR ASIGNADO)
+    if pedido.repartidor_id:
+        tipo_tx_cond = 'carrera_efectivo' if efectivo else 'carrera_digital'
+        tx_existente_cond = WalletTransaccion.query.filter_by(
+            user_id=pedido.repartidor_id,
+            pedido_id=pedido.id,
+            tipo=tipo_tx_cond
+        ).first()
+
+        if not tx_existente_cond:
+            num_recibo_cond = f"JAYDI-DRV-{pedido.id}-{uuid.uuid4().hex[:6].upper()}"
+            recibo_conductor = {
+                "tipo_documento": "RECIBO DE LIQUIDACIÓN DE CARRERA (CONDUCTOR)",
+                "numero_recibo": num_recibo_cond,
+                "empresa": EMPRESA_RAZON_SOCIAL,
+                "rif_empresa": EMPRESA_RIF,
+                "pedido_id": pedido.id,
+                "fecha_hora_ve": fecha_ve,
+                "fecha_tasa_bcv": fecha_solo_dia,
+                "tasa_bcv": tasa,
+                "tipo_servicio": tipo_servicio,
+                "origen": origen,
+                "destino": destino,
+                "distancia_km": distancia_km,
+                "metodo_pago": metodo_pago,
+                "es_efectivo": efectivo,
+                "cliente_nombre": cliente_nombre,
+                "conductor": conductor_snap,
+                "monto_bruto_usd": monto_bruto,
+                "comision_porcentaje": comision_pct,
+                "comision_usd": comision_usd,
+                "monto_neto_usd": neto_conductor_usd,
+                "acreditado_a_monedero_usd": 0.0 if efectivo else neto_conductor_usd,
+                "monto_bruto_ves": monto_bruto_ves,
+                "comision_ves": comision_ves,
+                "monto_neto_ves": neto_conductor_ves,
+                "nota_contable": (
+                    "Cobrado en efectivo directamente al cliente (no suma al monedero retirable)."
+                    if efectivo
+                    else f"Pago digital acreditado al monedero con deducción de -{comision_pct:.0f}% por uso de plataforma."
+                )
+            }
+
+            tx_conductor = WalletTransaccion(
+                user_id=pedido.repartidor_id,
+                rol_cuenta='conductor',
+                pedido_id=pedido.id,
+                contraparte_nombre=cliente_nombre,
+                tipo=tipo_tx_cond,
+                es_efectivo=efectivo,
+                afecta_saldo=(not efectivo),
+                monto_bruto_usd=monto_bruto,
+                comision_porcentaje=comision_pct,
+                comision_usd=comision_usd,
+                monto_neto_usd=0.0 if efectivo else neto_conductor_usd,
+                tasa_bcv=tasa,
+                monto_bruto_ves=monto_bruto_ves,
+                comision_ves=comision_ves,
+                monto_neto_ves=0.0 if efectivo else neto_conductor_ves,
+                metodo_pago=metodo_pago,
+                numero_recibo=num_recibo_cond,
+                descripcion=f"{cliente_nombre} pagó ${monto_bruto:.2f} por {tipo_servicio} ({destino})",
+                estado='confirmado',
+                datos_recibo=recibo_conductor,
+                created_at=pedido.fecha_culminacion or pedido.fecha_creacion or datetime.utcnow()
+            )
+            db.session.add(tx_conductor)
+        else:
+            tx_conductor = tx_existente_cond
+
+    # 2. ASIENTO DEL CLIENTE (HISTORIAL DE PAGOS REALES DEL CLIENTE)
+    tx_existente_cli = WalletTransaccion.query.filter_by(
+        user_id=pedido.id_usuario,
+        pedido_id=pedido.id,
+        tipo='pago_carrera_cliente'
+    ).first()
+
+    if not tx_existente_cli:
+        num_recibo_cli = f"JAYDI-CLI-{pedido.id}-{uuid.uuid4().hex[:6].upper()}"
+        recibo_cliente = {
+            "tipo_documento": "COMPROBANTE DE PAGO DE SERVICIO (CLIENTE)",
+            "numero_recibo": num_recibo_cli,
+            "empresa": EMPRESA_RAZON_SOCIAL,
+            "rif_empresa": EMPRESA_RIF,
+            "pedido_id": pedido.id,
+            "fecha_hora_ve": fecha_ve,
+            "fecha_tasa_bcv": fecha_solo_dia,
+            "tasa_bcv": tasa,
+            "tipo_servicio": tipo_servicio,
+            "origen": origen,
+            "destino": destino,
+            "distancia_km": distancia_km,
+            "metodo_pago": metodo_pago,
+            "es_efectivo": efectivo,
+            "cliente_nombre": cliente_nombre,
+            "conductor": conductor_snap,
+            "monto_bruto_usd": monto_bruto,
+            "comision_porcentaje": 0.0,
+            "comision_usd": 0.0,
+            "monto_neto_usd": monto_bruto,
+            "monto_bruto_ves": monto_bruto_ves,
+            "comision_ves": 0.0,
+            "monto_neto_ves": monto_bruto_ves,
+            "nota_contable": f"Pago por {tipo_servicio} realizado a través de Jaydi Express."
+        }
+
+        tx_cliente = WalletTransaccion(
+            user_id=pedido.id_usuario,
+            rol_cuenta='cliente',
+            pedido_id=pedido.id,
+            contraparte_nombre=conductor_snap["nombre_completo"],
+            tipo='pago_carrera_cliente',
+            es_efectivo=efectivo,
+            afecta_saldo=False,
+            monto_bruto_usd=monto_bruto,
+            comision_porcentaje=0.0,
+            comision_usd=0.0,
+            monto_neto_usd=monto_bruto,
+            tasa_bcv=tasa,
+            monto_bruto_ves=monto_bruto_ves,
+            comision_ves=0.0,
+            monto_neto_ves=monto_bruto_ves,
+            metodo_pago=metodo_pago,
+            numero_recibo=num_recibo_cli,
+            descripcion=f"Pago de {tipo_servicio} a {conductor_snap['nombre_completo']} ({destino})",
+            estado='confirmado',
+            datos_recibo=recibo_cliente,
+            created_at=pedido.fecha_culminacion or pedido.fecha_creacion or datetime.utcnow()
+        )
+        db.session.add(tx_cliente)
+
+    return tx_conductor
+
+def _registrar_propina_en_ledger(pedido, propina_usd, metodo_pago_propina="Pago Móvil", tasa_override=0.0):
+    """
+    Acredita el 100% de la propina (0% comisión) al monedero del conductor
+    y registra el movimiento espejo en el historial de pagos del cliente.
+    Idempotente: bloquea doble propina en la misma carrera.
+    """
+    monto_propina = round(float(propina_usd or 0.0), 2)
+    if monto_propina <= 0:
+        return False, "El monto de la propina debe ser mayor a $0.00", None
+
+    if not pedido.repartidor_id:
+        return False, "Este viaje no tiene conductor asignado para recibir propina", None
+
+    ya_existe = WalletTransaccion.query.filter_by(
+        user_id=pedido.repartidor_id,
+        pedido_id=pedido.id,
+        tipo='propina_recibida'
+    ).first()
+    if ya_existe:
+        return False, "Esta carrera ya tiene una propina registrada", ya_existe
+
+    tasa = float(tasa_override or 0.0)
+    if tasa <= 0:
+        tasa, _ = obtener_tasa_bcv_actual()
+    if tasa <= 0:
+        meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
+        tasa = float(pedido.tasa_bcv_cierre or meta.get('tasa_bcv') or 0.0)
+    tasa = round(float(tasa or 0.0), 4)
+
+    monto_ves = round(monto_propina * tasa, 2) if tasa > 0 else 0.0
+    ahora_utc = datetime.utcnow()
+    fecha_ve = utc_a_venezuela_str(ahora_utc)
+    fecha_solo_dia = utc_a_venezuela_str(ahora_utc, "%d/%m/%Y")
+
+    meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
+    destino = str(meta.get('destino') or pedido.direccion_entrega or '')
+    origen = str(meta.get('origen') or 'Ubicación del cliente')
+    cliente = Usuario.query.get(pedido.id_usuario)
+    cliente_nombre = f"{cliente.nombre} {cliente.apellido or ''}".strip() if cliente else "Cliente Jaydi"
+    conductor_snap = _obtener_snapshot_conductor(pedido.repartidor_id)
+
+    pedido.propina_usd = monto_propina
+
+    num_recibo_drv = f"JAYDI-TIP-D-{pedido.id}-{uuid.uuid4().hex[:5].upper()}"
+    recibo_tip_conductor = {
+        "tipo_documento": "RECIBO DE PROPINA (100% CONDUCTOR)",
+        "numero_recibo": num_recibo_drv,
+        "empresa": EMPRESA_RAZON_SOCIAL,
+        "rif_empresa": EMPRESA_RIF,
+        "pedido_id": pedido.id,
+        "fecha_hora_ve": fecha_ve,
+        "fecha_tasa_bcv": fecha_solo_dia,
+        "tasa_bcv": tasa,
+        "tipo_servicio": "Propina de Cliente",
+        "origen": origen,
+        "destino": destino,
+        "metodo_pago": metodo_pago_propina,
+        "es_efectivo": False,
+        "cliente_nombre": cliente_nombre,
+        "conductor": conductor_snap,
+        "monto_bruto_usd": monto_propina,
+        "comision_porcentaje": 0.0,
+        "comision_usd": 0.0,
+        "monto_neto_usd": monto_propina,
+        "acreditado_a_monedero_usd": monto_propina,
+        "monto_bruto_ves": monto_ves,
+        "comision_ves": 0.0,
+        "monto_neto_ves": monto_ves,
+        "nota_contable": "Propina acreditada al 100% en tu monedero (0% de comisión)."
+    }
+
+    tx_drv = WalletTransaccion(
+        user_id=pedido.repartidor_id,
+        rol_cuenta='conductor',
+        pedido_id=pedido.id,
+        contraparte_nombre=cliente_nombre,
+        tipo='propina_recibida',
+        es_efectivo=False,
+        afecta_saldo=True,
+        monto_bruto_usd=monto_propina,
+        comision_porcentaje=0.0,
+        comision_usd=0.0,
+        monto_neto_usd=monto_propina,
+        tasa_bcv=tasa,
+        monto_bruto_ves=monto_ves,
+        comision_ves=0.0,
+        monto_neto_ves=monto_ves,
+        metodo_pago=metodo_pago_propina,
+        numero_recibo=num_recibo_drv,
+        descripcion=f"{cliente_nombre} te dejó una propina de ${monto_propina:.2f}",
+        estado='confirmado',
+        datos_recibo=recibo_tip_conductor,
+        created_at=ahora_utc
+    )
+    db.session.add(tx_drv)
+
+    num_recibo_cli = f"JAYDI-TIP-C-{pedido.id}-{uuid.uuid4().hex[:5].upper()}"
+    recibo_tip_cliente = dict(recibo_tip_conductor)
+    recibo_tip_cliente["tipo_documento"] = "COMPROBANTE DE PROPINA ENVIADA (CLIENTE)"
+    recibo_tip_cliente["numero_recibo"] = num_recibo_cli
+    recibo_tip_cliente["nota_contable"] = f"Propina entregada íntegramente al conductor {conductor_snap['nombre_completo']}."
+
+    tx_cli = WalletTransaccion(
+        user_id=pedido.id_usuario,
+        rol_cuenta='cliente',
+        pedido_id=pedido.id,
+        contraparte_nombre=conductor_snap["nombre_completo"],
+        tipo='propina_enviada_cliente',
+        es_efectivo=False,
+        afecta_saldo=False,
+        monto_bruto_usd=monto_propina,
+        comision_porcentaje=0.0,
+        comision_usd=0.0,
+        monto_neto_usd=monto_propina,
+        tasa_bcv=tasa,
+        monto_bruto_ves=monto_ves,
+        comision_ves=0.0,
+        monto_neto_ves=monto_ves,
+        metodo_pago=metodo_pago_propina,
+        numero_recibo=num_recibo_cli,
+        descripcion=f"Propina enviada a {conductor_snap['nombre_completo']} (Viaje #{pedido.id})",
+        estado='confirmado',
+        datos_recibo=recibo_tip_cliente,
+        created_at=ahora_utc
+    )
+    db.session.add(tx_cli)
+
+    return True, "Propina acreditada al monedero del conductor", tx_drv
+
+def _sincronizar_historial_previo_usuario(user_id, rol='conductor'):
+    """
+    Asegura que viajes ya culminados anteriormente en Neon queden reflejados
+    en el libro contable con -15% y tasa BCV para no iniciar el monedero en cero.
+    """
+    try:
+        if rol == 'conductor':
+            viajes = Pedido.query.filter_by(repartidor_id=user_id, estado='entregado').all()
+        else:
+            viajes = Pedido.query.filter_by(id_usuario=user_id, estado='entregado').all()
+
+        hubo_cambios = False
+        for p in viajes:
+            existe = WalletTransaccion.query.filter(
+                WalletTransaccion.user_id == user_id,
+                WalletTransaccion.pedido_id == p.id,
+                WalletTransaccion.rol_cuenta == rol
+            ).first()
+            if not existe:
+                _registrar_asientos_de_viaje_entregado(p)
+                hubo_cambios = True
+
+        if hubo_cambios:
+            if rol == 'conductor':
+                _recalcular_saldo_conductor(user_id)
+            db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        print(f"⚠️ Aviso sincronizando historial previo ({rol} #{user_id}): {e}", flush=True)
+
+def _serializar_transaccion_wallet(tx):
+    return {
+        "id": tx.id,
+        "pedido_id": tx.pedido_id,
+        "retiro_id": tx.retiro_id,
+        "rol_cuenta": tx.rol_cuenta,
+        "tipo": tx.tipo,
+        "contraparte_nombre": tx.contraparte_nombre or "",
+        "es_efectivo": bool(tx.es_efectivo),
+        "afecta_saldo": bool(tx.afecta_saldo),
+        "monto_bruto_usd": round(float(tx.monto_bruto_usd or 0.0), 2),
+        "comision_porcentaje": round(float(tx.comision_porcentaje or 0.0), 2),
+        "comision_usd": round(float(tx.comision_usd or 0.0), 2),
+        "monto_neto_usd": round(float(tx.monto_neto_usd or 0.0), 2),
+        "tasa_bcv": round(float(tx.tasa_bcv or 0.0), 4),
+        "monto_bruto_ves": round(float(tx.monto_bruto_ves or 0.0), 2),
+        "comision_ves": round(float(tx.comision_ves or 0.0), 2),
+        "monto_neto_ves": round(float(tx.monto_neto_ves or 0.0), 2),
+        "metodo_pago": tx.metodo_pago or "Pago Móvil",
+        "numero_recibo": tx.numero_recibo,
+        "descripcion": tx.descripcion or "",
+        "estado": tx.estado or "confirmado",
+        "fecha_ve": utc_a_venezuela_str(tx.created_at),
+        "fecha_corta": utc_a_venezuela_str(tx.created_at, "%d/%m/%Y %I:%M %p"),
+        "recibo_pdf": tx.datos_recibo or {}
+    }
 
 # --- MOTOR DE ENVÍO DE CORREOS MULTICANAL ---
 def enviar_correo_otp(destinatario, codigo, proposito):
@@ -420,6 +1120,560 @@ def handle_send_message(data):
         except Exception as e:
             db.session.rollback()
             print(f"Error al guardar o emitir mensaje vía socket: {e}", flush=True)
+
+# ==============================================================================
+# --- MÓDULO MONEDERO, PROPINAS, HISTORIAL FINANCIERO, NIVELES Y RETIROS ---
+# ==============================================================================
+
+@app.route('/api/tasa_bcv', methods=['GET'])
+def endpoint_tasa_bcv():
+    tasa, fuente = obtener_tasa_bcv_actual(forzar=(request.args.get('forzar') == '1'))
+    ahora_ve = ahora_venezuela()
+    return jsonify({
+        "status": "success",
+        "tasa_bcv": tasa,
+        "fuente": fuente,
+        "fecha_ve": ahora_ve.strftime("%d/%m/%Y"),
+        "hora_ve": ahora_ve.strftime("%I:%M %p")
+    }), 200
+
+@app.route('/api/wallet/conductor/<int:user_id>', methods=['GET'])
+def obtener_wallet_conductor(user_id):
+    """
+    Endpoint maestro del Monedero del Conductor:
+    - Saldo retirable real (calculado del libro contable con -15% de comisión y 100% propinas)
+    - Estrellas reales y Nivel real (Bronce / Plata / Oro / Diamante)
+    - Validación estricta de ventana de retiro (Sábados 6:00 PM - 11:59 PM hora Venezuela)
+    - Datos de Pago Móvil del conductor
+    - Historial completo de carreras, propinas y retiros con recibos listos para PDF
+    """
+    try:
+        usuario = Usuario.query.get(user_id)
+        if not usuario:
+            return jsonify({"status": "error", "mensaje": "Conductor no encontrado"}), 404
+
+        _sincronizar_historial_previo_usuario(user_id, rol='conductor')
+
+        tasa_bcv, fuente_bcv = obtener_tasa_bcv_actual()
+        saldo_disponible = _recalcular_saldo_conductor(user_id)
+        db.session.commit()
+
+        # Estadísticas reales de reseñas y viajes completados
+        viajes_entregados = Pedido.query.filter_by(repartidor_id=user_id, estado='entregado').all()
+        viajes_validos = [
+            p for p in viajes_entregados
+            if "dirección no registrada" not in (p.direccion_entrega or "").lower()
+            and "direccion no registrada" not in (p.direccion_entrega or "").lower()
+        ]
+        total_viajes_reales = max(len(viajes_validos), int(usuario.viajes_completados or 0))
+        if usuario.viajes_completados != total_viajes_reales:
+            usuario.viajes_completados = total_viajes_reales
+            db.session.commit()
+
+        califs = [int(p.calificacion_conductor) for p in viajes_validos if p.calificacion_conductor is not None]
+        promedio_estrellas = round(sum(califs) / len(califs), 2) if califs else 5.0
+        nivel_info = calcular_nivel_conductor(total_viajes_reales, promedio_estrellas)
+
+        # Transacciones del conductor
+        transacciones = WalletTransaccion.query.filter_by(
+            user_id=user_id,
+            rol_cuenta='conductor'
+        ).order_by(WalletTransaccion.created_at.desc()).limit(100).all()
+
+        ahora_ve = ahora_venezuela()
+        inicio_semana_ve = (ahora_ve - timedelta(days=ahora_ve.weekday())).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        inicio_semana_utc = inicio_semana_ve + timedelta(hours=4)
+
+        total_ganado_historico = 0.0
+        total_ganado_semana = 0.0
+        total_propinas = 0.0
+        total_comisiones = 0.0
+        total_efectivo_cobrado = 0.0
+
+        for tx in transacciones:
+            if tx.tipo == 'carrera_digital':
+                total_ganado_historico += float(tx.monto_neto_usd or 0.0)
+                total_comisiones += float(tx.comision_usd or 0.0)
+                if tx.created_at and tx.created_at >= inicio_semana_utc:
+                    total_ganado_semana += float(tx.monto_neto_usd or 0.0)
+            elif tx.tipo == 'propina_recibida':
+                total_ganado_historico += float(tx.monto_neto_usd or 0.0)
+                total_propinas += float(tx.monto_neto_usd or 0.0)
+                if tx.created_at and tx.created_at >= inicio_semana_utc:
+                    total_ganado_semana += float(tx.monto_neto_usd or 0.0)
+            elif tx.tipo == 'carrera_efectivo':
+                total_efectivo_cobrado += float(tx.monto_bruto_usd or 0.0)
+
+        # Solicitudes de retiro
+        retiros = SolicitudRetiro.query.filter_by(
+            conductor_user_id=user_id
+        ).order_by(SolicitudRetiro.created_at.desc()).limit(30).all()
+
+        retiro_pendiente = next((r for r in retiros if r.estado == 'pendiente'), None)
+        saldo_pendiente_retiro = round(sum(float(r.monto_usd or 0.0) for r in retiros if r.estado == 'pendiente'), 2)
+
+        conductor_snap = _obtener_snapshot_conductor(user_id)
+        ventana = obtener_estado_ventana_retiro()
+
+        motivo_bloqueo = ""
+        puede_retirar = True
+        if not ventana["en_ventana_retiro"]:
+            puede_retirar = False
+            motivo_bloqueo = f"Los retiros solo se habilitan los sábados de 6:00 PM a 11:59 PM (Próxima ventana: {ventana['proxima_ventana']})."
+        elif not conductor_snap["pago_movil_completo"]:
+            puede_retirar = False
+            motivo_bloqueo = "Completa tus datos de Pago Móvil (banco, cédula y teléfono) antes de retirar."
+        elif retiro_pendiente is not None:
+            puede_retirar = False
+            motivo_bloqueo = f"Ya tienes una solicitud de retiro pendiente por ${retiro_pendiente.monto_usd:.2f}."
+        elif saldo_disponible < MONTO_MINIMO_RETIRO_USD:
+            puede_retirar = False
+            motivo_bloqueo = f"Saldo insuficiente. El mínimo de retiro es ${MONTO_MINIMO_RETIRO_USD:.2f} USD."
+
+        ventana["puede_retirar"] = puede_retirar
+        ventana["motivo_bloqueo"] = motivo_bloqueo
+        ventana["monto_minimo_usd"] = MONTO_MINIMO_RETIRO_USD
+        ventana["retiro_pendiente_activo"] = retiro_pendiente is not None
+
+        return jsonify({
+            "status": "success",
+            "empresa": EMPRESA_RAZON_SOCIAL,
+            "rif_empresa": EMPRESA_RIF,
+            "comision_porcentaje": COMISION_PLATAFORMA_PCT,
+            "tasa_bcv": tasa_bcv,
+            "fuente_bcv": fuente_bcv,
+            "fecha_tasa_bcv": ahora_ve.strftime("%d/%m/%Y"),
+            "saldo_disponible_usd": saldo_disponible,
+            "saldo_disponible_ves": round(saldo_disponible * tasa_bcv, 2) if tasa_bcv > 0 else 0.0,
+            "saldo_pendiente_retiro_usd": saldo_pendiente_retiro,
+            "total_ganado_historico_usd": round(total_ganado_historico, 2),
+            "total_ganado_semana_usd": round(total_ganado_semana, 2),
+            "total_propinas_usd": round(total_propinas, 2),
+            "total_comisiones_usd": round(total_comisiones, 2),
+            "total_efectivo_cobrado_usd": round(total_efectivo_cobrado, 2),
+            "estadisticas_reales": {
+                "promedio_estrellas": promedio_estrellas,
+                "total_resenas": len(califs),
+                "viajes_completados": total_viajes_reales,
+                **nivel_info
+            },
+            "datos_conductor": conductor_snap,
+            "retiro": ventana,
+            "historial": [_serializar_transaccion_wallet(tx) for tx in transacciones],
+            "solicitudes_retiro": [{
+                "id": r.id,
+                "numero_recibo": r.numero_recibo,
+                "monto_usd": round(float(r.monto_usd or 0.0), 2),
+                "tasa_bcv": round(float(r.tasa_bcv or 0.0), 4),
+                "monto_ves": round(float(r.monto_ves or 0.0), 2),
+                "banco_pago": r.banco_pago,
+                "cedula_pago": r.cedula_pago,
+                "telefono_pago": r.telefono_pago,
+                "estado": r.estado,
+                "referencia_pago": r.referencia_pago or "",
+                "nota_admin": r.nota_admin or "",
+                "modo_simulacion": bool(r.modo_simulacion),
+                "fecha_ve": utc_a_venezuela_str(r.created_at)
+            } for r in retiros]
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN WALLET CONDUCTOR:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+@app.route('/api/wallet/retiro', methods=['POST'])
+def solicitar_retiro_conductor():
+    """
+    Procesa la solicitud de retiro del conductor validando estrictamente en el servidor:
+    1) Sábado entre 6:00 PM y 11:59 PM hora Venezuela (UTC-4)
+    2) Datos de Pago Móvil completos
+    3) Sin otro retiro pendiente
+    4) Saldo disponible suficiente en el libro contable
+    """
+    try:
+        datos = request.get_json() or {}
+        raw_uid = datos.get('user_id') or datos.get('conductor_id')
+        if not raw_uid:
+            return jsonify({"status": "error", "exito": False, "mensaje": "ID de conductor requerido"}), 400
+
+        user_id = int(raw_uid)
+        usuario = Usuario.query.get(user_id)
+        if not usuario:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Conductor no encontrado"}), 404
+
+        ventana = obtener_estado_ventana_retiro()
+        if not ventana["en_ventana_retiro"]:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": f"Fuera de horario. Los retiros solo se permiten los sábados de 6:00 PM a 11:59 PM hora Venezuela. Próxima apertura: {ventana['proxima_ventana']}."
+            }), 403
+
+        conductor_snap = _obtener_snapshot_conductor(user_id)
+        if not conductor_snap["pago_movil_completo"]:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "Debes registrar tus datos completos de Pago Móvil (banco, cédula y teléfono) antes de solicitar un retiro."
+            }), 400
+
+        pendiente = SolicitudRetiro.query.filter_by(conductor_user_id=user_id, estado='pendiente').first()
+        if pendiente:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": f"Ya tienes un retiro pendiente (#{pendiente.numero_recibo}) por ${pendiente.monto_usd:.2f}."
+            }), 409
+
+        _sincronizar_historial_previo_usuario(user_id, rol='conductor')
+        saldo_actual = _recalcular_saldo_conductor(user_id)
+
+        monto_solicitado_raw = datos.get('monto_usd')
+        if monto_solicitado_raw is None or str(monto_solicitado_raw).strip() == '':
+            monto_usd = saldo_actual
+        else:
+            try:
+                monto_usd = round(float(monto_solicitado_raw), 2)
+            except (ValueError, TypeError):
+                return jsonify({"status": "error", "exito": False, "mensaje": "Monto de retiro inválido"}), 400
+
+        if monto_usd < MONTO_MINIMO_RETIRO_USD:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": f"El monto mínimo de retiro es ${MONTO_MINIMO_RETIRO_USD:.2f} USD."
+            }), 400
+
+        if monto_usd > saldo_actual:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": f"Saldo insuficiente. Disponible actual: ${saldo_actual:.2f} USD."
+            }), 400
+
+        tasa_bcv, _ = obtener_tasa_bcv_actual()
+        monto_ves = round(monto_usd * tasa_bcv, 2) if tasa_bcv > 0 else 0.0
+        ahora_utc = datetime.utcnow()
+        fecha_ve = utc_a_venezuela_str(ahora_utc)
+        fecha_solo_dia = utc_a_venezuela_str(ahora_utc, "%d/%m/%Y")
+        num_recibo = f"JAYDI-RET-{user_id}-{uuid.uuid4().hex[:6].upper()}"
+
+        nueva_solicitud = SolicitudRetiro(
+            conductor_user_id=user_id,
+            monto_usd=monto_usd,
+            tasa_bcv=tasa_bcv,
+            monto_ves=monto_ves,
+            banco_pago=conductor_snap["banco_pago"],
+            cedula_pago=conductor_snap["cedula_pago"],
+            telefono_pago=conductor_snap["telefono_pago"],
+            conductor_nombre_completo=conductor_snap["nombre_completo"],
+            conductor_cedula=conductor_snap["cedula"],
+            estado='pendiente',
+            numero_recibo=num_recibo,
+            modo_simulacion=True,
+            created_at=ahora_utc
+        )
+        db.session.add(nueva_solicitud)
+        db.session.flush()
+
+        recibo_retiro = {
+            "tipo_documento": "COMPROBANTE DE SOLICITUD DE RETIRO (PAGO MÓVIL)",
+            "numero_recibo": num_recibo,
+            "empresa": EMPRESA_RAZON_SOCIAL,
+            "rif_empresa": EMPRESA_RIF,
+            "retiro_id": nueva_solicitud.id,
+            "fecha_hora_ve": fecha_ve,
+            "fecha_tasa_bcv": fecha_solo_dia,
+            "tasa_bcv": tasa_bcv,
+            "metodo_pago": "Pago Móvil",
+            "conductor": conductor_snap,
+            "banco_destino": conductor_snap["banco_pago"],
+            "cedula_destino": conductor_snap["cedula_pago"],
+            "telefono_destino": conductor_snap["telefono_pago"],
+            "monto_bruto_usd": monto_usd,
+            "comision_porcentaje": 0.0,
+            "comision_usd": 0.0,
+            "monto_neto_usd": monto_usd,
+            "monto_bruto_ves": monto_ves,
+            "comision_ves": 0.0,
+            "monto_neto_ves": monto_ves,
+            "estado": "PENDIENTE DE LIQUIDACIÓN",
+            "nota_contable": "Solicitud registrada en ventana oficial de retiro (Sábado 6:00 PM - 11:59 PM). Liquidación vía Pago Móvil."
+        }
+
+        tx_retiro = WalletTransaccion(
+            user_id=user_id,
+            rol_cuenta='conductor',
+            retiro_id=nueva_solicitud.id,
+            contraparte_nombre=EMPRESA_RAZON_SOCIAL,
+            tipo='retiro',
+            es_efectivo=False,
+            afecta_saldo=True,
+            monto_bruto_usd=monto_usd,
+            comision_porcentaje=0.0,
+            comision_usd=0.0,
+            monto_neto_usd=-monto_usd,
+            tasa_bcv=tasa_bcv,
+            monto_bruto_ves=monto_ves,
+            comision_ves=0.0,
+            monto_neto_ves=-monto_ves,
+            metodo_pago=f"Pago Móvil ({conductor_snap['banco_pago']})",
+            numero_recibo=num_recibo,
+            descripcion=f"Retiro Pago Móvil a {conductor_snap['banco_pago']} ({conductor_snap['telefono_pago']})",
+            estado='pendiente',
+            datos_recibo=recibo_retiro,
+            created_at=ahora_utc
+        )
+        db.session.add(tx_retiro)
+
+        nuevo_saldo = _recalcular_saldo_conductor(user_id)
+        db.session.commit()
+
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "mensaje": f"Solicitud de retiro por ${monto_usd:.2f} (Bs. {monto_ves:,.2f}) registrada correctamente.",
+            "nuevo_saldo_usd": nuevo_saldo,
+            "retiro": {
+                "id": nueva_solicitud.id,
+                "numero_recibo": num_recibo,
+                "monto_usd": monto_usd,
+                "tasa_bcv": tasa_bcv,
+                "monto_ves": monto_ves,
+                "estado": nueva_solicitud.estado,
+                "fecha_ve": fecha_ve,
+                "recibo_pdf": recibo_retiro
+            }
+        }), 201
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN SOLICITAR RETIRO:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+@app.route('/api/rides/propina', methods=['POST'])
+def agregar_propina_carrera():
+    """
+    Permite al cliente dejar propina al finalizar una carrera.
+    Se acredita 100% (0% comisión) al monedero del conductor y queda registrada
+    en el historial de pagos del cliente y del conductor con recibo PDF.
+    """
+    try:
+        datos = request.get_json() or {}
+        pedido_id = datos.get('pedido_id')
+        propina_usd = datos.get('propina_usd') or datos.get('monto_usd')
+        metodo_pago = str(datos.get('metodo_pago') or 'Pago Móvil').strip()
+        usuario_id = datos.get('usuario_id')
+
+        if not pedido_id or propina_usd is None:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Falta pedido_id o monto de propina"}), 400
+
+        try:
+            monto = round(float(propina_usd), 2)
+        except (ValueError, TypeError):
+            return jsonify({"status": "error", "exito": False, "mensaje": "Monto de propina inválido"}), 400
+
+        if monto <= 0 or monto > 500:
+            return jsonify({"status": "error", "exito": False, "mensaje": "La propina debe ser mayor a $0.00 y menor a $500.00"}), 400
+
+        pedido = Pedido.query.get(int(pedido_id))
+        if not pedido:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Viaje no encontrado"}), 404
+
+        if usuario_id and int(usuario_id) != int(pedido.id_usuario):
+            return jsonify({"status": "error", "exito": False, "mensaje": "No autorizado para agregar propina a este viaje"}), 403
+
+        if pedido.estado != 'entregado':
+            return jsonify({"status": "error", "exito": False, "mensaje": "Solo puedes agregar propina a carreras finalizadas"}), 400
+
+        ok, msg, tx_drv = _registrar_propina_en_ledger(pedido, monto, metodo_pago_propina=metodo_pago)
+        if not ok:
+            return jsonify({"status": "error", "exito": False, "mensaje": msg}), 409
+
+        nuevo_saldo = _recalcular_saldo_conductor(pedido.repartidor_id)
+        db.session.commit()
+
+        socketio.emit('propina_recibida', {
+            'pedido_id': pedido.id,
+            'repartidor_id': pedido.repartidor_id,
+            'propina_usd': monto,
+            'nuevo_saldo_usd': nuevo_saldo,
+            'numero_recibo': tx_drv.numero_recibo if tx_drv else ''
+        })
+
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "mensaje": f"¡Gracias! Propina de ${monto:.2f} sumada al monedero del conductor.",
+            "propina_usd": monto,
+            "nuevo_saldo_conductor_usd": nuevo_saldo,
+            "transaccion": _serializar_transaccion_wallet(tx_drv) if tx_drv else {}
+        }), 200
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({"status": "error", "exito": False, "mensaje": "Esta carrera ya tiene una propina registrada"}), 409
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR AGREGANDO PROPINA:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+@app.route('/api/wallet/cliente/<int:user_id>', methods=['GET'])
+def obtener_historial_pagos_cliente(user_id):
+    """
+    Historial financiero completo del cliente: muestra cada dólar y bolívar
+    que ha pagado (carreras + propinas), a qué conductor fue, tasa BCV del día
+    y el recibo descargable en PDF.
+    """
+    try:
+        usuario = Usuario.query.get(user_id)
+        if not usuario:
+            return jsonify({"status": "error", "mensaje": "Usuario no encontrado"}), 404
+
+        _sincronizar_historial_previo_usuario(user_id, rol='cliente')
+
+        tasa_bcv, fuente_bcv = obtener_tasa_bcv_actual()
+        transacciones = WalletTransaccion.query.filter_by(
+            user_id=user_id,
+            rol_cuenta='cliente'
+        ).order_by(WalletTransaccion.created_at.desc()).limit(100).all()
+
+        total_carreras_usd = 0.0
+        total_propinas_usd = 0.0
+        total_ves_historico = 0.0
+
+        for tx in transacciones:
+            if tx.tipo == 'pago_carrera_cliente':
+                total_carreras_usd += float(tx.monto_bruto_usd or 0.0)
+            elif tx.tipo == 'propina_enviada_cliente':
+                total_propinas_usd += float(tx.monto_bruto_usd or 0.0)
+            total_ves_historico += float(tx.monto_neto_ves or 0.0)
+
+        total_gastado_usd = round(total_carreras_usd + total_propinas_usd, 2)
+
+        return jsonify({
+            "status": "success",
+            "cliente_nombre": f"{usuario.nombre} {usuario.apellido or ''}".strip(),
+            "tasa_bcv": tasa_bcv,
+            "fuente_bcv": fuente_bcv,
+            "fecha_tasa_bcv": ahora_venezuela().strftime("%d/%m/%Y"),
+            "resumen": {
+                "total_gastado_usd": total_gastado_usd,
+                "total_gastado_ves_actual": round(total_gastado_usd * tasa_bcv, 2) if tasa_bcv > 0 else round(total_ves_historico, 2),
+                "total_carreras_usd": round(total_carreras_usd, 2),
+                "total_propinas_usd": round(total_propinas_usd, 2),
+                "cantidad_operaciones": len(transacciones)
+            },
+            "historial": [_serializar_transaccion_wallet(tx) for tx in transacciones]
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN HISTORIAL PAGOS CLIENTE:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+@app.route('/api/wallet/recibo/<string:numero_recibo>', methods=['GET'])
+def obtener_recibo_wallet_por_numero(numero_recibo):
+    tx = WalletTransaccion.query.filter_by(numero_recibo=numero_recibo).first()
+    if not tx:
+        return jsonify({"status": "error", "mensaje": "Recibo no encontrado"}), 404
+    return jsonify({"status": "success", "transaccion": _serializar_transaccion_wallet(tx)}), 200
+
+# --- ENDPOINTS ADMIN PARA GESTIONAR RETIROS DE CONDUCTORES (LISTO PARA PAGOS REALES) ---
+
+@app.route('/api/admin/retiros', methods=['GET'])
+def admin_listar_retiros():
+    try:
+        estado = request.args.get('estado', '').strip().lower()
+        query = SolicitudRetiro.query
+        if estado in ('pendiente', 'pagado', 'rechazado'):
+            query = query.filter_by(estado=estado)
+        retiros = query.order_by(SolicitudRetiro.created_at.desc()).limit(100).all()
+
+        return jsonify([{
+            "id": r.id,
+            "numero_recibo": r.numero_recibo,
+            "conductor_user_id": r.conductor_user_id,
+            "conductor_nombre": r.conductor_nombre_completo or "",
+            "conductor_cedula": r.conductor_cedula or "",
+            "monto_usd": round(float(r.monto_usd or 0.0), 2),
+            "tasa_bcv": round(float(r.tasa_bcv or 0.0), 4),
+            "monto_ves": round(float(r.monto_ves or 0.0), 2),
+            "banco_pago": r.banco_pago,
+            "cedula_pago": r.cedula_pago,
+            "telefono_pago": r.telefono_pago,
+            "estado": r.estado,
+            "referencia_pago": r.referencia_pago or "",
+            "nota_admin": r.nota_admin or "",
+            "modo_simulacion": bool(r.modo_simulacion),
+            "fecha_ve": utc_a_venezuela_str(r.created_at),
+            "procesado_ve": utc_a_venezuela_str(r.procesado_at) if r.procesado_at else ""
+        } for r in retiros]), 200
+    except Exception as e:
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+@app.route('/api/admin/retiros/<int:retiro_id>/aprobar', methods=['POST'])
+def admin_aprobar_retiro(retiro_id):
+    try:
+        datos = request.get_json(silent=True) or {}
+        retiro = SolicitudRetiro.query.get(retiro_id)
+        if not retiro:
+            return jsonify({"status": "error", "mensaje": "Retiro no encontrado"}), 404
+        if retiro.estado != 'pendiente':
+            return jsonify({"status": "error", "mensaje": f"El retiro ya está en estado {retiro.estado}"}), 400
+
+        referencia = str(datos.get('referencia_pago') or f"SIM-{random.randint(100000, 999999)}").strip()
+        retiro.estado = 'pagado'
+        retiro.referencia_pago = referencia
+        retiro.nota_admin = str(datos.get('nota_admin') or 'Liquidado vía Pago Móvil').strip()
+        retiro.procesado_at = datetime.utcnow()
+
+        tx = WalletTransaccion.query.filter_by(retiro_id=retiro.id, tipo='retiro').first()
+        if tx:
+            tx.estado = 'pagado'
+            recibo_actualizado = dict(tx.datos_recibo or {})
+            recibo_actualizado["estado"] = "PAGADO"
+            recibo_actualizado["referencia_pago"] = referencia
+            tx.datos_recibo = recibo_actualizado
+
+        db.session.commit()
+        return jsonify({"status": "success", "mensaje": "Retiro marcado como pagado", "referencia_pago": referencia}), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+@app.route('/api/admin/retiros/<int:retiro_id>/rechazar', methods=['POST'])
+def admin_rechazar_retiro(retiro_id):
+    try:
+        datos = request.get_json(silent=True) or {}
+        retiro = SolicitudRetiro.query.get(retiro_id)
+        if not retiro:
+            return jsonify({"status": "error", "mensaje": "Retiro no encontrado"}), 404
+        if retiro.estado != 'pendiente':
+            return jsonify({"status": "error", "mensaje": f"El retiro ya está en estado {retiro.estado}"}), 400
+
+        motivo = str(datos.get('nota_admin') or 'Datos bancarios rechazados; fondos devueltos al monedero.').strip()
+        retiro.estado = 'rechazado'
+        retiro.nota_admin = motivo
+        retiro.procesado_at = datetime.utcnow()
+
+        tx = WalletTransaccion.query.filter_by(retiro_id=retiro.id, tipo='retiro').first()
+        if tx:
+            tx.estado = 'rechazado'
+            recibo_actualizado = dict(tx.datos_recibo or {})
+            recibo_actualizado["estado"] = "RECHAZADO (REVERTIDO)"
+            recibo_actualizado["nota_contable"] = motivo
+            tx.datos_recibo = recibo_actualizado
+
+        nuevo_saldo = _recalcular_saldo_conductor(retiro.conductor_user_id)
+        db.session.commit()
+        return jsonify({
+            "status": "success",
+            "mensaje": "Retiro rechazado y fondos restaurados al monedero",
+            "nuevo_saldo_usd": nuevo_saldo
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
 
 # --- ENDPOINTS: REGISTRO Y VALIDACIÓN DE CONDUCTORES (S3) ---
 
@@ -582,6 +1836,7 @@ def obtener_todos_conductores():
                 "anio_vehiculo": c.anio_vehiculo,
                 "estado": c.estado,
                 "viajes_completados": u.viajes_completados if u else 0,
+                "saldo_wallet_usd": round(float(u.saldo or 0.0), 2) if u else 0.0,
                 "banco_pago": c.banco_pago or "No registrado",
                 "cedula_pago": c.cedula_pago or "No registrado",
                 "telefono_pago": c.telefono_pago or "No registrado",
@@ -652,6 +1907,9 @@ def obtener_chats_conductor(user_id):
                 "destino": p.direccion_entrega,
                 "estado_carrera": p.estado,
                 "total_usd": p.total,
+                "propina_usd": round(float(p.propina_usd or 0.0), 2),
+                "comision_usd": round(float(p.comision_usd or 0.0), 2),
+                "neto_conductor_usd": round(float(p.neto_conductor_usd or 0.0), 2),
                 "hubo_chat": len(mensajes) > 0,
                 "razon_cancelacion": p.razon_cancelacion or "",
                 "calificacion_conductor": p.calificacion_conductor,
@@ -675,7 +1933,7 @@ def obtener_chats_conductor(user_id):
 def index():
     return jsonify({
         "status": "online",
-        "mensaje": "Servidor Único Jaydi (Express + Delivery + Rides + BNC SNP DEV/PROD) funcionando 24/7"
+        "mensaje": "Servidor Único Jaydi (Express + Delivery + Rides + BNC SNP + Wallet Ledger) funcionando 24/7"
     })
 
 @app.route('/uploads/documentos/user_<int:user_id>/<filename>')
@@ -694,6 +1952,7 @@ def admin_page():
 @app.route('/actualizar_bd_perfil')
 def actualizar_bd_perfil():
     try:
+        db.create_all()
         sincronizar_columnas_bd()
         return jsonify({"mensaje": "¡Éxito! Base de Datos Neon actualizada y sincronizada."}), 200
     except Exception as e:
@@ -790,7 +2049,7 @@ def _eliminar_cuenta_usuario(user_id):
     """
     Elimina permanentemente una cuenta de usuario y todos sus datos asociados
     en Neon PostgreSQL, AWS S3 y almacenamiento local, respetando todas las
-    llaves foráneas sin dejar registros huérfanos ni romper conciliaciones BNC.
+    llaves foráneas (incluyendo wallet_transacciones y solicitudes_retiro).
     """
     try:
         usuario = Usuario.query.get(user_id)
@@ -824,7 +2083,11 @@ def _eliminar_cuenta_usuario(user_id):
 
         email_usuario = usuario.email
 
-        # 1. Eliminar perfil de conductor y sus documentos KYC en AWS S3
+        # 1. Eliminar movimientos de monedero y solicitudes de retiro del usuario
+        WalletTransaccion.query.filter_by(user_id=user_id).delete(synchronize_session=False)
+        SolicitudRetiro.query.filter_by(conductor_user_id=user_id).delete(synchronize_session=False)
+
+        # 2. Eliminar perfil de conductor y sus documentos KYC en AWS S3
         conductor = Conductor.query.filter_by(user_id=user_id).first()
         if conductor:
             s3_keys = [
@@ -839,13 +2102,13 @@ def _eliminar_cuenta_usuario(user_id):
                 delete_document_from_s3(key)
             db.session.delete(conductor)
 
-        # 2. Eliminar documentos locales de repartidor (BD + disco)
+        # 3. Eliminar documentos locales de repartidor (BD + disco)
         DocumentoRepartidor.query.filter_by(user_id=user_id).delete(synchronize_session=False)
         user_folder = os.path.join(UPLOAD_FOLDER, f"user_{user_id}")
         if os.path.exists(user_folder):
             shutil.rmtree(user_folder, ignore_errors=True)
 
-        # 3. Desvincular pedidos donde el usuario actuó como repartidor
+        # 4. Desvincular pedidos donde el usuario actuó como repartidor
         pedidos_repartidor = Pedido.query.filter_by(repartidor_id=user_id).all()
         for p in pedidos_repartidor:
             p.repartidor_id = None
@@ -855,12 +2118,16 @@ def _eliminar_cuenta_usuario(user_id):
                 p.estado = 'agendado' if es_agendado else 'pendiente'
                 p.razon_cancelacion = 'Conductor eliminó su cuenta'
 
-        # 4. Limpiar pedidos creados como cliente (respetando FK de transacciones_bnc y mensajes)
+        # 5. Limpiar pedidos creados como cliente (respetando FK de transacciones_bnc, wallet y mensajes)
         pedidos_cliente = Pedido.query.filter_by(id_usuario=user_id).all()
         ids_pedidos_cliente = [p.id for p in pedidos_cliente]
         if ids_pedidos_cliente:
             TransaccionBNC.query.filter(
                 TransaccionBNC.pedido_id.in_(ids_pedidos_cliente)
+            ).update({'pedido_id': None}, synchronize_session=False)
+
+            WalletTransaccion.query.filter(
+                WalletTransaccion.pedido_id.in_(ids_pedidos_cliente)
             ).update({'pedido_id': None}, synchronize_session=False)
 
             Mensaje.query.filter(
@@ -871,10 +2138,10 @@ def _eliminar_cuenta_usuario(user_id):
                 Pedido.id.in_(ids_pedidos_cliente)
             ).delete(synchronize_session=False)
 
-        # 5. Eliminar códigos OTP pendientes del correo
+        # 6. Eliminar códigos OTP pendientes del correo
         CodigoOTP.query.filter_by(email=email_usuario).delete(synchronize_session=False)
 
-        # 6. Aplicar bajas dependientes antes de borrar el usuario principal
+        # 7. Aplicar bajas dependientes antes de borrar el usuario principal
         db.session.flush()
         db.session.delete(usuario)
         db.session.commit()
@@ -924,7 +2191,7 @@ def gestionar_perfil(user_id):
                 "vehiculo": usuario.vehiculo or "",
                 "placa": usuario.placa or "",
                 "viajes_completados": usuario.viajes_completados or 0,
-                "saldo": usuario.saldo or 0.0,
+                "saldo": round(float(usuario.saldo or 0.0), 2),
                 "latitud": usuario.latitud or 10.3445,
                 "longitud": usuario.longitud or -67.0432,
                 "status": "aprobado" if usuario.verificado else "pendiente",
@@ -1164,6 +2431,13 @@ def solicitar_viaje_o_envio():
             return jsonify({"status": "error", "mensaje": "Debes ingresar una dirección de destino real"}), 400
 
         total_usd = float(datos.get('total', 3.50))
+        tasa_bcv_req = float(datos.get('tasa_bcv', 0.0) or 0.0)
+        if tasa_bcv_req <= 0:
+            tasa_bcv_req, _ = obtener_tasa_bcv_actual()
+
+        monto_ves_req = float(datos.get('monto_ves', 0.0) or 0.0)
+        if monto_ves_req <= 0 and tasa_bcv_req > 0:
+            monto_ves_req = round(total_usd * tasa_bcv_req, 2)
 
         lat_origen = float(datos.get('latitud_origen', 10.3444))
         lon_origen = float(datos.get('longitud_origen', -67.0433))
@@ -1182,8 +2456,8 @@ def solicitar_viaje_o_envio():
             "latitud_destino": lat_destino,
             "longitud_destino": lon_destino,
             "metodo": datos.get('metodo_pago', 'Pago Móvil'),
-            "tasa_bcv": float(datos.get('tasa_bcv', 0.0)),
-            "monto_ves": float(datos.get('monto_ves', 0.0)),
+            "tasa_bcv": tasa_bcv_req,
+            "monto_ves": monto_ves_req,
             "distancia_km": str(datos.get('distancia_km', '0.0')),
             "duracion_min": int(datos.get('duracion_min', 5)),
             "pasajero": datos.get('pasajero', 'Para mí'),
@@ -1202,7 +2476,9 @@ def solicitar_viaje_o_envio():
             longitud_actual=lon_origen,
             latitud_destino=lat_destino,
             longitud_destino=lon_destino,
-            datos_pago=info_extra
+            datos_pago=info_extra,
+            comision_porcentaje=COMISION_PLATAFORMA_PCT,
+            tasa_bcv_cierre=tasa_bcv_req
         )
         db.session.add(nuevo_viaje)
         db.session.commit()
@@ -1336,12 +2612,19 @@ def cancelar_viaje():
 @app.route('/api/rides/culminar', methods=['POST'])
 @app.route('/api/rides/completar_viaje', methods=['POST'])
 def completar_viaje_driver():
+    """
+    Culmina el viaje, registra la calificación del conductor, asienta el movimiento
+    en el libro contable con -15% de comisión (separando efectivo vs. digital) y
+    acredita el 100% de la propina si el cliente la incluyó al finalizar.
+    """
     try:
         datos = request.get_json() or {}
         pedido_id = datos.get('pedido_id')
         repartidor_id = datos.get('repartidor_id')
         calificacion_conductor = datos.get('calificacion_conductor')
         resena_conductor = datos.get('resena_conductor')
+        propina_usd_raw = datos.get('propina_usd')
+        metodo_propina = str(datos.get('metodo_pago_propina') or 'Pago Móvil').strip()
 
         pedido = Pedido.query.get(pedido_id)
         if not pedido:
@@ -1349,10 +2632,16 @@ def completar_viaje_driver():
 
         ya_estaba_entregado = (pedido.estado == 'entregado')
         pedido.estado = 'entregado'
+        if not pedido.fecha_culminacion:
+            pedido.fecha_culminacion = datetime.utcnow()
+
+        if repartidor_id and not pedido.repartidor_id:
+            pedido.repartidor_id = int(repartidor_id)
 
         if calificacion_conductor is not None:
             try:
-                pedido.calificacion_conductor = int(calificacion_conductor)
+                estrellas = int(calificacion_conductor)
+                pedido.calificacion_conductor = max(1, min(5, estrellas))
             except (ValueError, TypeError):
                 pedido.calificacion_conductor = 5
 
@@ -1363,11 +2652,26 @@ def completar_viaje_driver():
 
         id_cond = repartidor_id or pedido.repartidor_id
         if id_cond and not ya_estaba_entregado:
-            conductor = Usuario.query.get(id_cond)
-            if conductor:
-                conductor.viajes_completados = (conductor.viajes_completados or 0) + 1
-                conductor.saldo = (conductor.saldo or 0.0) + float(pedido.total or 0.0)
+            conductor_u = Usuario.query.get(int(id_cond))
+            if conductor_u:
+                conductor_u.viajes_completados = (conductor_u.viajes_completados or 0) + 1
 
+        # 1. Registrar asiento contable del viaje (-15% comisión, efectivo vs digital)
+        tx_viaje = _registrar_asientos_de_viaje_entregado(pedido)
+
+        # 2. Si el cliente envió propina al culminar, acreditarla 100% al monedero
+        propina_acreditada = 0.0
+        if propina_usd_raw is not None:
+            try:
+                monto_prop = round(float(propina_usd_raw), 2)
+            except (ValueError, TypeError):
+                monto_prop = 0.0
+            if 0 < monto_prop <= 500:
+                ok_tip, _, _ = _registrar_propina_en_ledger(pedido, monto_prop, metodo_pago_propina=metodo_propina)
+                if ok_tip:
+                    propina_acreditada = monto_prop
+
+        nuevo_saldo = _recalcular_saldo_conductor(int(id_cond)) if id_cond else 0.0
         db.session.commit()
 
         meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
@@ -1382,14 +2686,23 @@ def completar_viaje_driver():
             'cliente_nombre': nombre_cliente,
             'destino': destino_limpio,
             'calificacion_conductor': pedido.calificacion_conductor or 5,
-            'resena_conductor': pedido.resena_conductor or ""
+            'resena_conductor': pedido.resena_conductor or "",
+            'propina_usd': propina_acreditada,
+            'neto_conductor_usd': round(float(pedido.neto_conductor_usd or 0.0), 2),
+            'nuevo_saldo_conductor_usd': nuevo_saldo
         })
 
         return jsonify({
             "status": "success",
-            "mensaje": "Viaje culminado y archivado en el Panel Administrativo",
+            "mensaje": "Viaje culminado y liquidado en el libro contable",
             "destino": destino_limpio,
-            "cliente_nombre": nombre_cliente
+            "cliente_nombre": nombre_cliente,
+            "comision_porcentaje": COMISION_PLATAFORMA_PCT,
+            "comision_usd": round(float(pedido.comision_usd or 0.0), 2),
+            "neto_conductor_usd": round(float(pedido.neto_conductor_usd or 0.0), 2),
+            "propina_usd": propina_acreditada,
+            "nuevo_saldo_conductor_usd": nuevo_saldo,
+            "recibo_conductor": tx_viaje.datos_recibo if tx_viaje else {}
         }), 200
     except Exception as e:
         db.session.rollback()
@@ -1412,7 +2725,8 @@ def guardar_resena_al_cliente():
 
         if calificacion_cliente is not None:
             try:
-                pedido.calificacion_cliente = int(calificacion_cliente)
+                estrellas = int(calificacion_cliente)
+                pedido.calificacion_cliente = max(1, min(5, estrellas))
             except (ValueError, TypeError):
                 pass
 
@@ -1436,6 +2750,7 @@ def obtener_resenas_y_alertas_usuario(usuario_id):
         resenas_conductor = []
         suma_estrellas_cond = 0
         conteo_estrellas_cond = 0
+        viajes_validos_cond = 0
 
         pendientes_aceptar_fin = []
 
@@ -1444,6 +2759,7 @@ def obtener_resenas_y_alertas_usuario(usuario_id):
             if "dirección no registrada" in texto_dir or "direccion no registrada" in texto_dir:
                 continue
 
+            viajes_validos_cond += 1
             meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
             destino_limpio = meta.get("destino", p.direccion_entrega)
             cli = Usuario.query.get(p.id_usuario)
@@ -1460,7 +2776,8 @@ def obtener_resenas_y_alertas_usuario(usuario_id):
                     "destino": destino_limpio,
                     "estrellas": p.calificacion_conductor or 5,
                     "resena": p.resena_conductor or "",
-                    "fecha": p.fecha_creacion.strftime("%d/%m/%Y %H:%M") if p.fecha_creacion else ""
+                    "propina_usd": round(float(p.propina_usd or 0.0), 2),
+                    "fecha": utc_a_venezuela_str(p.fecha_creacion, "%d/%m/%Y %H:%M") if p.fecha_creacion else ""
                 })
 
             if not p.notificado_conductor_fin:
@@ -1470,11 +2787,14 @@ def obtener_resenas_y_alertas_usuario(usuario_id):
                     "cliente_nombre": nombre_cli,
                     "destino": destino_limpio,
                     "total": float(p.total or 0.0),
+                    "neto_conductor_usd": round(float(p.neto_conductor_usd or (float(p.total or 0.0) * (1 - COMISION_PLATAFORMA_PCT / 100.0))), 2),
+                    "propina_usd": round(float(p.propina_usd or 0.0), 2),
                     "calificacion_recibida": p.calificacion_conductor or 5,
                     "resena_recibida": p.resena_conductor or ""
                 })
 
         promedio_conductor = round(suma_estrellas_cond / conteo_estrellas_cond, 2) if conteo_estrellas_cond > 0 else 5.0
+        nivel_info = calcular_nivel_conductor(viajes_validos_cond, promedio_conductor)
 
         viajes_como_cliente = Pedido.query.filter_by(id_usuario=usuario_id, estado='entregado').order_by(Pedido.fecha_creacion.desc()).all()
         resenas_cliente = []
@@ -1502,7 +2822,7 @@ def obtener_resenas_y_alertas_usuario(usuario_id):
                     "destino": destino_limpio,
                     "estrellas": p.calificacion_cliente or 5,
                     "resena": p.resena_cliente or "",
-                    "fecha": p.fecha_creacion.strftime("%d/%m/%Y %H:%M") if p.fecha_creacion else ""
+                    "fecha": utc_a_venezuela_str(p.fecha_creacion, "%d/%m/%Y %H:%M") if p.fecha_creacion else ""
                 })
 
         promedio_cliente = round(suma_estrellas_cli / conteo_estrellas_cli, 2) if conteo_estrellas_cli > 0 else 5.0
@@ -1511,6 +2831,8 @@ def obtener_resenas_y_alertas_usuario(usuario_id):
             "status": "success",
             "promedio_conductor": promedio_conductor,
             "total_calificaciones_conductor": conteo_estrellas_cond,
+            "viajes_completados_conductor": viajes_validos_cond,
+            "nivel_conductor": nivel_info,
             "resenas_recibidas_conductor": resenas_conductor,
             "promedio_cliente": promedio_cliente,
             "total_calificaciones_cliente": conteo_estrellas_cli,
@@ -1541,6 +2863,7 @@ def obtener_pedido(pedido_id):
                 "longitud_origen": float(meta.get("longitud_origen", pedido.longitud_actual or -67.0433)),
                 "estado": pedido.estado,
                 "total": pedido.total,
+                "propina_usd": round(float(pedido.propina_usd or 0.0), 2),
                 "latitud_actual": pedido.latitud_actual or 10.3444,
                 "longitud_actual": pedido.longitud_actual or -67.0433,
                 "latitud_destino": pedido.latitud_destino or 10.3495,
@@ -1672,6 +2995,8 @@ def estado_pedido(id_pedido):
                 "usuario_nombre": cliente.nombre if cliente else "Cliente",
                 "cliente_nombre": cliente.nombre if cliente else "Cliente",
                 "repartidor_nombre": repartidor.nombre if repartidor else "Conductor",
+                "total": float(pedido.total or 0.0),
+                "propina_usd": round(float(pedido.propina_usd or 0.0), 2),
                 "calificacion_conductor": pedido.calificacion_conductor,
                 "resena_conductor": pedido.resena_conductor or "",
                 "calificacion_cliente": pedido.calificacion_cliente,
@@ -1760,13 +3085,20 @@ def historial_viajes(repartidor_id):
         for p in pedidos:
             cli = Usuario.query.get(p.id_usuario)
             meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
+            bruto = round(float(p.total or 0.0), 2)
+            comision = round(float(p.comision_usd or (bruto * COMISION_PLATAFORMA_PCT / 100.0)), 2)
+            neto = round(float(p.neto_conductor_usd or (bruto - comision)), 2)
             resultado.append({
                 "id": p.id,
                 "direccion": p.direccion_entrega,
                 "origen": meta.get("origen", "Ubicación del cliente"),
                 "destino": meta.get("destino", p.direccion_entrega),
-                "total": p.total,
-                "fecha": p.fecha_creacion.strftime("%d/%m/%Y %H:%M") if p.fecha_creacion else "",
+                "total": bruto,
+                "comision_usd": comision,
+                "neto_conductor_usd": neto,
+                "propina_usd": round(float(p.propina_usd or 0.0), 2),
+                "metodo_pago": meta.get("metodo", "Pago Móvil"),
+                "fecha": utc_a_venezuela_str(p.fecha_creacion, "%d/%m/%Y %H:%M") if p.fecha_creacion else "",
                 "cliente_nombre": cli.nombre if cli else "Cliente",
                 "calificacion_conductor": p.calificacion_conductor,
                 "resena_conductor": p.resena_conductor or "",
@@ -1792,7 +3124,7 @@ def api_repartidores():
                 "correo": r.email,
                 "email": r.email,
                 "telefono": r.telefono,
-                "saldo": r.saldo,
+                "saldo": round(float(r.saldo or 0.0), 2),
                 "es_verificado": r.verificado,
                 "documentos": [{"tipo": d.tipo_documento, "ruta": d.ruta_archivo_servidor} for d in docs]
             })
@@ -2196,7 +3528,6 @@ def _procesar_webhook_snp(ambiente):
 
         print(f">>> [{ambiente}] WEBHOOK BNC SNP RECIBIDO | Payload: {json.dumps(datos_banco, ensure_ascii=False)}", flush=True)
 
-        # Soportar tanto objeto único JSON {...} como lista de notificaciones [{...}]
         elementos = datos_banco if isinstance(datos_banco, list) else [datos_banco]
         resultados = []
 
@@ -2252,10 +3583,8 @@ def _procesar_webhook_snp(ambiente):
                 ['moneda', 'currency', 'tipomoneda', 'divisa']
             ) or 'VES').strip().upper()[:10]
 
-            # Aislamiento de llave única entre DEV y PROD
             referencia_almacenada = f"DEV-{referencia}" if ambiente == 'DEV' else referencia
 
-            # 1. Control de Idempotencia previo
             tx_existente = TransaccionBNC.query.filter_by(referencia=referencia_almacenada).first()
             if tx_existente:
                 resultados.append({
@@ -2265,15 +3594,14 @@ def _procesar_webhook_snp(ambiente):
                 })
                 continue
 
-            # 2. Comprobante electrónico (Nota de Consumo)
             telefono_receptor_comercio = os.environ.get('BNC_TELEFONO_COMERCIO', '584223344991')
-            ahora_str = (datetime.utcnow() - timedelta(hours=4)).strftime('%d/%m/%Y %H:%M:%S')
+            ahora_str = ahora_venezuela().strftime('%d/%m/%Y %H:%M:%S')
 
             nota_consumo = {
                 "ambiente": ambiente,
                 "tipo_servicio": "P2C Pago Móvil (Notificación Push SNP)",
-                "comercio_afiliado": "THE JAYDI'S C.A.",
-                "rif_afiliado": os.environ.get('BNC_RIF_COMERCIO', 'J-50836065-6'),
+                "comercio_afiliado": EMPRESA_RAZON_SOCIAL,
+                "rif_afiliado": EMPRESA_RIF,
                 "banco_receptor": "Banco Nacional de Crédito (BNC)",
                 "telefono_receptor_encriptado": enmascarar_telefono_bnc(telefono_receptor_comercio),
                 "telefono_emisor_encriptado": enmascarar_telefono_bnc(telefono_emisor),
@@ -2298,7 +3626,6 @@ def _procesar_webhook_snp(ambiente):
             )
             db.session.add(nueva_tx)
 
-            # 3. Conciliación automática ESTRICTAMENTE solo en ambiente PROD
             pedido_conciliado_id = None
             if ambiente == 'PROD':
                 ref_banco_digitos = normalizar_digitos(referencia)
@@ -2401,8 +3728,7 @@ def procesar_pago_c2p_bnc():
         if not all([cedula_pagador, telefono_pagador, banco_codigo, token_c2p]) or monto_ves <= 0:
             return jsonify({"status": "error", "mensaje": "Faltan datos obligatorios para el cobro C2P"}), 400
 
-        ahora = datetime.utcnow() - timedelta(hours=4)  # Hora Venezuela
-        fecha_hora_str = ahora.strftime('%d/%m/%Y %H:%M:%S')
+        fecha_hora_str = ahora_venezuela().strftime('%d/%m/%Y %H:%M:%S')
         referencia_bnc = str(random.randint(100000000, 999999999))
         codigo_autorizacion = f"AUTH-{referencia_bnc[-6:]}"
 
@@ -2429,8 +3755,8 @@ def procesar_pago_c2p_bnc():
 
         nota_consumo_c2p = {
             "modalidad": "C2P Pago Móvil",
-            "comercio_afiliado": "THE JAYDI'S C.A.",
-            "rif_afiliado": os.environ.get('BNC_RIF_COMERCIO', 'J-50836065-6'),
+            "comercio_afiliado": EMPRESA_RAZON_SOCIAL,
+            "rif_afiliado": EMPRESA_RIF,
             "banco_receptor": "Banco Nacional de Crédito (BNC)",
             "telefono_receptor_encriptado": enmascarar_telefono_bnc(telefono_receptor_comercio),
             "telefono_emisor_encriptado": enmascarar_telefono_bnc(telefono_pagador),
@@ -2498,8 +3824,7 @@ def procesar_pos_virtual_bnc():
         if not all([nombre_tarjetahabiente, cedula_tarjetahabiente, numero_tarjeta]) or monto_ves <= 0:
             return jsonify({"status": "error", "mensaje": "Faltan datos de la tarjeta para procesar el pago"}), 400
 
-        ahora = datetime.utcnow() - timedelta(hours=4)  # Hora Venezuela
-        fecha_hora_str = ahora.strftime('%d/%m/%Y %H:%M:%S')
+        fecha_hora_str = ahora_venezuela().strftime('%d/%m/%Y %H:%M:%S')
         referencia_bnc = str(random.randint(100000000, 999999999))
         codigo_autorizacion = str(random.randint(100000, 999999))
 
@@ -2523,7 +3848,7 @@ def procesar_pos_virtual_bnc():
 
         nota_consumo_pos = {
             "modalidad": "Punto de Venta Virtual",
-            "identificacion_afiliado": f"THE JAYDI'S C.A. - RIF: {os.environ.get('BNC_RIF_COMERCIO', 'J-50836065-6')}",
+            "identificacion_afiliado": f"{EMPRESA_RAZON_SOCIAL} - RIF: {EMPRESA_RIF}",
             "banco_adquiriente": "Banco Nacional de Crédito (BNC)",
             "tarjetahabiente": nombre_tarjetahabiente.upper(),
             "tarjeta_enmascarada": enmascarar_tarjeta_bnc(numero_tarjeta),
@@ -2612,6 +3937,7 @@ def verificar_pago_push_por_referencia(referencia=None):
         }), 404
     except Exception as e:
         return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
 @app.route('/api/usuario/recibos/<int:usuario_id>', methods=['GET'])
 def obtener_recibos_usuario(usuario_id):
     try:
@@ -2623,15 +3949,20 @@ def obtener_recibos_usuario(usuario_id):
             Pedido.fecha_creacion.desc()
         ).limit(50).all()
 
+        tasa_actual, _ = obtener_tasa_bcv_actual()
+
         recibos = []
         for p in pedidos:
             meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
             tx = TransaccionBNC.query.filter_by(pedido_id=p.id).first()
             nota = tx.nota_consumo if (tx and isinstance(tx.nota_consumo, dict)) else {}
+            conductor_snap = _obtener_snapshot_conductor(p.repartidor_id)
 
-            tasa = float(meta.get('tasa_bcv') or 0.0)
-            monto_usd = float(p.total or 0.0)
-            monto_ves = float(nota.get('monto_ves') or meta.get('monto_ves') or (monto_usd * tasa))
+            tasa = float(p.tasa_bcv_cierre or meta.get('tasa_bcv') or tasa_actual or 0.0)
+            monto_usd = round(float(p.total or 0.0), 2)
+            propina_usd = round(float(p.propina_usd or 0.0), 2)
+            total_con_propina = round(monto_usd + propina_usd, 2)
+            monto_ves = round(float(nota.get('monto_ves') or meta.get('monto_ves') or (total_con_propina * tasa)), 2)
             referencia = str(
                 nota.get('referencia_bancaria')
                 or nota.get('codigo_aprobacion')
@@ -2643,8 +3974,11 @@ def obtener_recibos_usuario(usuario_id):
             recibos.append({
                 'numero_recibo': str(nota.get('referencia_comercio') or meta.get('numero_recibo') or f'JAYDI-{p.id}'),
                 'pedido_id': p.id,
-                'fecha_hora': str(nota.get('fecha_hora') or (p.fecha_creacion.strftime('%d/%m/%Y %H:%M:%S') if p.fecha_creacion else '')),
+                'fecha_hora': str(nota.get('fecha_hora') or (utc_a_venezuela_str(p.fecha_creacion) if p.fecha_creacion else '')),
                 'cliente_nombre': usuario.nombre,
+                'conductor_nombre': conductor_snap['nombre_completo'],
+                'conductor_cedula': conductor_snap['cedula'],
+                'conductor_placa': conductor_snap['placa'],
                 'tipo_servicio': str(meta.get('tipo_servicio') or 'Servicio Jaydi Express'),
                 'origen': str(meta.get('origen') or ''),
                 'destino': str(meta.get('destino') or p.direccion_entrega or ''),
@@ -2654,6 +3988,8 @@ def obtener_recibos_usuario(usuario_id):
                 'codigo_aprobacion': str(nota.get('codigo_aprobacion') or referencia),
                 'telefono_emisor': str((tx.telefono_emisor if tx else '') or meta.get('telefono_emisor') or usuario.telefono or ''),
                 'monto_usd': monto_usd,
+                'propina_usd': propina_usd,
+                'total_con_propina_usd': total_con_propina,
                 'tasa_bcv': tasa,
                 'monto_ves': monto_ves,
                 'estado_transaccion': str(nota.get('estado_transaccion') or p.estado or 'REGISTRADA').upper(),
