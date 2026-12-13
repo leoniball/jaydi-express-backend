@@ -1,10 +1,12 @@
 import os
 import re
+import math
 import hmac
 import json
 import ssl
 import shutil
 import urllib.request
+import urllib.error
 import traceback
 import smtplib
 import random
@@ -21,34 +23,32 @@ from datetime import datetime, timedelta
 from sqlalchemy import text, or_, func, UniqueConstraint
 from sqlalchemy.exc import IntegrityError
 from werkzeug.utils import secure_filename
-
-# --- IMPORTAR SOCKET.IO ---
 from flask_socketio import SocketIO, emit, join_room, leave_room
-
-# --- IMPORTAR Y CARGAR VARIABLES DE ENTORNO OCULTAS ---
 from dotenv import load_dotenv
+
 load_dotenv()
 
 app = Flask(__name__)
 CORS(app)
-
-# --- INICIALIZAR SOCKET.IO ---
 socketio = SocketIO(app, cors_allowed_origins="*")
 
-# --- REGLAS FINANCIERAS GLOBALES ---
+# --- REGLAS FINANCIERAS Y OPERATIVAS GLOBALES ---
 COMISION_PLATAFORMA_PCT = float(os.environ.get('JAYDI_COMISION_PCT', '15.0'))
 MONTO_MINIMO_RETIRO_USD = float(os.environ.get('JAYDI_MIN_RETIRO_USD', '1.0'))
+TARIFA_MOTO_KM_USD = 0.65
+TARIFA_CARRO_KM_USD = 0.95
+KM_MINIMO_MOTO = 1.0
+KM_MINIMO_CARRO = 4.0
 EMPRESA_RAZON_SOCIAL = "THE JAYDI'S C.A."
 EMPRESA_RIF = os.environ.get('BNC_RIF_COMERCIO', 'J-50836065-6')
 
-# Caché en memoria para la tasa BCV oficial (se renueva cada 30 minutos)
 _BCV_CACHE = {
     "tasa": 0.0,
     "actualizado_en": None,
     "fuente": "sin_consultar"
 }
 
-# --- CONFIGURACIÓN DE LA BASE DE DATOS (NEON / FALLBACK LOCAL) ---
+# --- CONFIGURACIÓN DE BASE DE DATOS (NEON / FALLBACK LOCAL) ---
 DATABASE_URL = os.environ.get('DATABASE_URL', '').strip()
 
 if not DATABASE_URL:
@@ -59,7 +59,6 @@ elif DATABASE_URL.startswith("postgres://"):
 app.config['SQLALCHEMY_DATABASE_URI'] = DATABASE_URL
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
-# LA VACUNA ANTI-DESCONEXIÓN PARA EXPRESS Y DELIVERY
 if DATABASE_URL.startswith("postgresql://"):
     app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
         "pool_pre_ping": True,
@@ -68,20 +67,19 @@ if DATABASE_URL.startswith("postgresql://"):
 
 db = SQLAlchemy(app)
 
-# --- CONFIGURACIÓN DE SUBIDA DE ARCHIVOS (SOPORTA VIDEOS DE HASTA 150MB) ---
+# --- CONFIGURACIÓN DE SUBIDA DE ARCHIVOS ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UPLOAD_FOLDER = os.path.join(BASE_DIR, 'uploads', 'documentos')
-app.config['MAX_CONTENT_LENGTH'] = 150 * 1024 * 1024  # 150MB Límite para soportar 5 fotos + video de 120MB
+app.config['MAX_CONTENT_LENGTH'] = 150 * 1024 * 1024  # 150MB
 
 if not os.path.exists(UPLOAD_FOLDER):
     os.makedirs(UPLOAD_FOLDER)
 
-# Configuración específica para imágenes de productos reales
 UPLOAD_FOLDER_PRODUCTOS = os.path.join(BASE_DIR, 'uploads', 'productos')
 if not os.path.exists(UPLOAD_FOLDER_PRODUCTOS):
     os.makedirs(UPLOAD_FOLDER_PRODUCTOS)
 
-# --- CONFIGURACIÓN AWS S3 (NUEVO ECOSISTEMA CONDUCTORES) ---
+# --- CONFIGURACIÓN AWS S3 ---
 BUCKET_NAME = 'jaydi-drivers-kyc'
 s3_client = boto3.client(
     's3',
@@ -89,6 +87,131 @@ s3_client = boto3.client(
     aws_secret_access_key=os.environ.get('AWS_SECRET_ACCESS_KEY'),
     region_name='us-east-2'
 )
+
+
+def _get_by_id(model, pk):
+    """Reemplazo compatible con SQLAlchemy 2.0 para evitar LegacyAPIWarning."""
+    if pk is None or str(pk).strip() == '':
+        return None
+    try:
+        return db.session.get(model, int(pk))
+    except (ValueError, TypeError):
+        return None
+
+
+def _normalizar_tipo_vehiculo(raw, default='moto'):
+    texto = str(raw or '').strip().lower()
+    if 'carro' in texto or 'auto' in texto or 'sedan' in texto:
+        return 'carro'
+    if 'moto' in texto:
+        return 'moto'
+    return default
+
+
+def _calcular_distancia_vial_aprox_km(lat1, lng1, lat2, lng2):
+    try:
+        if None in (lat1, lng1, lat2, lng2):
+            return None
+        la1, lo1, la2, lo2 = float(lat1), float(lng1), float(lat2), float(lng2)
+        r = 6371.0
+        dlat = math.radians(la2 - la1)
+        dlon = math.radians(lo2 - lo1)
+        a = (
+            math.sin(dlat / 2.0) ** 2
+            + math.cos(math.radians(la1)) * math.cos(math.radians(la2)) * (math.sin(dlon / 2.0) ** 2)
+        )
+        c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+        return round(max(0.2, r * c * 1.40), 2)
+    except (ValueError, TypeError):
+        return None
+
+
+def _extraer_tipo_vehiculo_pedido(pedido):
+    meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
+    tv = str(meta.get('tipo_vehiculo') or '').strip().lower()
+    if 'carro' in tv or 'auto' in tv:
+        return 'carro'
+    if 'moto' in tv:
+        return 'moto'
+    ts = str(meta.get('tipo_servicio') or '').lower()
+    dir_txt = str(pedido.direccion_entrega or '').lower()
+    if 'carro' in ts or '[carro]' in dir_txt or ' - carro' in dir_txt:
+        return 'carro'
+    return 'moto'
+
+
+def _extraer_distancia_km_pedido(pedido):
+    meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
+    raw_dist = meta.get('distancia_km')
+    if raw_dist is not None:
+        try:
+            val = float(str(raw_dist).replace(',', '.').strip())
+            if val > 0:
+                return round(val, 2)
+        except (ValueError, TypeError):
+            pass
+    lat_o = meta.get('latitud_origen') or pedido.latitud_actual
+    lng_o = meta.get('longitud_origen') or pedido.longitud_actual
+    lat_d = meta.get('latitud_destino') or pedido.latitud_destino
+    lng_d = meta.get('longitud_destino') or pedido.longitud_destino
+    return _calcular_distancia_vial_aprox_km(lat_o, lng_o, lat_d, lng_d)
+
+
+def _estado_vehiculos_conductor(conductor, usuario=None):
+    if not conductor:
+        veh_u = _normalizar_tipo_vehiculo(usuario.vehiculo if usuario else 'moto', default='moto')
+        verif = bool(usuario.verificado) if usuario else False
+        moto_ok = verif and veh_u == 'moto'
+        carro_ok = verif and veh_u == 'carro'
+        aprobados = []
+        if moto_ok:
+            aprobados.append('moto')
+        if carro_ok:
+            aprobados.append('carro')
+        return {
+            "moto_aprobada": moto_ok,
+            "carro_aprobado": carro_ok,
+            "moto_pendiente": False,
+            "carro_pendiente": False,
+            "vehiculo_activo": veh_u,
+            "vehiculos_aprobados": aprobados,
+            "placa_moto": (usuario.placa or "").strip() if (usuario and veh_u == 'moto') else "",
+            "placa_carro": (usuario.placa or "").strip() if (usuario and veh_u == 'carro') else "",
+        }
+
+    moto_ok = bool(conductor.moto_aprobada)
+    carro_ok = bool(conductor.carro_aprobado)
+
+    if conductor.estado == 'approved' and not moto_ok and not carro_ok:
+        tipo_base = _normalizar_tipo_vehiculo(conductor.tipo_vehiculo or (usuario.vehiculo if usuario else 'moto'))
+        if tipo_base == 'carro':
+            carro_ok = True
+        else:
+            moto_ok = True
+
+    activo = _normalizar_tipo_vehiculo(conductor.vehiculo_activo or conductor.tipo_vehiculo or 'moto')
+    if activo == 'carro' and not carro_ok and moto_ok:
+        activo = 'moto'
+    elif activo == 'moto' and not moto_ok and carro_ok:
+        activo = 'carro'
+
+    aprobados = []
+    if moto_ok:
+        aprobados.append('moto')
+    if carro_ok:
+        aprobados.append('carro')
+
+    return {
+        "moto_aprobada": moto_ok,
+        "carro_aprobado": carro_ok,
+        "moto_pendiente": bool(conductor.moto_pendiente),
+        "carro_pendiente": bool(conductor.carro_pendiente),
+        "vehiculo_activo": activo,
+        "vehiculos_aprobados": aprobados,
+        "placa_moto": (conductor.placa_moto or "").strip(),
+        "placa_carro": (conductor.placa_carro or "").strip(),
+    }
+
 
 def upload_document_to_s3(file_obj, filename):
     ext = filename.rsplit('.', 1)[1].lower() if '.' in filename else 'jpg'
@@ -108,22 +231,22 @@ def upload_document_to_s3(file_obj, filename):
         print(f"Error subiendo a S3: {e}", flush=True)
         return None
 
+
 def get_presigned_url(object_key, expiration=3600):
     if not object_key:
         return None
     try:
-        url = s3_client.generate_presigned_url(
+        return s3_client.generate_presigned_url(
             'get_object',
             Params={'Bucket': BUCKET_NAME, 'Key': object_key},
             ExpiresIn=expiration
         )
-        return url
     except Exception as e:
         print(f"Error generando Presigned URL: {e}", flush=True)
         return None
 
+
 def delete_document_from_s3(object_key):
-    """Eliminación segura en AWS S3 sin interrumpir el borrado de cuenta si el archivo no existe."""
     if not object_key:
         return
     try:
@@ -132,22 +255,20 @@ def delete_document_from_s3(object_key):
     except Exception as e:
         print(f"⚠️ Aviso eliminando objeto S3 ({object_key}): {e}", flush=True)
 
+
 # --- UTILIDADES DE TIEMPO (VENEZUELA UTC-4) Y TASA BCV ---
 
 def ahora_venezuela():
-    """Hora oficial de Venezuela (VET, UTC-4 sin horario de verano)."""
     return datetime.utcnow() - timedelta(hours=4)
+
 
 def utc_a_venezuela_str(dt_utc, formato="%d/%m/%Y %H:%M:%S"):
     if not dt_utc:
         return ahora_venezuela().strftime(formato)
     return (dt_utc - timedelta(hours=4)).strftime(formato)
 
+
 def obtener_tasa_bcv_actual(forzar=False):
-    """
-    Obtiene la tasa oficial del dólar BCV con caché de 30 minutos y múltiples respaldos
-    para nunca bloquear un cierre de carrera, propina o retiro.
-    """
     ahora = datetime.utcnow()
     if (
         not forzar
@@ -191,11 +312,9 @@ def obtener_tasa_bcv_actual(forzar=False):
         except Exception as e:
             print(f"⚠️ Aviso consultando tasa BCV ({fuente}): {e}", flush=True)
 
-    # Respaldo 1: último valor en caché
     if _BCV_CACHE["tasa"] > 0:
         return _BCV_CACHE["tasa"], "cache_previo"
 
-    # Respaldo 2: última tasa registrada en el libro contable
     try:
         ultima_tx = WalletTransaccion.query.filter(
             WalletTransaccion.tasa_bcv > 0
@@ -208,7 +327,6 @@ def obtener_tasa_bcv_actual(forzar=False):
     except Exception:
         pass
 
-    # Respaldo 3: variable de entorno configurable en Render
     try:
         fallback_env = float(os.environ.get('TASA_BCV_FALLBACK', '0') or 0)
         if fallback_env > 0:
@@ -218,18 +336,13 @@ def obtener_tasa_bcv_actual(forzar=False):
 
     return 0.0, "no_disponible"
 
+
 def es_metodo_efectivo(metodo_texto):
     m = str(metodo_texto or '').strip().lower()
     return any(k in m for k in ('efectivo', 'cash', 'mano', 'divisa fisica', 'divisa física'))
 
+
 def calcular_nivel_conductor(viajes_completados, promedio_estrellas):
-    """
-    Calcula el nivel real del conductor basado en viajes culminados y calificación real.
-    - Bronce: 0 - 19 viajes
-    - Plata: 20 - 49 viajes y >= 4.3 estrellas
-    - Oro: 50 - 149 viajes y >= 4.6 estrellas
-    - Diamante: 150+ viajes y >= 4.8 estrellas
-    """
     viajes = int(viajes_completados or 0)
     rating = float(promedio_estrellas or 5.0)
 
@@ -281,16 +394,10 @@ def calcular_nivel_conductor(viajes_completados, promedio_estrellas):
             "beneficio": "Completa 20 viajes con 4.3★ o más para ascender a Plata."
         }
 
+
 def obtener_estado_ventana_retiro():
-    """
-    Regla estricta de negocio validada en el servidor:
-    El botón de retiro SOLO se habilita los SÁBADOS desde las 6:00 PM (18:00:00)
-    hasta exactamente las 11:59:59 PM (23:59:59) hora de Venezuela (UTC-4).
-    """
     ahora_ve = ahora_venezuela()
     modo_pruebas_retiro = os.environ.get('ALLOW_TEST_WITHDRAWAL', 'false').strip().lower() == 'true'
-
-    # En Python weekday(): Lunes=0, ..., Viernes=4, Sábado=5, Domingo=6
     en_horario_real = (ahora_ve.weekday() == 5 and 18 <= ahora_ve.hour <= 23)
     en_ventana = en_horario_real or modo_pruebas_retiro
 
@@ -320,6 +427,7 @@ def obtener_estado_ventana_retiro():
         "segundos_para_cierre": segundos_para_cierre,
     }
 
+
 # --- MODELOS DE DATOS ---
 
 class Usuario(db.Model):
@@ -343,6 +451,7 @@ class Usuario(db.Model):
     ultima_conexion = db.Column(db.DateTime, default=datetime.utcnow)
     perfil_conductor = db.relationship('Conductor', backref='usuario_relacion', uselist=False, lazy=True)
 
+
 class Conductor(db.Model):
     __tablename__ = 'conductores'
     id = db.Column(db.Integer, primary_key=True)
@@ -361,11 +470,25 @@ class Conductor(db.Model):
     video_vehiculo_key = db.Column(db.String(255), nullable=True)
     estado = db.Column(db.String(20), default='pending')
 
+    # Vehículos Moto/Carro y Cascos (AWS S3)
+    tipo_vehiculo = db.Column(db.String(20), default='moto')
+    vehiculo_activo = db.Column(db.String(20), default='moto')
+    placa_moto = db.Column(db.String(20), nullable=True)
+    placa_carro = db.Column(db.String(20), nullable=True)
+    moto_aprobada = db.Column(db.Boolean, default=False)
+    carro_aprobado = db.Column(db.Boolean, default=False)
+    moto_pendiente = db.Column(db.Boolean, default=False)
+    carro_pendiente = db.Column(db.Boolean, default=False)
+    tipo_casco = db.Column(db.String(40), nullable=True)
+    cascos_buen_estado = db.Column(db.Boolean, default=False)
+    casco_conductor_key = db.Column(db.String(255), nullable=True)
+    casco_pasajero_key = db.Column(db.String(255), nullable=True)
+
     banco_pago = db.Column(db.String(100), nullable=True)
     cedula_pago = db.Column(db.String(50), nullable=True)
     telefono_pago = db.Column(db.String(50), nullable=True)
-
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
 
 class Comercio(db.Model):
     __tablename__ = 'comercio'
@@ -376,6 +499,7 @@ class Comercio(db.Model):
     categoria = db.Column(db.String(50))
     productos = db.relationship('Producto', backref='comercio', lazy=True)
 
+
 class Producto(db.Model):
     __tablename__ = 'producto'
     id = db.Column(db.Integer, primary_key=True)
@@ -385,6 +509,7 @@ class Producto(db.Model):
     stock = db.Column(db.Integer, default=0)
     imagen_url = db.Column(db.String(500))
     comercio_id = db.Column(db.Integer, db.ForeignKey('comercio.id'), nullable=False)
+
 
 class Pedido(db.Model):
     __tablename__ = 'pedidos'
@@ -406,13 +531,13 @@ class Pedido(db.Model):
     calificacion_cliente = db.Column(db.Integer, nullable=True)
     resena_cliente = db.Column(db.Text, nullable=True)
     notificado_conductor_fin = db.Column(db.Boolean, default=False)
-    # --- CAMPOS FINANCIEROS DEL VIAJE ---
     propina_usd = db.Column(db.Float, default=0.0)
     comision_porcentaje = db.Column(db.Float, default=15.0)
     comision_usd = db.Column(db.Float, default=0.0)
     neto_conductor_usd = db.Column(db.Float, default=0.0)
     tasa_bcv_cierre = db.Column(db.Float, default=0.0)
     fecha_culminacion = db.Column(db.DateTime, nullable=True)
+
 
 class Mensaje(db.Model):
     __tablename__ = 'mensajes'
@@ -422,12 +547,14 @@ class Mensaje(db.Model):
     texto = db.Column(db.Text, nullable=False)
     fecha = db.Column(db.DateTime, default=datetime.utcnow)
 
+
 class DocumentoRepartidor(db.Model):
     __tablename__ = 'documentos_repartidor'
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer, db.ForeignKey('usuario.id'), nullable=False)
     tipo_documento = db.Column(db.String(50), nullable=False)
     ruta_archivo_servidor = db.Column(db.String(255), nullable=False)
+
 
 class CodigoOTP(db.Model):
     __tablename__ = 'codigos_otp'
@@ -437,13 +564,13 @@ class CodigoOTP(db.Model):
     proposito = db.Column(db.String(50), nullable=False)
     fecha_expiracion = db.Column(db.DateTime, nullable=False)
 
-# --- MODELO BNC PARA CONCILIACIÓN E IDEMPOTENCIA (EVITAR DUPLICADOS Y SEPARAR DEV/PROD) ---
+
 class TransaccionBNC(db.Model):
     __tablename__ = 'transacciones_bnc'
     id = db.Column(db.Integer, primary_key=True)
     referencia = db.Column(db.String(100), unique=True, nullable=False)
-    ambiente = db.Column(db.String(10), default='PROD', nullable=False)  # 'DEV' o 'PROD'
-    tipo_operacion = db.Column(db.String(50), default='SNP_P2C')         # SNP_P2C, C2P, POS_VIRTUAL
+    ambiente = db.Column(db.String(10), default='PROD', nullable=False)
+    tipo_operacion = db.Column(db.String(50), default='SNP_P2C')
     monto = db.Column(db.Float, nullable=False)
     moneda = db.Column(db.String(10), default='VES')
     telefono_emisor = db.Column(db.String(50), nullable=True)
@@ -453,7 +580,7 @@ class TransaccionBNC(db.Model):
     datos_completos = db.Column(db.JSON, nullable=True)
     procesado_en = db.Column(db.DateTime, default=datetime.utcnow)
 
-# --- MODELO DE SOLICITUDES DE RETIRO (PAGO MÓVIL SÁBADOS 6:00 PM - 11:59 PM) ---
+
 class SolicitudRetiro(db.Model):
     __tablename__ = 'solicitudes_retiro'
     id = db.Column(db.Integer, primary_key=True)
@@ -466,7 +593,7 @@ class SolicitudRetiro(db.Model):
     telefono_pago = db.Column(db.String(50), nullable=False)
     conductor_nombre_completo = db.Column(db.String(150), nullable=True)
     conductor_cedula = db.Column(db.String(50), nullable=True)
-    estado = db.Column(db.String(30), default='pendiente', nullable=False)  # pendiente, pagado, rechazado
+    estado = db.Column(db.String(30), default='pendiente', nullable=False)
     referencia_pago = db.Column(db.String(100), nullable=True)
     nota_admin = db.Column(db.Text, nullable=True)
     numero_recibo = db.Column(db.String(60), unique=True, nullable=False)
@@ -474,7 +601,7 @@ class SolicitudRetiro(db.Model):
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     procesado_at = db.Column(db.DateTime, nullable=True)
 
-# --- LIBRO CONTABLE INMUTABLE (MONEDERO CONDUCTOR + HISTORIAL DE PAGOS CLIENTE) ---
+
 class WalletTransaccion(db.Model):
     __tablename__ = 'wallet_transacciones'
     __table_args__ = (
@@ -482,13 +609,11 @@ class WalletTransaccion(db.Model):
     )
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer, db.ForeignKey('usuario.id'), nullable=False, index=True)
-    rol_cuenta = db.Column(db.String(20), nullable=False, default='conductor')  # 'conductor' o 'cliente'
+    rol_cuenta = db.Column(db.String(20), nullable=False, default='conductor')
     pedido_id = db.Column(db.Integer, db.ForeignKey('pedidos.id'), nullable=True, index=True)
     retiro_id = db.Column(db.Integer, db.ForeignKey('solicitudes_retiro.id'), nullable=True)
     contraparte_nombre = db.Column(db.String(120), nullable=True)
     tipo = db.Column(db.String(40), nullable=False)
-    # Tipos conductor: carrera_digital, carrera_efectivo, propina_recibida, retiro, reverso_retiro
-    # Tipos cliente:   pago_carrera_cliente, propina_enviada_cliente
     es_efectivo = db.Column(db.Boolean, default=False)
     afecta_saldo = db.Column(db.Boolean, default=True)
     monto_bruto_usd = db.Column(db.Float, default=0.0)
@@ -502,9 +627,10 @@ class WalletTransaccion(db.Model):
     metodo_pago = db.Column(db.String(60), default='Pago Móvil')
     numero_recibo = db.Column(db.String(60), unique=True, nullable=False)
     descripcion = db.Column(db.Text, nullable=True)
-    estado = db.Column(db.String(30), default='confirmado')  # confirmado, pendiente, pagado, rechazado
+    estado = db.Column(db.String(30), default='confirmado')
     datos_recibo = db.Column(db.JSON, nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+
 
 def sincronizar_columnas_bd():
     comandos_sql = [
@@ -538,6 +664,21 @@ def sincronizar_columnas_bd():
         "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS telefono_pago VARCHAR(50);",
         "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS video_vehiculo_key VARCHAR(255);",
         "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS anio_vehiculo INTEGER;",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS tipo_vehiculo VARCHAR(20) DEFAULT 'moto';",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS vehiculo_activo VARCHAR(20) DEFAULT 'moto';",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS placa_moto VARCHAR(20);",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS placa_carro VARCHAR(20);",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS moto_aprobada BOOLEAN DEFAULT FALSE;",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS carro_aprobado BOOLEAN DEFAULT FALSE;",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS moto_pendiente BOOLEAN DEFAULT FALSE;",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS carro_pendiente BOOLEAN DEFAULT FALSE;",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS tipo_casco VARCHAR(40);",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS cascos_buen_estado BOOLEAN DEFAULT FALSE;",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS casco_conductor_key VARCHAR(255);",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS casco_pasajero_key VARCHAR(255);",
+        "UPDATE conductores SET tipo_vehiculo = 'moto' WHERE tipo_vehiculo IS NULL;",
+        "UPDATE conductores SET vehiculo_activo = 'moto' WHERE vehiculo_activo IS NULL;",
+        "UPDATE conductores SET moto_aprobada = TRUE WHERE estado = 'approved' AND (moto_aprobada IS NULL OR moto_aprobada = FALSE) AND (carro_aprobado IS NULL OR carro_aprobado = FALSE);",
         "ALTER TABLE transacciones_bnc ADD COLUMN IF NOT EXISTS ambiente VARCHAR(10) DEFAULT 'PROD';",
         "ALTER TABLE transacciones_bnc ADD COLUMN IF NOT EXISTS tipo_operacion VARCHAR(50) DEFAULT 'SNP_P2C';",
         "ALTER TABLE transacciones_bnc ADD COLUMN IF NOT EXISTS moneda VARCHAR(10) DEFAULT 'VES';",
@@ -556,16 +697,17 @@ def sincronizar_columnas_bd():
         except Exception:
             db.session.rollback()
 
+
 with app.app_context():
     db.create_all()
     sincronizar_columnas_bd()
-    print("¡Base de Datos Sincronizada con Módulo BNC + Libro Contable Wallet + Retiros!", flush=True)
+    print("¡Base de Datos Sincronizada con Moto/Carro + Cascos S3 + BNC + Wallet Ledger!", flush=True)
+
 
 # --- MOTOR CONTABLE (LEDGER REAL PARA CONDUCTORES Y CLIENTES) ---
 
 def _obtener_snapshot_conductor(conductor_user_id):
-    """Recopila los datos fiscales/operativos reales del conductor para incrustar en el recibo PDF."""
-    u = Usuario.query.get(conductor_user_id) if conductor_user_id else None
+    u = _get_by_id(Usuario, conductor_user_id) if conductor_user_id else None
     c = Conductor.query.filter_by(user_id=conductor_user_id).first() if conductor_user_id else None
 
     if c:
@@ -577,6 +719,9 @@ def _obtener_snapshot_conductor(conductor_user_id):
         banco_pago = c.banco_pago or ""
         cedula_pago = c.cedula_pago or ""
         telefono_pago = c.telefono_pago or ""
+        veh_estado = _estado_vehiculos_conductor(c, u)
+        vehiculo_label = "Carro" if veh_estado["vehiculo_activo"] == "carro" else "Moto"
+        placa_activa = veh_estado["placa_carro"] if veh_estado["vehiculo_activo"] == "carro" else veh_estado["placa_moto"]
     elif u:
         nombre_completo = f"{u.nombre} {u.apellido or ''}".strip()
         cedula = "No registrada"
@@ -584,6 +729,8 @@ def _obtener_snapshot_conductor(conductor_user_id):
         banco_pago = ""
         cedula_pago = ""
         telefono_pago = ""
+        vehiculo_label = u.vehiculo or "Vehículo registrado"
+        placa_activa = u.placa or ""
     else:
         nombre_completo = "Conductor Jaydi"
         cedula = "No registrada"
@@ -591,6 +738,8 @@ def _obtener_snapshot_conductor(conductor_user_id):
         banco_pago = ""
         cedula_pago = ""
         telefono_pago = ""
+        vehiculo_label = "Vehículo registrado"
+        placa_activa = ""
 
     return {
         "conductor_id": conductor_user_id,
@@ -598,16 +747,16 @@ def _obtener_snapshot_conductor(conductor_user_id):
         "usuario_alias": u.nombre if u else nombre_completo,
         "cedula": cedula,
         "telefono": telefono,
-        "vehiculo": (u.vehiculo if u else "") or "Vehículo registrado",
-        "placa": (u.placa if u else "") or "N/A",
+        "vehiculo": vehiculo_label,
+        "placa": placa_activa or ((u.placa if u else "") or "N/A"),
         "banco_pago": banco_pago,
         "cedula_pago": cedula_pago,
         "telefono_pago": telefono_pago,
         "pago_movil_completo": bool(banco_pago.strip() and cedula_pago.strip() and telefono_pago.strip()),
     }
 
+
 def _recalcular_saldo_conductor(conductor_user_id):
-    """Recalcula el saldo real retirable sumando exclusivamente asientos del libro contable."""
     total = db.session.query(
         func.coalesce(func.sum(WalletTransaccion.monto_neto_usd), 0.0)
     ).filter(
@@ -618,16 +767,13 @@ def _recalcular_saldo_conductor(conductor_user_id):
     ).scalar()
     saldo_limpio = round(max(0.0, float(total or 0.0)), 2)
 
-    u = Usuario.query.get(conductor_user_id)
+    u = _get_by_id(Usuario, conductor_user_id)
     if u:
         u.saldo = saldo_limpio
     return saldo_limpio
 
+
 def _registrar_asientos_de_viaje_entregado(pedido, tasa_override=0.0):
-    """
-    Crea de forma idempotente (sin duplicados) los asientos contables del conductor (-15% comisión)
-    y del cliente para un viaje culminado, incrustando la factura/recibo completo listo para PDF.
-    """
     if not pedido or pedido.estado != 'entregado':
         return None
 
@@ -653,7 +799,6 @@ def _registrar_asientos_de_viaje_entregado(pedido, tasa_override=0.0):
     comision_ves = round(comision_usd * tasa, 2) if tasa > 0 else round(monto_bruto_ves * (comision_pct / 100.0), 2)
     neto_conductor_ves = round(monto_bruto_ves - comision_ves, 2)
 
-    # Guardar totales contables en el pedido
     pedido.comision_porcentaje = comision_pct
     pedido.comision_usd = comision_usd
     pedido.neto_conductor_usd = neto_conductor_usd
@@ -662,7 +807,7 @@ def _registrar_asientos_de_viaje_entregado(pedido, tasa_override=0.0):
     if not pedido.fecha_culminacion:
         pedido.fecha_culminacion = pedido.fecha_creacion or datetime.utcnow()
 
-    cliente = Usuario.query.get(pedido.id_usuario)
+    cliente = _get_by_id(Usuario, pedido.id_usuario)
     cliente_nombre = f"{cliente.nombre} {cliente.apellido or ''}".strip() if cliente else "Cliente Jaydi"
     conductor_snap = _obtener_snapshot_conductor(pedido.repartidor_id)
     fecha_ve = utc_a_venezuela_str(pedido.fecha_culminacion or pedido.fecha_creacion)
@@ -675,7 +820,6 @@ def _registrar_asientos_de_viaje_entregado(pedido, tasa_override=0.0):
 
     tx_conductor = None
 
-    # 1. ASIENTO DEL CONDUCTOR (SOLO SI HAY CONDUCTOR ASIGNADO)
     if pedido.repartidor_id:
         tipo_tx_cond = 'carrera_efectivo' if efectivo else 'carrera_digital'
         tx_existente_cond = WalletTransaccion.query.filter_by(
@@ -745,7 +889,6 @@ def _registrar_asientos_de_viaje_entregado(pedido, tasa_override=0.0):
         else:
             tx_conductor = tx_existente_cond
 
-    # 2. ASIENTO DEL CLIENTE (HISTORIAL DE PAGOS REALES DEL CLIENTE)
     tx_existente_cli = WalletTransaccion.query.filter_by(
         user_id=pedido.id_usuario,
         pedido_id=pedido.id,
@@ -808,12 +951,8 @@ def _registrar_asientos_de_viaje_entregado(pedido, tasa_override=0.0):
 
     return tx_conductor
 
+
 def _registrar_propina_en_ledger(pedido, propina_usd, metodo_pago_propina="Pago Móvil", tasa_override=0.0):
-    """
-    Acredita el 100% de la propina (0% comisión) al monedero del conductor
-    y registra el movimiento espejo en el historial de pagos del cliente.
-    Idempotente: bloquea doble propina en la misma carrera.
-    """
     monto_propina = round(float(propina_usd or 0.0), 2)
     if monto_propina <= 0:
         return False, "El monto de la propina debe ser mayor a $0.00", None
@@ -845,7 +984,7 @@ def _registrar_propina_en_ledger(pedido, propina_usd, metodo_pago_propina="Pago 
     meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
     destino = str(meta.get('destino') or pedido.direccion_entrega or '')
     origen = str(meta.get('origen') or 'Ubicación del cliente')
-    cliente = Usuario.query.get(pedido.id_usuario)
+    cliente = _get_by_id(Usuario, pedido.id_usuario)
     cliente_nombre = f"{cliente.nombre} {cliente.apellido or ''}".strip() if cliente else "Cliente Jaydi"
     conductor_snap = _obtener_snapshot_conductor(pedido.repartidor_id)
 
@@ -937,11 +1076,8 @@ def _registrar_propina_en_ledger(pedido, propina_usd, metodo_pago_propina="Pago 
 
     return True, "Propina acreditada al monedero del conductor", tx_drv
 
+
 def _sincronizar_historial_previo_usuario(user_id, rol='conductor'):
-    """
-    Asegura que viajes ya culminados anteriormente en Neon queden reflejados
-    en el libro contable con -15% y tasa BCV para no iniciar el monedero en cero.
-    """
     try:
         if rol == 'conductor':
             viajes = Pedido.query.filter_by(repartidor_id=user_id, estado='entregado').all()
@@ -966,6 +1102,7 @@ def _sincronizar_historial_previo_usuario(user_id, rol='conductor'):
     except Exception as e:
         db.session.rollback()
         print(f"⚠️ Aviso sincronizando historial previo ({rol} #{user_id}): {e}", flush=True)
+
 
 def _serializar_transaccion_wallet(tx):
     return {
@@ -994,6 +1131,7 @@ def _serializar_transaccion_wallet(tx):
         "recibo_pdf": tx.datos_recibo or {}
     }
 
+
 # --- MOTOR DE ENVÍO DE CORREOS MULTICANAL ---
 def enviar_correo_otp(destinatario, codigo, proposito):
     print(f"🔑 >>> [OTP JAYDI] Correo: {destinatario} | Código: {codigo} | Propósito: {proposito} <<<", flush=True)
@@ -1002,6 +1140,8 @@ def enviar_correo_otp(destinatario, codigo, proposito):
     password = (os.environ.get('SMTP_PASSWORD') or os.environ.get('MAIL_PASSWORD') or '').replace(' ', '').strip()
     url_script = os.environ.get('GOOGLE_SCRIPT_URL', '').strip()
     brevo_key = os.environ.get('BREVO_API_KEY', '').strip()
+    resend_key = os.environ.get('RESEND_API_KEY', '').strip()
+    resend_from = (os.environ.get('RESEND_FROM_EMAIL') or remitente or 'onboarding@resend.dev').strip()
 
     if proposito == 'registro':
         asunto = "Tu código de verificación - Jaydi Express"
@@ -1028,8 +1168,35 @@ def enviar_correo_otp(destinatario, codigo, proposito):
                 if resp.status in (200, 201, 202):
                     print(f"✅ Correo OTP enviado vía HTTPS (Brevo) a {destinatario}", flush=True)
                     return True
+        except urllib.error.HTTPError as e_http:
+            detalle = e_http.read().decode('utf-8', errors='ignore')
+            print(f"⚠️ Aviso API Brevo (HTTP {e_http.code}): {detalle}. Probando siguiente canal...", flush=True)
         except Exception as e_api:
             print(f"⚠️ Aviso API Brevo ({e_api}). Probando siguiente canal...", flush=True)
+
+    if resend_key:
+        try:
+            payload = json.dumps({
+                "from": f"Jaydi Express <{resend_from}>",
+                "to": [destinatario],
+                "subject": asunto,
+                "text": cuerpo
+            }).encode('utf-8')
+            req = urllib.request.Request(
+                "https://api.resend.com/emails",
+                data=payload,
+                headers={'Authorization': f'Bearer {resend_key}', 'Content-Type': 'application/json'},
+                method='POST'
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if resp.status in (200, 201, 202):
+                    print(f"✅ Correo OTP enviado vía HTTPS (Resend) a {destinatario}", flush=True)
+                    return True
+        except urllib.error.HTTPError as e_http:
+            detalle = e_http.read().decode('utf-8', errors='ignore')
+            print(f"⚠️ Aviso API Resend (HTTP {e_http.code}): {detalle}. Probando siguiente canal...", flush=True)
+        except Exception as e_rs:
+            print(f"⚠️ Aviso API Resend ({e_rs}). Probando siguiente canal...", flush=True)
 
     if url_script:
         try:
@@ -1040,43 +1207,43 @@ def enviar_correo_otp(destinatario, codigo, proposito):
                     print(f"✅ Correo OTP enviado vía HTTPS (Google Script) a {destinatario}", flush=True)
                     return True
         except Exception as e_gs:
-            print(f"⚠️ Aviso Google Script ({e_gs}). Probando SMTP directo...", flush=True)
+            print(f"⚠️ Aviso Google Script ({e_gs}).", flush=True)
 
-    if not remitente or not password:
-        print("⚠️ AVISO: Credenciales SMTP no configuradas en Render. Usa el código impreso arriba en los Logs.", flush=True)
-        return True
+    if os.environ.get('ENABLE_SMTP_FALLBACK', 'false').strip().lower() == 'true' and remitente and password:
+        msg = MIMEMultipart()
+        msg['From'] = f"Jaydi Express <{remitente}>"
+        msg['To'] = destinatario
+        msg['Subject'] = asunto
+        msg.attach(MIMEText(cuerpo, 'plain', 'utf-8'))
+        contexto_ssl = ssl.create_default_context()
 
-    msg = MIMEMultipart()
-    msg['From'] = f"Jaydi Express <{remitente}>"
-    msg['To'] = destinatario
-    msg['Subject'] = asunto
-    msg.attach(MIMEText(cuerpo, 'plain', 'utf-8'))
+        try:
+            with smtplib.SMTP_SSL('smtp.gmail.com', 465, timeout=10, context=contexto_ssl) as server:
+                server.login(remitente, password)
+                server.send_message(msg)
+            print(f"✅ Correo OTP enviado por puerto 465 (SSL) a {destinatario}", flush=True)
+            return True
+        except Exception as e_ssl:
+            print(f"⚠️ Falló puerto 465 ({e_ssl}). Probando puerto 587...", flush=True)
 
-    contexto_ssl = ssl.create_default_context()
+        try:
+            with smtplib.SMTP('smtp.gmail.com', 587, timeout=10) as server:
+                server.ehlo()
+                server.starttls(context=contexto_ssl)
+                server.ehlo()
+                server.login(remitente, password)
+                server.send_message(msg)
+            print(f"✅ Correo OTP enviado por puerto 587 (TLS) a {destinatario}", flush=True)
+            return True
+        except Exception as e_tls:
+            print(f"⚠️ Aviso SMTP ({e_tls}). Usa el código {codigo} mostrado en los Logs de Render.", flush=True)
+            return True
 
-    try:
-        with smtplib.SMTP_SSL('smtp.gmail.com', 465, timeout=10, context=contexto_ssl) as server:
-            server.login(remitente, password)
-            server.send_message(msg)
-        print(f"✅ Correo OTP enviado por puerto 465 (SSL) a {destinatario}", flush=True)
-        return True
-    except Exception as e_ssl:
-        print(f"⚠️ Falló puerto 465 ({e_ssl}). Probando puerto 587...", flush=True)
+    print(f"⚠️ Ningún canal de correo respondió OK. Usa el código {codigo} mostrado en los Logs de Render.", flush=True)
+    return True
 
-    try:
-        with smtplib.SMTP('smtp.gmail.com', 587, timeout=10) as server:
-            server.ehlo()
-            server.starttls(context=contexto_ssl)
-            server.ehlo()
-            server.login(remitente, password)
-            server.send_message(msg)
-        print(f"✅ Correo OTP enviado por puerto 587 (TLS) a {destinatario}", flush=True)
-        return True
-    except Exception as e_tls:
-        print(f"⚠️ Aviso SMTP ({e_tls}). Usa el código {codigo} mostrado en los Logs de Render.", flush=True)
-        return True
 
-# --- EVENTOS WEBSOCKET PARA EL CHAT EN VIVO Y RASTREO ---
+# --- EVENTOS WEBSOCKET PARA EL CHAT EN VIVO ---
 
 @socketio.on('unirse_sala_pedido')
 def handle_join_room(data):
@@ -1086,6 +1253,7 @@ def handle_join_room(data):
         join_room(room)
         print(f"Usuario se unió a la sala del chat: {room}", flush=True)
 
+
 @socketio.on('salir_sala_pedido')
 def handle_leave_room(data):
     pedido_id = data.get('pedido_id')
@@ -1093,6 +1261,7 @@ def handle_leave_room(data):
         room = f"pedido_{pedido_id}"
         leave_room(room)
         print(f"Usuario abandonó la sala del chat: {room}", flush=True)
+
 
 @socketio.on('enviar_mensaje_pedido')
 def handle_send_message(data):
@@ -1121,6 +1290,7 @@ def handle_send_message(data):
             db.session.rollback()
             print(f"Error al guardar o emitir mensaje vía socket: {e}", flush=True)
 
+
 # ==============================================================================
 # --- MÓDULO MONEDERO, PROPINAS, HISTORIAL FINANCIERO, NIVELES Y RETIROS ---
 # ==============================================================================
@@ -1137,18 +1307,11 @@ def endpoint_tasa_bcv():
         "hora_ve": ahora_ve.strftime("%I:%M %p")
     }), 200
 
+
 @app.route('/api/wallet/conductor/<int:user_id>', methods=['GET'])
 def obtener_wallet_conductor(user_id):
-    """
-    Endpoint maestro del Monedero del Conductor:
-    - Saldo retirable real (calculado del libro contable con -15% de comisión y 100% propinas)
-    - Estrellas reales y Nivel real (Bronce / Plata / Oro / Diamante)
-    - Validación estricta de ventana de retiro (Sábados 6:00 PM - 11:59 PM hora Venezuela)
-    - Datos de Pago Móvil del conductor
-    - Historial completo de carreras, propinas y retiros con recibos listos para PDF
-    """
     try:
-        usuario = Usuario.query.get(user_id)
+        usuario = _get_by_id(Usuario, user_id)
         if not usuario:
             return jsonify({"status": "error", "mensaje": "Conductor no encontrado"}), 404
 
@@ -1158,7 +1321,6 @@ def obtener_wallet_conductor(user_id):
         saldo_disponible = _recalcular_saldo_conductor(user_id)
         db.session.commit()
 
-        # Estadísticas reales de reseñas y viajes completados
         viajes_entregados = Pedido.query.filter_by(repartidor_id=user_id, estado='entregado').all()
         viajes_validos = [
             p for p in viajes_entregados
@@ -1174,7 +1336,6 @@ def obtener_wallet_conductor(user_id):
         promedio_estrellas = round(sum(califs) / len(califs), 2) if califs else 5.0
         nivel_info = calcular_nivel_conductor(total_viajes_reales, promedio_estrellas)
 
-        # Transacciones del conductor
         transacciones = WalletTransaccion.query.filter_by(
             user_id=user_id,
             rol_cuenta='conductor'
@@ -1206,7 +1367,6 @@ def obtener_wallet_conductor(user_id):
             elif tx.tipo == 'carrera_efectivo':
                 total_efectivo_cobrado += float(tx.monto_bruto_usd or 0.0)
 
-        # Solicitudes de retiro
         retiros = SolicitudRetiro.query.filter_by(
             conductor_user_id=user_id
         ).order_by(SolicitudRetiro.created_at.desc()).limit(30).all()
@@ -1283,15 +1443,9 @@ def obtener_wallet_conductor(user_id):
         print("ERROR EN WALLET CONDUCTOR:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
+
 @app.route('/api/wallet/retiro', methods=['POST'])
 def solicitar_retiro_conductor():
-    """
-    Procesa la solicitud de retiro del conductor validando estrictamente en el servidor:
-    1) Sábado entre 6:00 PM y 11:59 PM hora Venezuela (UTC-4)
-    2) Datos de Pago Móvil completos
-    3) Sin otro retiro pendiente
-    4) Saldo disponible suficiente en el libro contable
-    """
     try:
         datos = request.get_json() or {}
         raw_uid = datos.get('user_id') or datos.get('conductor_id')
@@ -1299,7 +1453,7 @@ def solicitar_retiro_conductor():
             return jsonify({"status": "error", "exito": False, "mensaje": "ID de conductor requerido"}), 400
 
         user_id = int(raw_uid)
-        usuario = Usuario.query.get(user_id)
+        usuario = _get_by_id(Usuario, user_id)
         if not usuario:
             return jsonify({"status": "error", "exito": False, "mensaje": "Conductor no encontrado"}), 404
 
@@ -1452,13 +1606,9 @@ def solicitar_retiro_conductor():
         print("ERROR EN SOLICITAR RETIRO:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
 
+
 @app.route('/api/rides/propina', methods=['POST'])
 def agregar_propina_carrera():
-    """
-    Permite al cliente dejar propina al finalizar una carrera.
-    Se acredita 100% (0% comisión) al monedero del conductor y queda registrada
-    en el historial de pagos del cliente y del conductor con recibo PDF.
-    """
     try:
         datos = request.get_json() or {}
         pedido_id = datos.get('pedido_id')
@@ -1477,7 +1627,7 @@ def agregar_propina_carrera():
         if monto <= 0 or monto > 500:
             return jsonify({"status": "error", "exito": False, "mensaje": "La propina debe ser mayor a $0.00 y menor a $500.00"}), 400
 
-        pedido = Pedido.query.get(int(pedido_id))
+        pedido = _get_by_id(Pedido, pedido_id)
         if not pedido:
             return jsonify({"status": "error", "exito": False, "mensaje": "Viaje no encontrado"}), 404
 
@@ -1518,15 +1668,11 @@ def agregar_propina_carrera():
         print("ERROR AGREGANDO PROPINA:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
 
+
 @app.route('/api/wallet/cliente/<int:user_id>', methods=['GET'])
 def obtener_historial_pagos_cliente(user_id):
-    """
-    Historial financiero completo del cliente: muestra cada dólar y bolívar
-    que ha pagado (carreras + propinas), a qué conductor fue, tasa BCV del día
-    y el recibo descargable en PDF.
-    """
     try:
-        usuario = Usuario.query.get(user_id)
+        usuario = _get_by_id(Usuario, user_id)
         if not usuario:
             return jsonify({"status": "error", "mensaje": "Usuario no encontrado"}), 404
 
@@ -1571,6 +1717,7 @@ def obtener_historial_pagos_cliente(user_id):
         print("ERROR EN HISTORIAL PAGOS CLIENTE:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
+
 @app.route('/api/wallet/recibo/<string:numero_recibo>', methods=['GET'])
 def obtener_recibo_wallet_por_numero(numero_recibo):
     tx = WalletTransaccion.query.filter_by(numero_recibo=numero_recibo).first()
@@ -1578,7 +1725,8 @@ def obtener_recibo_wallet_por_numero(numero_recibo):
         return jsonify({"status": "error", "mensaje": "Recibo no encontrado"}), 404
     return jsonify({"status": "success", "transaccion": _serializar_transaccion_wallet(tx)}), 200
 
-# --- ENDPOINTS ADMIN PARA GESTIONAR RETIROS DE CONDUCTORES (LISTO PARA PAGOS REALES) ---
+
+# --- ENDPOINTS ADMIN PARA GESTIONAR RETIROS DE CONDUCTORES ---
 
 @app.route('/api/admin/retiros', methods=['GET'])
 def admin_listar_retiros():
@@ -1611,11 +1759,12 @@ def admin_listar_retiros():
     except Exception as e:
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
+
 @app.route('/api/admin/retiros/<int:retiro_id>/aprobar', methods=['POST'])
 def admin_aprobar_retiro(retiro_id):
     try:
         datos = request.get_json(silent=True) or {}
-        retiro = SolicitudRetiro.query.get(retiro_id)
+        retiro = _get_by_id(SolicitudRetiro, retiro_id)
         if not retiro:
             return jsonify({"status": "error", "mensaje": "Retiro no encontrado"}), 404
         if retiro.estado != 'pendiente':
@@ -1641,11 +1790,12 @@ def admin_aprobar_retiro(retiro_id):
         db.session.rollback()
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
+
 @app.route('/api/admin/retiros/<int:retiro_id>/rechazar', methods=['POST'])
 def admin_rechazar_retiro(retiro_id):
     try:
         datos = request.get_json(silent=True) or {}
-        retiro = SolicitudRetiro.query.get(retiro_id)
+        retiro = _get_by_id(SolicitudRetiro, retiro_id)
         if not retiro:
             return jsonify({"status": "error", "mensaje": "Retiro no encontrado"}), 404
         if retiro.estado != 'pendiente':
@@ -1675,13 +1825,13 @@ def admin_rechazar_retiro(retiro_id):
         db.session.rollback()
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
-# --- ENDPOINTS: REGISTRO Y VALIDACIÓN DE CONDUCTORES (S3) ---
+
+# --- ENDPOINTS: REGISTRO Y VALIDACIÓN DE CONDUCTORES (MOTO / CARRO + CASCOS EN AWS S3) ---
 
 @app.route('/api/drivers/register', methods=['POST'])
 def registrar_conductor_s3():
     try:
         user_id_raw = request.form.get('user_id')
-
         if not user_id_raw:
             return jsonify({"status": "error", "mensaje": "Falta el ID de usuario"}), 400
 
@@ -1690,7 +1840,7 @@ def registrar_conductor_s3():
         except ValueError:
             return jsonify({"status": "error", "mensaje": "El formato del ID de usuario es inválido"}), 400
 
-        usuario = Usuario.query.get(user_id)
+        usuario = _get_by_id(Usuario, user_id)
         if not usuario:
             return jsonify({"status": "error", "mensaje": "Usuario principal no encontrado"}), 404
 
@@ -1698,6 +1848,28 @@ def registrar_conductor_s3():
         for doc in archivos_requeridos:
             if doc not in request.files or request.files[doc].filename == '':
                 return jsonify({"status": "error", "mensaje": f"Falta el documento: {doc}"}), 400
+
+        tipo_vehiculo_enviado = request.form.get('tipo_vehiculo')
+        es_cliente_nuevo = tipo_vehiculo_enviado is not None and str(tipo_vehiculo_enviado).strip() != ''
+        tipo_vehiculo = _normalizar_tipo_vehiculo(tipo_vehiculo_enviado, default='moto')
+        placa_vehiculo = str(request.form.get('placa_vehiculo') or '').strip().upper()[:20]
+
+        tipo_casco = str(request.form.get('tipo_casco') or '').strip()
+        cascos_buen_estado_raw = str(request.form.get('cascos_buen_estado') or '').strip().lower()
+        cascos_buen_estado = cascos_buen_estado_raw in ('true', '1', 'si', 'sí', 'yes')
+
+        casco_cond_file = request.files.get('casco_conductor')
+        casco_pas_file = request.files.get('casco_pasajero')
+
+        if tipo_vehiculo == 'moto' and es_cliente_nuevo:
+            if not casco_cond_file or casco_cond_file.filename == '':
+                return jsonify({"status": "error", "mensaje": "Debes adjuntar la foto del casco del conductor"}), 400
+            if not casco_pas_file or casco_pas_file.filename == '':
+                return jsonify({"status": "error", "mensaje": "Debes adjuntar la foto del casco del pasajero"}), 400
+            if not cascos_buen_estado:
+                return jsonify({"status": "error", "mensaje": "Debes confirmar que ambos cascos están en buenas condiciones"}), 400
+            if tipo_casco not in ('Semi-integral', 'Integral'):
+                tipo_casco = 'Integral'
 
         keys = {}
         for doc in archivos_requeridos:
@@ -1714,6 +1886,18 @@ def registrar_conductor_s3():
         video_s3_key = upload_document_to_s3(video_obj, video_obj.filename)
         if not video_s3_key:
             return jsonify({"status": "error", "mensaje": "Error subiendo el video a AWS S3"}), 500
+
+        casco_conductor_s3_key = None
+        casco_pasajero_s3_key = None
+        if tipo_vehiculo == 'moto':
+            if casco_cond_file and casco_cond_file.filename != '':
+                casco_conductor_s3_key = upload_document_to_s3(casco_cond_file, casco_cond_file.filename)
+                if not casco_conductor_s3_key:
+                    return jsonify({"status": "error", "mensaje": "Error subiendo la foto del casco del conductor a AWS S3"}), 500
+            if casco_pas_file and casco_pas_file.filename != '':
+                casco_pasajero_s3_key = upload_document_to_s3(casco_pas_file, casco_pas_file.filename)
+                if not casco_pasajero_s3_key:
+                    return jsonify({"status": "error", "mensaje": "Error subiendo la foto del casco del pasajero a AWS S3"}), 500
 
         anio_vehiculo_raw = request.form.get('anio_vehiculo') or request.form.get('anioVehiculo')
         anio_vehiculo = int(anio_vehiculo_raw) if (anio_vehiculo_raw and str(anio_vehiculo_raw).isdigit()) else None
@@ -1733,7 +1917,26 @@ def registrar_conductor_s3():
             conductor_existente.seguro_key = keys['seguro']
             conductor_existente.carnet_circulacion_key = keys['carnet_circulacion']
             conductor_existente.video_vehiculo_key = video_s3_key
-            conductor_existente.estado = 'pending'
+            conductor_existente.tipo_vehiculo = tipo_vehiculo
+
+            if tipo_vehiculo == 'moto':
+                if placa_vehiculo:
+                    conductor_existente.placa_moto = placa_vehiculo
+                if casco_conductor_s3_key:
+                    conductor_existente.casco_conductor_key = casco_conductor_s3_key
+                if casco_pasajero_s3_key:
+                    conductor_existente.casco_pasajero_key = casco_pasajero_s3_key
+                if tipo_casco:
+                    conductor_existente.tipo_casco = tipo_casco
+                conductor_existente.cascos_buen_estado = cascos_buen_estado
+                conductor_existente.moto_pendiente = True
+            else:
+                if placa_vehiculo:
+                    conductor_existente.placa_carro = placa_vehiculo
+                conductor_existente.carro_pendiente = True
+
+            if not (conductor_existente.moto_aprobada or conductor_existente.carro_aprobado):
+                conductor_existente.estado = 'pending'
         else:
             nuevo_conductor = Conductor(
                 user_id=user_id,
@@ -1749,19 +1952,39 @@ def registrar_conductor_s3():
                 seguro_key=keys['seguro'],
                 carnet_circulacion_key=keys['carnet_circulacion'],
                 video_vehiculo_key=video_s3_key,
+                tipo_vehiculo=tipo_vehiculo,
+                vehiculo_activo=tipo_vehiculo,
+                placa_moto=placa_vehiculo if tipo_vehiculo == 'moto' else None,
+                placa_carro=placa_vehiculo if tipo_vehiculo == 'carro' else None,
+                moto_aprobada=False,
+                carro_aprobado=False,
+                moto_pendiente=(tipo_vehiculo == 'moto'),
+                carro_pendiente=(tipo_vehiculo == 'carro'),
+                tipo_casco=tipo_casco if tipo_vehiculo == 'moto' else None,
+                cascos_buen_estado=cascos_buen_estado if tipo_vehiculo == 'moto' else False,
+                casco_conductor_key=casco_conductor_s3_key,
+                casco_pasajero_key=casco_pasajero_s3_key,
                 estado='pending'
             )
             db.session.add(nuevo_conductor)
 
         usuario.rol = 'repartidor_s3'
+        if not usuario.vehiculo:
+            usuario.vehiculo = 'Carro' if tipo_vehiculo == 'carro' else 'Moto'
+        if placa_vehiculo and not usuario.placa:
+            usuario.placa = placa_vehiculo
 
         db.session.commit()
-        return jsonify({"status": "success", "mensaje": "Solicitud de conductor enviada y documentos/video seguros en S3"}), 201
+        return jsonify({
+            "status": "success",
+            "mensaje": f"Solicitud de {tipo_vehiculo.capitalize()} enviada y archivos seguros en AWS S3"
+        }), 201
 
     except Exception as e:
         db.session.rollback()
         print("ERROR EN REGISTRO CONDUCTOR:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
+
 
 @app.route('/api/drivers/payment_info', methods=['POST'])
 def guardar_datos_pago_conductor():
@@ -1794,6 +2017,7 @@ def guardar_datos_pago_conductor():
         print("ERROR EN DATOS PAGO CONDUCTOR:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
+
 @app.route('/api/drivers/payment_info/<int:user_id>', methods=['GET'])
 def obtener_datos_pago_conductor(user_id):
     try:
@@ -1811,20 +2035,85 @@ def obtener_datos_pago_conductor(user_id):
         print("ERROR GET DATOS PAGO:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
-# --- PANEL ADMIN MAESTRO (GUARDA EL HISTORIAL COMPLETO Y CHATS DE TODOS LOS VIAJES CULMINADOS) ---
+
+@app.route('/cambiar_vehiculo_activo', methods=['POST'])
+def cambiar_vehiculo_activo():
+    try:
+        datos = request.get_json() or {}
+        user_id = datos.get('user_id')
+        nuevo_vehiculo = _normalizar_tipo_vehiculo(datos.get('vehiculo_activo'), default='')
+
+        if not user_id or nuevo_vehiculo not in ('moto', 'carro'):
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "Debes indicar user_id y vehiculo_activo ('moto' o 'carro')"
+            }), 400
+
+        usuario = _get_by_id(Usuario, user_id)
+        conductor = Conductor.query.filter_by(user_id=int(user_id)).first()
+        if not usuario or not conductor:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Perfil de conductor no encontrado"}), 404
+
+        veh_estado = _estado_vehiculos_conductor(conductor, usuario)
+
+        if nuevo_vehiculo == 'carro' and not veh_estado["carro_aprobado"]:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "No puedes cambiar a Carro hasta que el administrador apruebe tu registro de Carro."
+            }), 403
+
+        if nuevo_vehiculo == 'moto' and not veh_estado["moto_aprobada"]:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "No puedes cambiar a Moto hasta que el administrador apruebe tu registro de Moto y cascos."
+            }), 403
+
+        conductor.vehiculo_activo = nuevo_vehiculo
+        usuario.vehiculo = 'Carro' if nuevo_vehiculo == 'carro' else 'Moto'
+        placa_activa = veh_estado["placa_carro"] if nuevo_vehiculo == 'carro' else veh_estado["placa_moto"]
+        if placa_activa:
+            usuario.placa = placa_activa
+
+        db.session.commit()
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "vehiculo_activo": nuevo_vehiculo,
+            "placa": placa_activa,
+            "mensaje": f"Vehículo activo cambiado a {'Carro' if nuevo_vehiculo == 'carro' else 'Moto'}."
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN CAMBIAR VEHICULO ACTIVO:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+
+# --- PANEL ADMIN MAESTRO (CONDUCTORES, CASCOS S3, APROBACIÓN MOTO/CARRO Y CHATS) ---
 
 @app.route('/api/admin/conductores', methods=['GET'])
 def obtener_todos_conductores():
     try:
         estado = request.args.get('estado')
-        if estado:
+        if estado == 'pending':
+            conductores = Conductor.query.filter(
+                or_(
+                    Conductor.estado == 'pending',
+                    Conductor.moto_pendiente.is_(True),
+                    Conductor.carro_pendiente.is_(True)
+                )
+            ).all()
+        elif estado:
             conductores = Conductor.query.filter_by(estado=estado).all()
         else:
             conductores = Conductor.query.all()
 
         resultado = []
         for c in conductores:
-            u = Usuario.query.get(c.user_id)
+            u = _get_by_id(Usuario, c.user_id)
+            veh_estado = _estado_vehiculos_conductor(c, u)
             resultado.append({
                 "conductor_id": c.id,
                 "user_id": c.user_id,
@@ -1835,6 +2124,16 @@ def obtener_todos_conductores():
                 "direccion": c.direccion,
                 "anio_vehiculo": c.anio_vehiculo,
                 "estado": c.estado,
+                "tipo_vehiculo": c.tipo_vehiculo or "moto",
+                "vehiculo_activo": veh_estado["vehiculo_activo"],
+                "placa_moto": veh_estado["placa_moto"],
+                "placa_carro": veh_estado["placa_carro"],
+                "moto_aprobada": veh_estado["moto_aprobada"],
+                "carro_aprobado": veh_estado["carro_aprobado"],
+                "moto_pendiente": veh_estado["moto_pendiente"],
+                "carro_pendiente": veh_estado["carro_pendiente"],
+                "tipo_casco": c.tipo_casco or "No aplica",
+                "cascos_buen_estado": bool(c.cascos_buen_estado),
                 "viajes_completados": u.viajes_completados if u else 0,
                 "saldo_wallet_usd": round(float(u.saldo or 0.0), 2) if u else 0.0,
                 "banco_pago": c.banco_pago or "No registrado",
@@ -1846,40 +2145,155 @@ def obtener_todos_conductores():
                     "cedula_img": get_presigned_url(c.cedula_img_key),
                     "seguro": get_presigned_url(c.seguro_key),
                     "carnet_circulacion": get_presigned_url(c.carnet_circulacion_key),
-                    "video_vehiculo": get_presigned_url(c.video_vehiculo_key) if c.video_vehiculo_key else None
+                    "video_vehiculo": get_presigned_url(c.video_vehiculo_key) if c.video_vehiculo_key else None,
+                    "casco_conductor": get_presigned_url(c.casco_conductor_key) if c.casco_conductor_key else None,
+                    "casco_pasajero": get_presigned_url(c.casco_pasajero_key) if c.casco_pasajero_key else None,
                 }
             })
         return jsonify(resultado), 200
     except Exception as e:
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
+
+def _aplicar_aprobacion_vehiculo(conductor, vehiculo_objetivo=None):
+    usuario = _get_by_id(Usuario, conductor.user_id)
+    objetivo = str(vehiculo_objetivo or '').strip().lower()
+
+    if objetivo == 'moto':
+        conductor.moto_aprobada = True
+        conductor.moto_pendiente = False
+    elif objetivo == 'carro':
+        conductor.carro_aprobado = True
+        conductor.carro_pendiente = False
+    else:
+        aprobado_alguno = False
+        if conductor.moto_pendiente:
+            conductor.moto_aprobada = True
+            conductor.moto_pendiente = False
+            aprobado_alguno = True
+        if conductor.carro_pendiente:
+            conductor.carro_aprobado = True
+            conductor.carro_pendiente = False
+            aprobado_alguno = True
+        if not aprobado_alguno:
+            tipo_base = _normalizar_tipo_vehiculo(conductor.tipo_vehiculo or 'moto')
+            if tipo_base == 'carro':
+                conductor.carro_aprobado = True
+                conductor.carro_pendiente = False
+            else:
+                conductor.moto_aprobada = True
+                conductor.moto_pendiente = False
+
+    conductor.estado = 'approved'
+    veh_estado = _estado_vehiculos_conductor(conductor, usuario)
+    conductor.vehiculo_activo = veh_estado["vehiculo_activo"]
+
+    if usuario:
+        usuario.verificado = True
+        usuario.vehiculo = 'Carro' if conductor.vehiculo_activo == 'carro' else 'Moto'
+        placa_activa = conductor.placa_carro if conductor.vehiculo_activo == 'carro' else conductor.placa_moto
+        if placa_activa:
+            usuario.placa = placa_activa
+
+
 @app.route('/api/admin/aprobar_conductor/<int:conductor_id>', methods=['POST'])
 def aprobar_conductor_s3(conductor_id):
     try:
-        conductor = Conductor.query.get(conductor_id)
+        conductor = _get_by_id(Conductor, conductor_id)
         if not conductor:
             return jsonify({"error": "Conductor no encontrado"}), 404
 
-        conductor.estado = 'approved'
-        usuario = Usuario.query.get(conductor.user_id)
-        if usuario:
-            usuario.verificado = True
+        datos = request.get_json(silent=True) or {}
+        _aplicar_aprobacion_vehiculo(conductor, datos.get('vehiculo'))
 
         db.session.commit()
-        return jsonify({"status": "success", "mensaje": "Conductor aprobado para recibir carreras"}), 200
+        return jsonify({
+            "status": "success",
+            "mensaje": "Conductor aprobado para recibir carreras",
+            "moto_aprobada": bool(conductor.moto_aprobada),
+            "carro_aprobado": bool(conductor.carro_aprobado),
+            "vehiculo_activo": conductor.vehiculo_activo
+        }), 200
     except Exception as e:
         db.session.rollback()
         return jsonify({"error": str(e)}), 500
 
+
+@app.route('/api/admin/aprobar_vehiculo/<int:conductor_id>/<string:vehiculo>', methods=['POST'])
+def aprobar_vehiculo_individual(conductor_id, vehiculo):
+    try:
+        conductor = _get_by_id(Conductor, conductor_id)
+        if not conductor:
+            return jsonify({"error": "Conductor no encontrado"}), 404
+
+        veh_norm = _normalizar_tipo_vehiculo(vehiculo, default='')
+        if veh_norm not in ('moto', 'carro'):
+            return jsonify({"error": "Vehículo inválido (usa 'moto' o 'carro')"}), 400
+
+        _aplicar_aprobacion_vehiculo(conductor, veh_norm)
+        db.session.commit()
+        return jsonify({
+            "status": "success",
+            "mensaje": f"{'Carro' if veh_norm == 'carro' else 'Moto'} aprobado correctamente",
+            "moto_aprobada": bool(conductor.moto_aprobada),
+            "carro_aprobado": bool(conductor.carro_aprobado),
+            "vehiculo_activo": conductor.vehiculo_activo
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/api/admin/revocar_vehiculo/<int:conductor_id>/<string:vehiculo>', methods=['POST'])
+def revocar_vehiculo_individual(conductor_id, vehiculo):
+    try:
+        conductor = _get_by_id(Conductor, conductor_id)
+        if not conductor:
+            return jsonify({"error": "Conductor no encontrado"}), 404
+
+        veh_norm = _normalizar_tipo_vehiculo(vehiculo, default='')
+        if veh_norm not in ('moto', 'carro'):
+            return jsonify({"error": "Vehículo inválido (usa 'moto' o 'carro')"}), 400
+
+        if veh_norm == 'moto':
+            conductor.moto_aprobada = False
+            conductor.moto_pendiente = False
+        else:
+            conductor.carro_aprobado = False
+            conductor.carro_pendiente = False
+
+        usuario = _get_by_id(Usuario, conductor.user_id)
+        if not conductor.moto_aprobada and not conductor.carro_aprobado:
+            conductor.estado = 'suspended'
+            if usuario:
+                usuario.verificado = False
+        else:
+            conductor.vehiculo_activo = 'moto' if conductor.moto_aprobada else 'carro'
+            if usuario:
+                usuario.vehiculo = 'Moto' if conductor.vehiculo_activo == 'moto' else 'Carro'
+
+        db.session.commit()
+        return jsonify({
+            "status": "success",
+            "mensaje": f"Aprobación de {'Carro' if veh_norm == 'carro' else 'Moto'} revocada",
+            "moto_aprobada": bool(conductor.moto_aprobada),
+            "carro_aprobado": bool(conductor.carro_aprobado),
+            "vehiculo_activo": conductor.vehiculo_activo
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"error": str(e)}), 500
+
+
 @app.route('/api/admin/suspender_conductor/<int:conductor_id>', methods=['POST'])
 def suspender_conductor(conductor_id):
     try:
-        conductor = Conductor.query.get(conductor_id)
+        conductor = _get_by_id(Conductor, conductor_id)
         if not conductor:
             return jsonify({"error": "Conductor no encontrado"}), 404
 
         conductor.estado = 'suspended'
-        usuario = Usuario.query.get(conductor.user_id)
+        usuario = _get_by_id(Usuario, conductor.user_id)
         if usuario:
             usuario.verificado = False
 
@@ -1889,6 +2303,7 @@ def suspender_conductor(conductor_id):
         db.session.rollback()
         return jsonify({"error": str(e)}), 500
 
+
 @app.route('/api/admin/conductor_chats/<int:user_id>', methods=['GET'])
 def obtener_chats_conductor(user_id):
     try:
@@ -1897,7 +2312,7 @@ def obtener_chats_conductor(user_id):
 
         for p in pedidos:
             mensajes = Mensaje.query.filter_by(pedido_id=p.id).order_by(Mensaje.fecha.asc()).all()
-            cli = Usuario.query.get(p.id_usuario)
+            cli = _get_by_id(Usuario, p.id_usuario)
 
             historial_completo.append({
                 "pedido_id": p.id,
@@ -1927,27 +2342,32 @@ def obtener_chats_conductor(user_id):
     except Exception as e:
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
+
 # --- RUTAS DE NAVEGACIÓN Y ARCHIVOS ---
 
 @app.route('/')
 def index():
     return jsonify({
         "status": "online",
-        "mensaje": "Servidor Único Jaydi (Express + Delivery + Rides + BNC SNP + Wallet Ledger) funcionando 24/7"
+        "mensaje": "Servidor Único Jaydi (Express + Delivery + Rides Moto/Carro + BNC SNP + Wallet Ledger) funcionando 24/7"
     })
+
 
 @app.route('/uploads/documentos/user_<int:user_id>/<filename>')
 def ver_archivo(user_id, filename):
     directorio_usuario = os.path.join(UPLOAD_FOLDER, f"user_{user_id}")
     return send_from_directory(directorio_usuario, filename)
 
+
 @app.route('/uploads/productos/<filename>')
 def ver_imagen_producto(filename):
     return send_from_directory(UPLOAD_FOLDER_PRODUCTOS, filename)
 
+
 @app.route('/admin')
 def admin_page():
     return render_template('admin.html')
+
 
 @app.route('/actualizar_bd_perfil')
 def actualizar_bd_perfil():
@@ -1958,6 +2378,7 @@ def actualizar_bd_perfil():
     except Exception as e:
         db.session.rollback()
         return jsonify({"mensaje": "Aviso: " + str(e)}), 200
+
 
 # --- LÓGICA DE REGISTRO Y LOGIN ---
 
@@ -2008,6 +2429,7 @@ def registrar():
         print("ERROR EN REGISTRO:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": f"Error en registro: {str(e)}", "error": str(e)}), 500
 
+
 @app.route('/login', methods=['POST'])
 def login():
     try:
@@ -2043,22 +2465,14 @@ def login():
         print("ERROR EN LOGIN:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": "Error en el servidor", "error": str(e)}), 500
 
-# --- ELIMINACIÓN PERMANENTE DE CUENTA (CUMPLIMIENTO APPLE GUIDELINE 5.1.1(v)) ---
+
+# --- ELIMINACIÓN PERMANENTE DE CUENTA (APPLE GUIDELINE 5.1.1(v)) ---
 
 def _eliminar_cuenta_usuario(user_id):
-    """
-    Elimina permanentemente una cuenta de usuario y todos sus datos asociados
-    en Neon PostgreSQL, AWS S3 y almacenamiento local, respetando todas las
-    llaves foráneas (incluyendo wallet_transacciones y solicitudes_retiro).
-    """
     try:
-        usuario = Usuario.query.get(user_id)
+        usuario = _get_by_id(Usuario, user_id)
         if not usuario:
-            return jsonify({
-                "status": "error",
-                "exito": False,
-                "mensaje": "Usuario no encontrado"
-            }), 404
+            return jsonify({"status": "error", "exito": False, "mensaje": "Usuario no encontrado"}), 404
 
         datos = request.get_json(silent=True) or {}
         password_ingresada = datos.get('password')
@@ -2083,11 +2497,9 @@ def _eliminar_cuenta_usuario(user_id):
 
         email_usuario = usuario.email
 
-        # 1. Eliminar movimientos de monedero y solicitudes de retiro del usuario
         WalletTransaccion.query.filter_by(user_id=user_id).delete(synchronize_session=False)
         SolicitudRetiro.query.filter_by(conductor_user_id=user_id).delete(synchronize_session=False)
 
-        # 2. Eliminar perfil de conductor y sus documentos KYC en AWS S3
         conductor = Conductor.query.filter_by(user_id=user_id).first()
         if conductor:
             s3_keys = [
@@ -2097,18 +2509,18 @@ def _eliminar_cuenta_usuario(user_id):
                 conductor.seguro_key,
                 conductor.carnet_circulacion_key,
                 conductor.video_vehiculo_key,
+                conductor.casco_conductor_key,
+                conductor.casco_pasajero_key,
             ]
             for key in s3_keys:
                 delete_document_from_s3(key)
             db.session.delete(conductor)
 
-        # 3. Eliminar documentos locales de repartidor (BD + disco)
         DocumentoRepartidor.query.filter_by(user_id=user_id).delete(synchronize_session=False)
         user_folder = os.path.join(UPLOAD_FOLDER, f"user_{user_id}")
         if os.path.exists(user_folder):
             shutil.rmtree(user_folder, ignore_errors=True)
 
-        # 4. Desvincular pedidos donde el usuario actuó como repartidor
         pedidos_repartidor = Pedido.query.filter_by(repartidor_id=user_id).all()
         for p in pedidos_repartidor:
             p.repartidor_id = None
@@ -2118,7 +2530,6 @@ def _eliminar_cuenta_usuario(user_id):
                 p.estado = 'agendado' if es_agendado else 'pendiente'
                 p.razon_cancelacion = 'Conductor eliminó su cuenta'
 
-        # 5. Limpiar pedidos creados como cliente (respetando FK de transacciones_bnc, wallet y mensajes)
         pedidos_cliente = Pedido.query.filter_by(id_usuario=user_id).all()
         ids_pedidos_cliente = [p.id for p in pedidos_cliente]
         if ids_pedidos_cliente:
@@ -2138,10 +2549,8 @@ def _eliminar_cuenta_usuario(user_id):
                 Pedido.id.in_(ids_pedidos_cliente)
             ).delete(synchronize_session=False)
 
-        # 6. Eliminar códigos OTP pendientes del correo
         CodigoOTP.query.filter_by(email=email_usuario).delete(synchronize_session=False)
 
-        # 7. Aplicar bajas dependientes antes de borrar el usuario principal
         db.session.flush()
         db.session.delete(usuario)
         db.session.commit()
@@ -2162,9 +2571,11 @@ def _eliminar_cuenta_usuario(user_id):
             "mensaje": f"No se pudo completar la eliminación de la cuenta: {str(e)}"
         }), 500
 
+
 @app.route('/api/usuario/eliminar/<int:user_id>', methods=['POST', 'DELETE'])
 def eliminar_cuenta_endpoint(user_id):
     return _eliminar_cuenta_usuario(user_id)
+
 
 # --- PERFIL Y DOCUMENTOS ---
 
@@ -2175,12 +2586,14 @@ def gestionar_perfil(user_id):
         return _eliminar_cuenta_usuario(user_id)
 
     try:
-        usuario = Usuario.query.get(user_id)
+        usuario = _get_by_id(Usuario, user_id)
         if not usuario:
             return jsonify({"status": "error", "mensaje": "Usuario no encontrado", "error": "Usuario no encontrado"}), 404
 
         if request.method == 'GET':
-            data = {
+            conductor = Conductor.query.filter_by(user_id=user_id).first()
+            veh_estado = _estado_vehiculos_conductor(conductor, usuario)
+            return jsonify({
                 "id": str(usuario.id),
                 "nombre": usuario.nombre,
                 "apellido": usuario.apellido or "",
@@ -2190,14 +2603,16 @@ def gestionar_perfil(user_id):
                 "foto_perfil": usuario.foto_perfil or "",
                 "vehiculo": usuario.vehiculo or "",
                 "placa": usuario.placa or "",
+                "vehiculo_activo": veh_estado["vehiculo_activo"],
+                "moto_aprobada": veh_estado["moto_aprobada"],
+                "carro_aprobado": veh_estado["carro_aprobado"],
                 "viajes_completados": usuario.viajes_completados or 0,
                 "saldo": round(float(usuario.saldo or 0.0), 2),
                 "latitud": usuario.latitud or 10.3445,
                 "longitud": usuario.longitud or -67.0432,
                 "status": "aprobado" if usuario.verificado else "pendiente",
                 "es_verificado": usuario.verificado
-            }
-            return jsonify(data), 200
+            }), 200
 
         if request.method == 'PUT':
             datos = request.get_json()
@@ -2222,6 +2637,7 @@ def gestionar_perfil(user_id):
         db.session.rollback()
         print("ERROR EN PERFIL:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
+
 
 @app.route('/subir_documento', methods=['POST'])
 def subir_documento():
@@ -2256,6 +2672,7 @@ def subir_documento():
         print("ERROR EN SUBIDA DOCUMENTO:\n", traceback.format_exc(), flush=True)
         return jsonify({"error": str(e)}), 500
 
+
 # --- PRODUCTOS Y PEDIDOS ---
 
 @app.route('/productos', methods=['GET'])
@@ -2269,6 +2686,7 @@ def obtener_productos():
     except Exception as e:
         print("ERROR EN OBTENER PRODUCTOS:\n", traceback.format_exc(), flush=True)
         return jsonify({"mensaje": str(e)}), 500
+
 
 @app.route('/api/admin/productos', methods=['POST'])
 def admin_subir_producto():
@@ -2297,8 +2715,7 @@ def admin_subir_producto():
 
         if comercio_id_raw:
             comercio_id = int(comercio_id_raw)
-            comercio_existe = Comercio.query.get(comercio_id)
-            if not comercio_existe:
+            if not _get_by_id(Comercio, comercio_id):
                 return jsonify({"status": "error", "mensaje": f"El comercio_id {comercio_id} asignado no existe"}), 404
         else:
             primer_comercio = Comercio.query.first()
@@ -2352,11 +2769,11 @@ def admin_subir_producto():
         print("ERROR CRÍTICO EN OPERACIÓN ADMINISTRATIVA:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": f"Fallo interno del servidor: {str(e)}"}), 500
 
+
 @app.route('/finalizar_pedido', methods=['POST'])
 def finalizar_pedido():
     try:
         datos = request.get_json()
-
         if not datos or isinstance(datos, list):
             return jsonify({"mensaje": "Error: Cuerpo de la solicitud inválido"}), 400
 
@@ -2364,7 +2781,7 @@ def finalizar_pedido():
         if not raw_uid:
             return jsonify({"mensaje": "Usuario no identificado"}), 400
 
-        usuario_existe = Usuario.query.get(int(raw_uid))
+        usuario_existe = _get_by_id(Usuario, raw_uid)
         if not usuario_existe:
             return jsonify({"mensaje": "Usuario no existe en Neon"}), 404
 
@@ -2373,29 +2790,22 @@ def finalizar_pedido():
         except (ValueError, TypeError):
             total_float = 0.0
 
-        datos_pago = datos.get('pago')
-
         def sanear_coordenada(valor):
             try:
                 return float(valor) if valor is not None and str(valor).strip() != "" else None
             except (ValueError, TypeError):
                 return None
 
-        lat_orig = sanear_coordenada(datos.get('latitud_origen')) or 10.3444
-        lon_orig = sanear_coordenada(datos.get('longitud_origen')) or -67.0433
-        lat_dest = sanear_coordenada(datos.get('latitud_destino'))
-        lon_dest = sanear_coordenada(datos.get('longitud_destino'))
-
         nuevo_pedido = Pedido(
             id_usuario=usuario_existe.id,
             direccion_entrega=str(datos.get('direccion_entrega', 'Los Teques, Centro')),
             total=total_float,
             estado='verificando_pago',
-            latitud_actual=lat_orig,
-            longitud_actual=lon_orig,
-            latitud_destino=lat_dest,
-            longitud_destino=lon_dest,
-            datos_pago=datos_pago
+            latitud_actual=sanear_coordenada(datos.get('latitud_origen')) or 10.3444,
+            longitud_actual=sanear_coordenada(datos.get('longitud_origen')) or -67.0433,
+            latitud_destino=sanear_coordenada(datos.get('latitud_destino')),
+            longitud_destino=sanear_coordenada(datos.get('longitud_destino')),
+            datos_pago=datos.get('pago')
         )
         db.session.add(nuevo_pedido)
         db.session.commit()
@@ -2404,33 +2814,64 @@ def finalizar_pedido():
 
     except Exception as e:
         db.session.rollback()
-        print(">>> ERROR CRÍTICO EN FINALIZAR PEDIDO:", flush=True)
-        print(traceback.format_exc(), flush=True)
+        print(">>> ERROR CRÍTICO EN FINALIZAR PEDIDO:\n", traceback.format_exc(), flush=True)
         return jsonify({"mensaje": f"Error interno: {str(e)}"}), 500
 
-# --- RUTAS REALES PARA JAYDI RIDES (CON SEPARACIÓN ESTRICTA DE RADAR INMEDIATO VS AGENDADOS) ---
+
+# --- RUTAS REALES PARA JAYDI RIDES (SEPARACIÓN ESTRICTA MOTO VS CARRO > 4 KM) ---
 
 @app.route('/api/rides/solicitar', methods=['POST'])
 def solicitar_viaje_o_envio():
     try:
         datos = request.get_json() or {}
-
         raw_uid = datos.get('usuario_id')
         if not raw_uid:
             return jsonify({"status": "error", "mensaje": "ID de usuario requerido"}), 400
 
-        usuario = Usuario.query.get(int(raw_uid))
+        usuario = _get_by_id(Usuario, raw_uid)
         if not usuario:
             return jsonify({"status": "error", "mensaje": "Usuario no encontrado"}), 404
 
-        tipo_servicio = datos.get('tipo_servicio', 'Viajes')
+        tipo_servicio = str(datos.get('tipo_servicio', 'Viajes')).strip()
+        tipo_vehiculo = _normalizar_tipo_vehiculo(
+            datos.get('tipo_vehiculo') or tipo_servicio,
+            default='moto'
+        )
         origen_texto = str(datos.get('origen', 'Ubicación del cliente')).strip()
         destino_texto = str(datos.get('direccion_entrega', '')).strip()
 
         if not destino_texto or "dirección no registrada" in destino_texto.lower():
             return jsonify({"status": "error", "mensaje": "Debes ingresar una dirección de destino real"}), 400
 
-        total_usd = float(datos.get('total', 3.50))
+        lat_origen = float(datos.get('latitud_origen', 10.3444))
+        lon_origen = float(datos.get('longitud_origen', -67.0433))
+        lat_destino = float(datos.get('latitud_destino', 10.3495))
+        lon_destino = float(datos.get('longitud_destino', -67.0401))
+
+        raw_dist = datos.get('distancia_km', '0.0')
+        try:
+            distancia_km_num = float(str(raw_dist).replace(',', '.').strip())
+        except (ValueError, TypeError):
+            distancia_km_num = 0.0
+
+        if distancia_km_num <= 0:
+            distancia_km_num = _calcular_distancia_vial_aprox_km(
+                lat_origen, lon_origen, lat_destino, lon_destino
+            ) or 1.0
+
+        if tipo_vehiculo == 'carro' and distancia_km_num <= KM_MINIMO_CARRO:
+            return jsonify({
+                "status": "error",
+                "mensaje": f"El servicio en Carro solo está disponible para recorridos mayores a {KM_MINIMO_CARRO:.0f} km."
+            }), 400
+
+        total_usd = float(datos.get('total', 0.0) or 0.0)
+        if total_usd <= 0:
+            if tipo_vehiculo == 'carro':
+                total_usd = round(max(KM_MINIMO_CARRO, distancia_km_num) * TARIFA_CARRO_KM_USD, 2)
+            else:
+                total_usd = round(max(KM_MINIMO_MOTO, distancia_km_num) * TARIFA_MOTO_KM_USD, 2)
+
         tasa_bcv_req = float(datos.get('tasa_bcv', 0.0) or 0.0)
         if tasa_bcv_req <= 0:
             tasa_bcv_req, _ = obtener_tasa_bcv_actual()
@@ -2439,16 +2880,12 @@ def solicitar_viaje_o_envio():
         if monto_ves_req <= 0 and tasa_bcv_req > 0:
             monto_ves_req = round(total_usd * tasa_bcv_req, 2)
 
-        lat_origen = float(datos.get('latitud_origen', 10.3444))
-        lon_origen = float(datos.get('longitud_origen', -67.0433))
-        lat_destino = float(datos.get('latitud_destino', 10.3495))
-        lon_destino = float(datos.get('longitud_destino', -67.0401))
-
         fecha_programada = datos.get('fecha_programada')
         hora_programada = datos.get('hora_programada')
 
         info_extra = {
             "tipo_servicio": tipo_servicio,
+            "tipo_vehiculo": tipo_vehiculo,
             "origen": origen_texto,
             "destino": destino_texto,
             "latitud_origen": lat_origen,
@@ -2458,7 +2895,7 @@ def solicitar_viaje_o_envio():
             "metodo": datos.get('metodo_pago', 'Pago Móvil'),
             "tasa_bcv": tasa_bcv_req,
             "monto_ves": monto_ves_req,
-            "distancia_km": str(datos.get('distancia_km', '0.0')),
+            "distancia_km": f"{distancia_km_num:.2f}",
             "duracion_min": int(datos.get('duracion_min', 5)),
             "pasajero": datos.get('pasajero', 'Para mí'),
             "fecha_programada": fecha_programada,
@@ -2466,10 +2903,11 @@ def solicitar_viaje_o_envio():
         }
 
         estado_inicial = 'agendado' if (fecha_programada and hora_programada) else 'pendiente'
+        etiqueta_veh = 'CARRO' if tipo_vehiculo == 'carro' else 'MOTO'
 
         nuevo_viaje = Pedido(
             id_usuario=usuario.id,
-            direccion_entrega=f"[{tipo_servicio.upper()}] {origen_texto} -> {destino_texto}",
+            direccion_entrega=f"[{tipo_servicio.upper()}][{etiqueta_veh}] {origen_texto} -> {destino_texto}",
             total=total_usd,
             estado=estado_inicial,
             latitud_actual=lat_origen,
@@ -2487,6 +2925,8 @@ def solicitar_viaje_o_envio():
             socketio.emit('nuevo_viaje_disponible', {
                 'id': nuevo_viaje.id,
                 'tipo_servicio': tipo_servicio,
+                'tipo_vehiculo': tipo_vehiculo,
+                'distancia_km': f"{distancia_km_num:.2f}",
                 'origen': origen_texto,
                 'destino': destino_texto,
                 'total_usd': total_usd,
@@ -2497,18 +2937,20 @@ def solicitar_viaje_o_envio():
                 'longitud_destino': lon_destino
             })
 
-        print(f"🚗 NUEVO {tipo_servicio.upper()} REAL CREADO EN NEON -> ID #{nuevo_viaje.id} | Estado: {estado_inicial}", flush=True)
+        print(f"🚗 NUEVO {tipo_servicio.upper()} ({etiqueta_veh}) -> ID #{nuevo_viaje.id} | {distancia_km_num:.2f} km | {estado_inicial}", flush=True)
         return jsonify({
             "status": "success",
             "mensaje": f"{tipo_servicio} registrado correctamente",
             "id": nuevo_viaje.id,
-            "usuario_id": usuario.id
+            "usuario_id": usuario.id,
+            "tipo_vehiculo": tipo_vehiculo
         }), 201
 
     except Exception as e:
         db.session.rollback()
         print("ERROR EN SOLICITAR VIAJE:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
+
 
 @app.route('/api/rides/mis_viajes/<int:usuario_id>', methods=['GET'])
 def obtener_mis_viajes_cliente(usuario_id):
@@ -2541,8 +2983,8 @@ def obtener_mis_viajes_cliente(usuario_id):
                 continue
 
             meta = v.datos_pago if isinstance(v.datos_pago, dict) else {}
-            cliente = Usuario.query.get(v.id_usuario)
-            repartidor = Usuario.query.get(v.repartidor_id) if v.repartidor_id else None
+            cliente = _get_by_id(Usuario, v.id_usuario)
+            repartidor = _get_by_id(Usuario, v.repartidor_id) if v.repartidor_id else None
 
             resultado.append({
                 "id": v.id,
@@ -2552,6 +2994,7 @@ def obtener_mis_viajes_cliente(usuario_id):
                 "origen": meta.get("origen", "Ubicación del cliente"),
                 "destino": meta.get("destino", v.direccion_entrega),
                 "tipo_servicio": meta.get("tipo_servicio", "Viajes"),
+                "tipo_vehiculo": _extraer_tipo_vehiculo_pedido(v),
                 "metodo_pago": meta.get("metodo", "Pago Móvil"),
                 "distancia_km": meta.get("distancia_km", "--"),
                 "duracion_min": meta.get("duracion_min", 5),
@@ -2567,8 +3010,10 @@ def obtener_mis_viajes_cliente(usuario_id):
                 "latitud_destino": float(meta.get("latitud_destino", v.latitud_destino or 10.3495)),
                 "longitud_destino": float(meta.get("longitud_destino", v.longitud_destino or -67.0401)),
                 "cliente_nombre": cliente.nombre if cliente else "Cliente",
+                "cliente_sexo": (cliente.sexo or "Prefiero no decir") if cliente else "Prefiero no decir",
                 "usuario_nombre": cliente.nombre if cliente else "Cliente",
                 "repartidor_nombre": repartidor.nombre if repartidor else "Esperando conductor...",
+                "repartidor_sexo": (repartidor.sexo or "Prefiero no decir") if repartidor else "Prefiero no decir",
                 "calificacion_conductor": v.calificacion_conductor,
                 "resena_conductor": v.resena_conductor or "",
                 "calificacion_cliente": v.calificacion_cliente,
@@ -2580,6 +3025,7 @@ def obtener_mis_viajes_cliente(usuario_id):
         print("ERROR EN OBTENER MIS VIAJES:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
+
 @app.route('/api/rides/cancelar', methods=['POST'])
 def cancelar_viaje():
     try:
@@ -2588,7 +3034,7 @@ def cancelar_viaje():
         rol = datos.get('rol')
         razon = datos.get('razon', 'Sin especificar')
 
-        pedido = Pedido.query.get(pedido_id)
+        pedido = _get_by_id(Pedido, pedido_id)
         if not pedido:
             return jsonify({"status": "error", "mensaje": "Viaje no encontrado"}), 404
 
@@ -2609,14 +3055,10 @@ def cancelar_viaje():
         print("ERROR CANCELANDO VIAJE:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
+
 @app.route('/api/rides/culminar', methods=['POST'])
 @app.route('/api/rides/completar_viaje', methods=['POST'])
 def completar_viaje_driver():
-    """
-    Culmina el viaje, registra la calificación del conductor, asienta el movimiento
-    en el libro contable con -15% de comisión (separando efectivo vs. digital) y
-    acredita el 100% de la propina si el cliente la incluyó al finalizar.
-    """
     try:
         datos = request.get_json() or {}
         pedido_id = datos.get('pedido_id')
@@ -2626,7 +3068,7 @@ def completar_viaje_driver():
         propina_usd_raw = datos.get('propina_usd')
         metodo_propina = str(datos.get('metodo_pago_propina') or 'Pago Móvil').strip()
 
-        pedido = Pedido.query.get(pedido_id)
+        pedido = _get_by_id(Pedido, pedido_id)
         if not pedido:
             return jsonify({"status": "error", "mensaje": "Viaje no encontrado"}), 404
 
@@ -2652,14 +3094,12 @@ def completar_viaje_driver():
 
         id_cond = repartidor_id or pedido.repartidor_id
         if id_cond and not ya_estaba_entregado:
-            conductor_u = Usuario.query.get(int(id_cond))
+            conductor_u = _get_by_id(Usuario, id_cond)
             if conductor_u:
                 conductor_u.viajes_completados = (conductor_u.viajes_completados or 0) + 1
 
-        # 1. Registrar asiento contable del viaje (-15% comisión, efectivo vs digital)
         tx_viaje = _registrar_asientos_de_viaje_entregado(pedido)
 
-        # 2. Si el cliente envió propina al culminar, acreditarla 100% al monedero
         propina_acreditada = 0.0
         if propina_usd_raw is not None:
             try:
@@ -2676,7 +3116,7 @@ def completar_viaje_driver():
 
         meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
         destino_limpio = meta.get("destino", pedido.direccion_entrega)
-        cliente = Usuario.query.get(pedido.id_usuario)
+        cliente = _get_by_id(Usuario, pedido.id_usuario)
         nombre_cliente = cliente.nombre if cliente else "Cliente"
 
         socketio.emit('viaje_culminado', {
@@ -2709,6 +3149,7 @@ def completar_viaje_driver():
         print("ERROR EN COMPLETAR VIAJE:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
+
 @app.route('/api/rides/resena_cliente', methods=['POST'])
 def guardar_resena_al_cliente():
     try:
@@ -2717,7 +3158,7 @@ def guardar_resena_al_cliente():
         calificacion_cliente = datos.get('calificacion_cliente')
         resena_cliente = datos.get('resena_cliente')
 
-        pedido = Pedido.query.get(pedido_id)
+        pedido = _get_by_id(Pedido, pedido_id)
         if not pedido:
             return jsonify({"status": "error", "mensaje": "Viaje no encontrado"}), 404
 
@@ -2743,6 +3184,7 @@ def guardar_resena_al_cliente():
         print("ERROR GUARDANDO RESEÑA CLIENTE:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
+
 @app.route('/api/rides/resenas_usuario/<int:usuario_id>', methods=['GET'])
 def obtener_resenas_y_alertas_usuario(usuario_id):
     try:
@@ -2751,7 +3193,6 @@ def obtener_resenas_y_alertas_usuario(usuario_id):
         suma_estrellas_cond = 0
         conteo_estrellas_cond = 0
         viajes_validos_cond = 0
-
         pendientes_aceptar_fin = []
 
         for p in viajes_como_conductor:
@@ -2762,7 +3203,7 @@ def obtener_resenas_y_alertas_usuario(usuario_id):
             viajes_validos_cond += 1
             meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
             destino_limpio = meta.get("destino", p.direccion_entrega)
-            cli = Usuario.query.get(p.id_usuario)
+            cli = _get_by_id(Usuario, p.id_usuario)
             nombre_cli = cli.nombre if cli else "Cliente"
 
             if p.calificacion_conductor is not None:
@@ -2808,7 +3249,7 @@ def obtener_resenas_y_alertas_usuario(usuario_id):
 
             meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
             destino_limpio = meta.get("destino", p.direccion_entrega)
-            cond = Usuario.query.get(p.repartidor_id) if p.repartidor_id else None
+            cond = _get_by_id(Usuario, p.repartidor_id) if p.repartidor_id else None
             nombre_cond = cond.nombre if cond else "Conductor"
 
             if p.calificacion_cliente is not None:
@@ -2843,13 +3284,14 @@ def obtener_resenas_y_alertas_usuario(usuario_id):
         print("ERROR EN OBTENER RESEÑAS USUARIO:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
+
 @app.route('/obtener_pedido/<int:pedido_id>', methods=['GET'])
 def obtener_pedido(pedido_id):
     try:
-        pedido = Pedido.query.get(pedido_id)
+        pedido = _get_by_id(Pedido, pedido_id)
         if pedido:
-            cliente = Usuario.query.get(pedido.id_usuario)
-            repartidor = Usuario.query.get(pedido.repartidor_id) if pedido.repartidor_id else None
+            cliente = _get_by_id(Usuario, pedido.id_usuario)
+            repartidor = _get_by_id(Usuario, pedido.repartidor_id) if pedido.repartidor_id else None
             meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
 
             return jsonify({
@@ -2859,6 +3301,9 @@ def obtener_pedido(pedido_id):
                 "direccion": pedido.direccion_entrega,
                 "origen": meta.get("origen", "Ubicación del cliente"),
                 "destino": meta.get("destino", pedido.direccion_entrega),
+                "tipo_servicio": meta.get("tipo_servicio", "Viajes"),
+                "tipo_vehiculo": _extraer_tipo_vehiculo_pedido(pedido),
+                "distancia_km": meta.get("distancia_km", "--"),
                 "latitud_origen": float(meta.get("latitud_origen", pedido.latitud_actual or 10.3444)),
                 "longitud_origen": float(meta.get("longitud_origen", pedido.longitud_actual or -67.0433)),
                 "estado": pedido.estado,
@@ -2871,7 +3316,9 @@ def obtener_pedido(pedido_id):
                 "datos_pago": pedido.datos_pago,
                 "usuario_nombre": cliente.nombre if cliente else "Cliente",
                 "cliente_nombre": cliente.nombre if cliente else "Cliente",
+                "cliente_sexo": (cliente.sexo or "Prefiero no decir") if cliente else "Prefiero no decir",
                 "repartidor_nombre": repartidor.nombre if repartidor else "Conductor",
+                "repartidor_sexo": (repartidor.sexo or "Prefiero no decir") if repartidor else "Prefiero no decir",
                 "calificacion_conductor": pedido.calificacion_conductor,
                 "resena_conductor": pedido.resena_conductor or "",
                 "calificacion_cliente": pedido.calificacion_cliente,
@@ -2883,12 +3330,14 @@ def obtener_pedido(pedido_id):
         print("ERROR EN OBTENER PEDIDO:\n", traceback.format_exc(), flush=True)
         return jsonify({"error": str(e)}), 500
 
-# 👉 SEPARACIÓN ESTRICTA: RADAR INMEDIATO (tipo=inmediatos) VS AGENDADOS (tipo=agendados)
+
 @app.route('/pedidos_disponibles', methods=['GET'])
 @app.route('/api/delivery/pedidos_disponibles', methods=['GET'])
 def pedidos_disponibles():
     try:
         tipo = request.args.get('tipo', 'inmediatos').strip().lower()
+        filtro_vehiculo_raw = request.args.get('tipo_vehiculo', '').strip().lower()
+        filtro_vehiculo = filtro_vehiculo_raw if filtro_vehiculo_raw in ('moto', 'carro') else ''
 
         if tipo == 'agendados':
             pedidos = Pedido.query.filter(
@@ -2913,13 +3362,28 @@ def pedidos_disponibles():
             if tipo != 'agendados' and fecha_prog:
                 continue
 
-            cliente = Usuario.query.get(p.id_usuario)
+            vehiculo_pedido = _extraer_tipo_vehiculo_pedido(p)
+            dist_km = _extraer_distancia_km_pedido(p)
+
+            if filtro_vehiculo == 'carro':
+                if vehiculo_pedido != 'carro':
+                    continue
+                if dist_km is not None and dist_km <= KM_MINIMO_CARRO:
+                    continue
+            elif filtro_vehiculo == 'moto':
+                if vehiculo_pedido != 'moto':
+                    continue
+
+            cliente = _get_by_id(Usuario, p.id_usuario)
             resultado.append({
                 "id": p.id,
                 "cliente": p.id_usuario,
                 "direccion": p.direccion_entrega,
                 "origen": meta.get("origen", "Ubicación del cliente"),
                 "destino": meta.get("destino", p.direccion_entrega),
+                "tipo_servicio": meta.get("tipo_servicio", "Viajes"),
+                "tipo_vehiculo": vehiculo_pedido,
+                "distancia_km": f"{dist_km:.2f}" if dist_km is not None else str(meta.get("distancia_km", "--")),
                 "total": p.total,
                 "estado": p.estado,
                 "fecha_programada": fecha_prog,
@@ -2930,12 +3394,14 @@ def pedidos_disponibles():
                 "longitud_destino": p.longitud_destino or -67.0401,
                 "datos_pago": p.datos_pago,
                 "usuario_nombre": cliente.nombre if cliente else "Cliente",
-                "cliente_nombre": cliente.nombre if cliente else "Cliente"
+                "cliente_nombre": cliente.nombre if cliente else "Cliente",
+                "cliente_sexo": (cliente.sexo or "Prefiero no decir") if cliente else "Prefiero no decir",
             })
         return jsonify(resultado), 200
     except Exception as e:
         print("ERROR EN PEDIDOS DISPONIBLES:\n", traceback.format_exc(), flush=True)
         return jsonify({"mensaje": str(e)}), 500
+
 
 @app.route('/aceptar_pedido/<int:pedido_id>', methods=['POST'])
 @app.route('/aceptar_pedido', methods=['POST'])
@@ -2948,19 +3414,43 @@ def aceptar_pedido(pedido_id=None):
         id_ped = pedido_id if pedido_id else datos.get('pedido_id')
         repartidor_id = datos.get('repartidor_id')
 
-        repartidor = Usuario.query.get(repartidor_id)
+        repartidor = _get_by_id(Usuario, repartidor_id)
         if not repartidor or not repartidor.verificado:
             return jsonify({"status": "error", "error": "Cuenta de repartidor no verificada o inexistente"}), 403
 
-        pedido = Pedido.query.get(id_ped)
+        pedido = _get_by_id(Pedido, id_ped)
         if pedido and pedido.estado in ['pendiente', 'listo_para_entrega', 'agendado']:
             if pedido.estado == 'agendado' and pedido.repartidor_id is not None:
                 return jsonify({"status": "error", "mensaje": "Este viaje agendado ya fue aceptado por otro conductor"}), 404
 
+            conductor = Conductor.query.filter_by(user_id=repartidor.id).first()
+            if conductor:
+                veh_estado = _estado_vehiculos_conductor(conductor, repartidor)
+                vehiculo_pedido = _extraer_tipo_vehiculo_pedido(pedido)
+                dist_km = _extraer_distancia_km_pedido(pedido)
+
+                if vehiculo_pedido == 'carro':
+                    if not veh_estado["carro_aprobado"] or veh_estado["vehiculo_activo"] != 'carro':
+                        return jsonify({
+                            "status": "error",
+                            "mensaje": "Esta carrera es para Carro. Debes tener Carro aprobado y activo en tu perfil."
+                        }), 403
+                    if dist_km is not None and dist_km <= KM_MINIMO_CARRO:
+                        return jsonify({
+                            "status": "error",
+                            "mensaje": f"Las carreras en Carro deben ser mayores a {KM_MINIMO_CARRO:.0f} km."
+                        }), 400
+                else:
+                    if not veh_estado["moto_aprobada"] or veh_estado["vehiculo_activo"] != 'moto':
+                        return jsonify({
+                            "status": "error",
+                            "mensaje": "Esta carrera es para Moto. Debes tener Moto aprobada y activa en tu perfil."
+                        }), 403
+
             meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
             es_agendado = (pedido.estado == 'agendado') or bool(meta.get("fecha_programada"))
 
-            pedido.repartidor_id = repartidor_id
+            pedido.repartidor_id = int(repartidor_id)
             pedido.estado = 'agendado' if es_agendado else 'en camino'
             db.session.commit()
             return jsonify({"status": "success", "mensaje": "Pedido aceptado con éxito", "message": "¡Pedido aceptado!"}), 200
@@ -2970,13 +3460,14 @@ def aceptar_pedido(pedido_id=None):
         print("ERROR EN ACEPTAR PEDIDO:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
+
 @app.route('/estado_pedido/<int:id_pedido>', methods=['GET'])
 def estado_pedido(id_pedido):
     try:
-        pedido = Pedido.query.get(id_pedido)
+        pedido = _get_by_id(Pedido, id_pedido)
         if pedido:
-            cliente = Usuario.query.get(pedido.id_usuario)
-            repartidor = Usuario.query.get(pedido.repartidor_id) if pedido.repartidor_id else None
+            cliente = _get_by_id(Usuario, pedido.id_usuario)
+            repartidor = _get_by_id(Usuario, pedido.repartidor_id) if pedido.repartidor_id else None
             meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
 
             return jsonify({
@@ -2984,6 +3475,8 @@ def estado_pedido(id_pedido):
                 "estado": pedido.estado,
                 "origen": meta.get("origen", "Ubicación del cliente"),
                 "destino": meta.get("destino", pedido.direccion_entrega),
+                "tipo_servicio": meta.get("tipo_servicio", "Viajes"),
+                "tipo_vehiculo": _extraer_tipo_vehiculo_pedido(pedido),
                 "repartidor_id": pedido.repartidor_id,
                 "cliente_id": pedido.id_usuario,
                 "latitud_origen": float(meta.get("latitud_origen", 10.3444)),
@@ -2994,7 +3487,9 @@ def estado_pedido(id_pedido):
                 "longitud_destino": pedido.longitud_destino or -67.0401,
                 "usuario_nombre": cliente.nombre if cliente else "Cliente",
                 "cliente_nombre": cliente.nombre if cliente else "Cliente",
+                "cliente_sexo": (cliente.sexo or "Prefiero no decir") if cliente else "Prefiero no decir",
                 "repartidor_nombre": repartidor.nombre if repartidor else "Conductor",
+                "repartidor_sexo": (repartidor.sexo or "Prefiero no decir") if repartidor else "Prefiero no decir",
                 "total": float(pedido.total or 0.0),
                 "propina_usd": round(float(pedido.propina_usd or 0.0), 2),
                 "calificacion_conductor": pedido.calificacion_conductor,
@@ -3008,6 +3503,7 @@ def estado_pedido(id_pedido):
         print("ERROR EN ESTADO PEDIDO:\n", traceback.format_exc(), flush=True)
         return jsonify({"mensaje": str(e)}), 500
 
+
 @app.route('/actualizar_ubicacion', methods=['POST'])
 def actualizar_ubicacion_post():
     try:
@@ -3015,11 +3511,11 @@ def actualizar_ubicacion_post():
         if not datos:
             return jsonify({"mensaje": "Sin datos"}), 400
 
-        pedido = Pedido.query.get(datos.get('id_pedido'))
+        pedido = _get_by_id(Pedido, datos.get('id_pedido'))
         if pedido:
             pedido.latitud_actual = datos.get('latitud')
             pedido.longitud_actual = datos.get('longitud')
-            usuario = Usuario.query.get(pedido.repartidor_id)
+            usuario = _get_by_id(Usuario, pedido.repartidor_id) if pedido.repartidor_id else None
             if usuario:
                 usuario.latitud = datos.get('latitud')
                 usuario.longitud = datos.get('longitud')
@@ -3038,6 +3534,7 @@ def actualizar_ubicacion_post():
         print("ERROR EN ACTUALIZAR UBICACION:\n", traceback.format_exc(), flush=True)
         return jsonify({"mensaje": str(e)}), 500
 
+
 # --- HISTORIAL Y ADMINISTRACIÓN ---
 
 @app.route('/admin/api/pagos_pendientes', methods=['GET'])
@@ -3047,7 +3544,6 @@ def get_pagos_pendientes():
         lista = []
         for p in pedidos:
             pago_seguro = p.datos_pago if p.datos_pago else {"metodo": "No reportado", "referencia": "N/A", "tasa_bcv": 0}
-
             lista.append({
                 "id": p.id,
                 "total": float(p.total),
@@ -3057,10 +3553,11 @@ def get_pagos_pendientes():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
+
 @app.route('/admin/aprobar_pago/<int:pedido_id>', methods=['GET'])
 def admin_aprobar_pago(pedido_id):
     try:
-        pedido = Pedido.query.get(pedido_id)
+        pedido = _get_by_id(Pedido, pedido_id)
         if not pedido:
             return jsonify({"error": "Pedido no encontrado"}), 404
 
@@ -3071,11 +3568,11 @@ def admin_aprobar_pago(pedido_id):
                 "status": "success",
                 "mensaje": f"Pago del pedido {pedido_id} verificado. Orden enviada a los domiciliarios."
             }), 200
-        else:
-            return jsonify({"aviso": f"El pedido ya ha sido procesado (estado actual: {pedido.estado})"}), 200
+        return jsonify({"aviso": f"El pedido ya ha sido procesado (estado actual: {pedido.estado})"}), 200
     except Exception as e:
         db.session.rollback()
         return jsonify({"error": str(e)}), 500
+
 
 @app.route('/historial_viajes/<int:repartidor_id>', methods=['GET'])
 def historial_viajes(repartidor_id):
@@ -3083,7 +3580,7 @@ def historial_viajes(repartidor_id):
         pedidos = Pedido.query.filter_by(repartidor_id=repartidor_id, estado='entregado').order_by(Pedido.fecha_creacion.desc()).all()
         resultado = []
         for p in pedidos:
-            cli = Usuario.query.get(p.id_usuario)
+            cli = _get_by_id(Usuario, p.id_usuario)
             meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
             bruto = round(float(p.total or 0.0), 2)
             comision = round(float(p.comision_usd or (bruto * COMISION_PLATAFORMA_PCT / 100.0)), 2)
@@ -3110,6 +3607,7 @@ def historial_viajes(repartidor_id):
         print("ERROR EN HISTORIAL:\n", traceback.format_exc(), flush=True)
         return jsonify({"mensaje": str(e)}), 500
 
+
 @app.route('/admin/api/repartidores', methods=['GET'])
 def api_repartidores():
     try:
@@ -3133,10 +3631,11 @@ def api_repartidores():
         print("ERROR EN ADMIN REPARTIDORES:\n", traceback.format_exc(), flush=True)
         return jsonify({"mensaje": str(e)}), 500
 
+
 @app.route('/admin/aprobar/<int:user_id>', methods=['POST', 'GET'])
 def aprobar_repartidor(user_id):
     try:
-        u = Usuario.query.get(user_id)
+        u = _get_by_id(Usuario, user_id)
         if u and u.rol == 'repartidor':
             u.verificado = True
             db.session.commit()
@@ -3147,28 +3646,48 @@ def aprobar_repartidor(user_id):
         print("ERROR EN APROBAR REPARTIDOR:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
+
 @app.route('/verificar_estatus/<int:user_id>', methods=['GET'])
 def verificar_estatus(user_id):
     try:
-        usuario = Usuario.query.get(user_id)
+        usuario = _get_by_id(Usuario, user_id)
         if usuario:
+            conductor = Conductor.query.filter_by(user_id=user_id).first()
+            veh_estado = _estado_vehiculos_conductor(conductor, usuario)
+            placa_activa = (
+                veh_estado["placa_carro"]
+                if veh_estado["vehiculo_activo"] == 'carro'
+                else veh_estado["placa_moto"]
+            ) or (usuario.placa or "")
+
             return jsonify({
                 "status": "success",
                 "verificado": usuario.verificado,
                 "es_verificado": usuario.verificado,
-                "user_status": "aprobado" if usuario.verificado else "pendiente"
+                "user_status": "aprobado" if usuario.verificado else "pendiente",
+                "tipo_vehiculo": (conductor.tipo_vehiculo if conductor else None) or veh_estado["vehiculo_activo"],
+                "vehiculo_activo": veh_estado["vehiculo_activo"],
+                "moto_aprobada": veh_estado["moto_aprobada"],
+                "carro_aprobado": veh_estado["carro_aprobado"],
+                "moto_pendiente": veh_estado["moto_pendiente"],
+                "carro_pendiente": veh_estado["carro_pendiente"],
+                "vehiculos_aprobados": veh_estado["vehiculos_aprobados"],
+                "placa_moto": veh_estado["placa_moto"],
+                "placa_carro": veh_estado["placa_carro"],
+                "placa": placa_activa,
             }), 200
         return jsonify({"status": "error", "mensaje": "Usuario no encontrado"}), 404
     except Exception as e:
         print("ERROR EN VERIFICAR ESTATUS:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
-# --- CHAT INTELIGENTE: RECUPERA EL HISTORIAL SOLO SI EL MISMO CONDUCTOR Y CLIENTE COINCIDEN ---
+
+# --- CHAT INTELIGENTE ---
 
 @app.route('/api/chat/<int:pedido_id>', methods=['GET'])
 def obtener_mensajes(pedido_id):
     try:
-        pedido_actual = Pedido.query.get(pedido_id)
+        pedido_actual = _get_by_id(Pedido, pedido_id)
         if not pedido_actual:
             return jsonify([]), 200
 
@@ -3197,6 +3716,7 @@ def obtener_mensajes(pedido_id):
         print("ERROR EN OBTENER MENSAJES:\n", traceback.format_exc(), flush=True)
         return jsonify({"mensaje": str(e)}), 500
 
+
 @app.route('/api/chat/enviar', methods=['POST'])
 def enviar_mensaje():
     try:
@@ -3205,7 +3725,7 @@ def enviar_mensaje():
             return jsonify({"error": "Sin datos"}), 400
 
         pedido_id = datos.get('pedido_id')
-        pedido = Pedido.query.get(pedido_id)
+        pedido = _get_by_id(Pedido, pedido_id)
         if not pedido:
             return jsonify({'error': 'Pedido no encontrado'}), 404
         if pedido.estado == 'pendiente' or not pedido.repartidor_id:
@@ -3231,6 +3751,7 @@ def enviar_mensaje():
         db.session.rollback()
         print("ERROR EN ENVIAR MENSAJE:\n", traceback.format_exc(), flush=True)
         return jsonify({"mensaje": str(e)}), 500
+
 
 # --- RUTAS DE SEGURIDAD OTP Y RECUPERACIÓN ---
 
@@ -3270,6 +3791,7 @@ def solicitar_otp():
         print("ERROR EN SOLICITAR OTP:\n", traceback.format_exc(), flush=True)
         return jsonify({'error': f'Error interno en OTP: {str(e)}'}), 500
 
+
 @app.route('/api/verificar_otp', methods=['POST'])
 def verificar_otp():
     try:
@@ -3295,6 +3817,7 @@ def verificar_otp():
         print("ERROR EN VERIFICAR OTP:\n", traceback.format_exc(), flush=True)
         return jsonify({'error': f'Error verificando OTP: {str(e)}'}), 500
 
+
 @app.route('/api/reset_password', methods=['POST'])
 def reset_password():
     try:
@@ -3314,6 +3837,7 @@ def reset_password():
         db.session.rollback()
         print("ERROR EN RESET PASSWORD:\n", traceback.format_exc(), flush=True)
         return jsonify({'error': str(e)}), 500
+
 
 # ==============================================================================
 # --- MÓDULO BANCARIO BNC (SNP WEBHOOK PUSH DEV/PROD, C2P, POS VIRTUAL, PROXY) ---
@@ -3336,7 +3860,7 @@ BANCOS_VENEZUELA_BNC = [
     {"codigo": "0175", "nombre": "Banco Digital de los Trabajadores"}
 ]
 
-# --- MOTOR DE ENRUTAMIENTO POR IP ESTÁTICA (QUOTAGUARD STATIC -> BNC) ---
+
 def obtener_url_proxy_estatico():
     return (
         os.environ.get('QUOTAGUARDSTATIC_URL') or
@@ -3344,11 +3868,8 @@ def obtener_url_proxy_estatico():
         ''
     ).strip()
 
+
 def ejecutar_peticion_bnc_con_ip_estatica(url_destino, payload_dict=None, headers_extra=None, metodo='POST', timeout=30):
-    """
-    Fuerza que toda petición saliente hacia el API de Soluciones en Línea BNC
-    viaje a través del túnel de IP Estática de QuotaGuard (3.227.95.35 / 34.199.138.158).
-    """
     proxy_url = obtener_url_proxy_estatico()
     headers = {
         'Content-Type': 'application/json',
@@ -3375,15 +3896,12 @@ def ejecutar_peticion_bnc_con_ip_estatica(url_destino, payload_dict=None, header
         cuerpo_respuesta = resp.read().decode('utf-8')
         return resp.status, json.loads(cuerpo_respuesta) if cuerpo_respuesta else {}
 
+
 @app.route('/api/bnc/verificar_ip_salida', methods=['GET'])
 def verificar_ip_estatica_salida():
-    """
-    Endpoint de diagnóstico para comprobar en 1 segundo que Render está saliendo
-    a internet con las IPs estáticas de QuotaGuard (3.227.95.35 o 34.199.138.158).
-    """
     proxy_url = obtener_url_proxy_estatico()
     try:
-        status_code, data = ejecutar_peticion_bnc_con_ip_estatica(
+        _, data = ejecutar_peticion_bnc_con_ip_estatica(
             'https://api.ipify.org?format=json',
             metodo='GET',
             timeout=15
@@ -3401,28 +3919,26 @@ def verificar_ip_estatica_salida():
             "mensaje": str(e)
         }), 500
 
+
 def enmascarar_telefono_bnc(telefono):
-    """Enmascara el teléfono como exige el BNC en la Nota de Consumo (ej. 0424****953)"""
     limpio = ''.join(filter(str.isdigit, str(telefono or '')))
     if len(limpio) >= 7:
         return f"{limpio[:4]}****{limpio[-3:]}"
     return "0414****000"
 
+
 def enmascarar_tarjeta_bnc(numero_tarjeta):
-    """Enmascara la tarjeta para el comprobante de Punto de Venta Virtual"""
     limpio = ''.join(filter(str.isdigit, str(numero_tarjeta or '')))
     if len(limpio) >= 8:
         return f"**** **** **** {limpio[-4:]}"
     return "**** **** **** 0000"
 
+
 def normalizar_digitos(valor):
     return ''.join(filter(str.isdigit, str(valor or '')))
 
+
 def parsear_monto_bnc(valor):
-    """
-    Soporta montos numéricos, formato estándar ('1250.50'),
-    formato venezolano ('1.250,50') y con prefijo ('Bs 1.250,50').
-    """
     if valor is None:
         return 0.0
     if isinstance(valor, (int, float)):
@@ -3448,17 +3964,14 @@ def parsear_monto_bnc(valor):
     except ValueError:
         return 0.0
 
+
 def extraer_campo_bnc(datos, nombres_exactos, subcadenas=None):
-    """
-    Busca valores de forma insensible a mayúsculas/guiones en el JSON recibido
-    (incluyendo estructuras anidadas como data, payload, notificacion, movimiento).
-    """
     if not isinstance(datos, dict):
         return None
 
     def _aplanar_dicts(obj):
         encontrados = [obj]
-        for k, v in obj.items():
+        for _, v in obj.items():
             if isinstance(v, dict):
                 encontrados.extend(_aplanar_dicts(v))
         return encontrados
@@ -3485,12 +3998,8 @@ def extraer_campo_bnc(datos, nombres_exactos, subcadenas=None):
 
     return None
 
+
 def _procesar_webhook_snp(ambiente):
-    """
-    Motor unificado pero estrictamente aislado para webhooks SNP del BNC:
-    - ambiente='DEV'  -> Valida SOLO BNC_API_KEY_DEV, guarda con prefijo DEV-, NO concilia pedidos reales.
-    - ambiente='PROD' -> Valida SOLO BNC_API_KEY, guarda en PROD y concilia pedidos reales en espera.
-    """
     try:
         api_key_recibida = (request.headers.get('x-api-key') or '').strip()
 
@@ -3693,29 +4202,27 @@ def _procesar_webhook_snp(ambiente):
             "mensaje": str(e)
         }), 500
 
+
 @app.route('/api/bnc/bancos', methods=['GET'])
 def listar_bancos_bnc():
     return jsonify({"status": "success", "bancos": BANCOS_VENEZUELA_BNC}), 200
 
-# --- WEBHOOK SNP DESARROLLO (EXCLUSIVO PARA AMBIENTE DE PRUEBAS BNC) ---
+
 @app.route('/api/bnc/dev/webhook', methods=['POST'])
 def webhook_pagos_banco_dev():
     return _procesar_webhook_snp('DEV')
 
-# --- WEBHOOK SNP PRODUCCIÓN (EXCLUSIVO PARA AMBIENTE REAL BNC) ---
+
 @app.route('/api/pagos/webhook', methods=['POST'])
 @app.route('/api/bnc/webhook-snp', methods=['POST'])
 @app.route('/api/bnc/webhook', methods=['POST'])
 def webhook_pagos_banco_prod():
     return _procesar_webhook_snp('PROD')
 
+
 @app.route('/api/bnc/pago_c2p', methods=['POST'])
 @app.route('/api/bnc/c2p', methods=['POST'])
 def procesar_pago_c2p_bnc():
-    """
-    Endpoint para procesar cobros C2P (Comercio a Persona) con Token Dinámico
-    saliendo por el túnel de IP Estática QuotaGuard y devolviendo la NOTA DE CONSUMO oficial.
-    """
     try:
         datos = request.get_json() or {}
         pedido_id = datos.get('pedido_id')
@@ -3785,7 +4292,7 @@ def procesar_pago_c2p_bnc():
         db.session.add(nueva_tx)
 
         if pedido_id:
-            pedido = Pedido.query.get(pedido_id)
+            pedido = _get_by_id(Pedido, pedido_id)
             if pedido and pedido.estado == 'verificando_pago':
                 pedido.estado = 'pendiente'
 
@@ -3806,12 +4313,9 @@ def procesar_pago_c2p_bnc():
         print("ERROR EN PAGO C2P BNC:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
+
 @app.route('/api/bnc/pos_virtual', methods=['POST'])
 def procesar_pos_virtual_bnc():
-    """
-    Endpoint para procesar Punto de Venta Virtual (TDD BNC / TDC Visa o MasterCard)
-    saliendo por IP Estática QuotaGuard y devolviendo la NOTA DE CONSUMO exigida por el BNC.
-    """
     try:
         datos = request.get_json() or {}
         pedido_id = datos.get('pedido_id')
@@ -3875,7 +4379,7 @@ def procesar_pos_virtual_bnc():
         db.session.add(nueva_tx)
 
         if pedido_id:
-            pedido = Pedido.query.get(pedido_id)
+            pedido = _get_by_id(Pedido, pedido_id)
             if pedido and pedido.estado == 'verificando_pago':
                 pedido.estado = 'pendiente'
 
@@ -3896,10 +4400,10 @@ def procesar_pos_virtual_bnc():
         print("ERROR EN POS VIRTUAL BNC:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
+
 @app.route('/api/bnc/verificar_referencia/<string:referencia>', methods=['GET'])
 @app.route('/api/bnc/verificar_push', methods=['POST'])
 def verificar_pago_push_por_referencia(referencia=None):
-    """Permite a la app Flutter consultar si el Webhook Push de PRODUCCIÓN del BNC ya registró un Pago Móvil."""
     try:
         if request.method == 'POST':
             datos = request.get_json(silent=True) or {}
@@ -3938,10 +4442,11 @@ def verificar_pago_push_por_referencia(referencia=None):
     except Exception as e:
         return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
 
+
 @app.route('/api/usuario/recibos/<int:usuario_id>', methods=['GET'])
 def obtener_recibos_usuario(usuario_id):
     try:
-        usuario = Usuario.query.get(usuario_id)
+        usuario = _get_by_id(Usuario, usuario_id)
         if not usuario:
             return jsonify([]), 200
 
@@ -3998,11 +4503,13 @@ def obtener_recibos_usuario(usuario_id):
         return jsonify(recibos), 200
     except Exception as e:
         print("ERROR EN OBTENER RECIBOS:\n", traceback.format_exc(), flush=True)
-        return jsonify([]), 500
+        return jsonify([]), 200
+
 
 @app.route('/privacy')
 def privacy():
     return render_template('privacidad.html')
+
 
 if __name__ == '__main__':
     port = int(os.environ.get("PORT", 10000))
