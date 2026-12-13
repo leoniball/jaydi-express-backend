@@ -58,7 +58,9 @@ def inicializar_firebase_admin():
         print("⚠️ FIREBASE_CREDENTIALS_JSON no está configurada en Render. Push FCM desactivado.", flush=True)
         return
     try:
-        cred_dict = json.loads(raw_cred)
+        cred_dict = json.loads(raw_cred, strict=False)
+        if isinstance(cred_dict, dict) and isinstance(cred_dict.get('private_key'), str):
+            cred_dict['private_key'] = cred_dict['private_key'].replace('\\n', '\n')
         cred = fb_credentials.Certificate(cred_dict)
         firebase_admin.initialize_app(cred)
         FCM_ACTIVO = True
@@ -207,6 +209,19 @@ def _extraer_distancia_km_pedido(pedido):
     return _calcular_distancia_vial_aprox_km(lat_o, lng_o, lat_d, lng_d)
 
 
+def _obtener_carrera_activa_conductor(conductor_user_id):
+    """Devuelve el pedido en curso ('aceptado' o 'en camino') del conductor, o None si está libre."""
+    if not conductor_user_id:
+        return None
+    try:
+        return Pedido.query.filter(
+            Pedido.repartidor_id == int(conductor_user_id),
+            Pedido.estado.in_(['aceptado', 'en camino'])
+        ).order_by(Pedido.fecha_creacion.desc()).first()
+    except (ValueError, TypeError):
+        return None
+
+
 def _estado_vehiculos_conductor(conductor, usuario=None):
     if not conductor:
         veh_u = _normalizar_tipo_vehiculo(usuario.vehiculo if usuario else 'moto', default='moto')
@@ -308,8 +323,8 @@ def _enviar_push_a_usuario(usuario, titulo, cuerpo, tipo='aviso', data_extra=Non
                 ),
             )
         else:
-            # Android: mensaje data-only en prioridad alta para que FcmService pinte
-            # logo de Jaydi, sonido nativo en canal v2 y botón ACEPTAR CARRERA fuera de la app.
+            # Android: data-only en prioridad alta para que FcmService pinte logo de Jaydi,
+            # sonido nativo en canal v2 y botón ACEPTAR CARRERA fuera de la app.
             msg = fb_messaging.Message(
                 token=token,
                 data=payload_data,
@@ -334,7 +349,7 @@ def _enviar_push_a_usuario(usuario, titulo, cuerpo, tipo='aviso', data_extra=Non
 
 
 def _notificar_conductores_nueva_carrera(pedido, tipo_vehiculo, distancia_km, origen, destino, total_usd):
-    """Notifica por FCM solo a conductores verificados cuyo vehículo activo coincida."""
+    """Notifica por FCM solo a conductores verificados libres (sin carrera en curso) con vehículo compatible."""
     if not FCM_ACTIVO:
         return
     try:
@@ -355,6 +370,10 @@ def _notificar_conductores_nueva_carrera(pedido, tipo_vehiculo, distancia_km, or
         for u in conductores_usuarios:
             if u.id == pedido.id_usuario:
                 continue
+            # Bloqueo: no molestar ni ofrecer carreras a conductores que ya tienen una carrera en curso
+            if _obtener_carrera_activa_conductor(u.id) is not None:
+                continue
+
             cond = Conductor.query.filter_by(user_id=u.id).first()
             veh_estado = _estado_vehiculos_conductor(cond, u)
 
@@ -918,7 +937,7 @@ def sincronizar_columnas_bd():
 with app.app_context():
     db.create_all()
     sincronizar_columnas_bd()
-    print("¡Base de Datos Sincronizada con FCM Push + Moto/Carro + Cascos S3 + BNC + Wallet Ledger!", flush=True)
+    print("¡Base de Datos Sincronizada con FCM Push + Bloqueo Carrera Activa + Moto/Carro + Cascos S3 + BNC + Wallet Ledger!", flush=True)
 
 
 # --- MOTOR CONTABLE (LEDGER REAL PARA CONDUCTORES Y CLIENTES) ---
@@ -1528,6 +1547,13 @@ def guardar_fcm_token_usuario():
         if plataforma not in ('android', 'ios'):
             plataforma = 'android'
 
+        # Evita notificaciones cruzadas si se cambia de cuenta en el mismo teléfono
+        if token:
+            Usuario.query.filter(
+                Usuario.id != usuario.id,
+                Usuario.fcm_token == token
+            ).update({'fcm_token': None}, synchronize_session=False)
+
         usuario.fcm_token = token if token else None
         usuario.fcm_plataforma = plataforma
         db.session.commit()
@@ -1903,6 +1929,16 @@ def agregar_propina_carrera():
             'nuevo_saldo_usd': nuevo_saldo,
             'numero_recibo': tx_drv.numero_recibo if tx_drv else ''
         })
+
+        conductor_u = _get_by_id(Usuario, pedido.repartidor_id)
+        if conductor_u:
+            _enviar_push_a_usuario(
+                conductor_u,
+                titulo="🎁 ¡Recibiste una propina!",
+                cuerpo=f"Se acreditaron ${monto:.2f} (100%) a tu monedero por el viaje #{pedido.id}.",
+                tipo="propina_recibida",
+                data_extra={'pedido_id': pedido.id, 'propina_usd': f"{monto:.2f}"},
+            )
 
         return jsonify({
             "status": "success",
@@ -2849,6 +2885,7 @@ def gestionar_perfil(user_id):
         if request.method == 'GET':
             conductor = Conductor.query.filter_by(user_id=user_id).first()
             veh_estado = _estado_vehiculos_conductor(conductor, usuario)
+            carrera_activa = _obtener_carrera_activa_conductor(user_id)
             return jsonify({
                 "id": str(usuario.id),
                 "nombre": usuario.nombre,
@@ -2862,6 +2899,8 @@ def gestionar_perfil(user_id):
                 "vehiculo_activo": veh_estado["vehiculo_activo"],
                 "moto_aprobada": veh_estado["moto_aprobada"],
                 "carro_aprobado": veh_estado["carro_aprobado"],
+                "tiene_carrera_activa": carrera_activa is not None,
+                "carrera_activa_id": carrera_activa.id if carrera_activa else None,
                 "viajes_completados": usuario.viajes_completados or 0,
                 "saldo": round(float(usuario.saldo or 0.0), 2),
                 "latitud": usuario.latitud or 10.3445,
@@ -3074,7 +3113,7 @@ def finalizar_pedido():
         return jsonify({"mensaje": f"Error interno: {str(e)}"}), 500
 
 
-# --- RUTAS REALES PARA JAYDI RIDES (SEPARACIÓN ESTRICTA MOTO VS CARRO > 4 KM) ---
+# --- RUTAS REALES PARA JAYDI RIDES (SEPARACIÓN ESTRICTA MOTO VS CARRO > 4 KM + BLOQUEO ACTIVA + PUSH FCM) ---
 
 @app.route('/api/rides/solicitar', methods=['POST'])
 def solicitar_viaje_o_envio():
@@ -3293,14 +3332,16 @@ def obtener_mis_viajes_cliente(usuario_id):
 @app.route('/api/rides/cancelar', methods=['POST'])
 def cancelar_viaje():
     try:
-        datos = request.get_json()
+        datos = request.get_json() or {}
         pedido_id = datos.get('pedido_id')
-        rol = datos.get('rol')
-        razon = datos.get('razon', 'Sin especificar')
+        rol = str(datos.get('rol') or '').strip().lower()
+        razon = str(datos.get('razon') or 'Sin especificar').strip()
 
         pedido = _get_by_id(Pedido, pedido_id)
         if not pedido:
             return jsonify({"status": "error", "mensaje": "Viaje no encontrado"}), 404
+
+        repartidor_previo_id = pedido.repartidor_id
 
         if rol == 'cliente':
             pedido.estado = 'cancelado'
@@ -3311,8 +3352,43 @@ def cancelar_viaje():
             pedido.estado = 'agendado' if es_agendado else 'pendiente'
             pedido.repartidor_id = None
             pedido.razon_cancelacion = f"Conductor canceló: {razon}"
+        else:
+            pedido.estado = 'cancelado'
+            pedido.razon_cancelacion = razon
 
         db.session.commit()
+
+        socketio.emit('viaje_cancelado', {
+            'pedido_id': pedido.id,
+            'rol': rol,
+            'razon': razon,
+            'repartidor_id': repartidor_previo_id,
+            'cliente_id': pedido.id_usuario,
+            'estado': pedido.estado
+        })
+
+        # Notificar a la contraparte por FCM para que sepa de inmediato que la carrera se liberó/canceló
+        if rol == 'cliente' and repartidor_previo_id:
+            cond_u = _get_by_id(Usuario, repartidor_previo_id)
+            if cond_u:
+                _enviar_push_a_usuario(
+                    cond_u,
+                    titulo="⚠️ Carrera cancelada por el cliente",
+                    cuerpo=f"El viaje #{pedido.id} fue cancelado ({razon}). Ya puedes aceptar nuevas carreras.",
+                    tipo="viaje_cancelado",
+                    data_extra={'pedido_id': pedido.id},
+                )
+        elif rol == 'conductor':
+            cli_u = _get_by_id(Usuario, pedido.id_usuario)
+            if cli_u:
+                _enviar_push_a_usuario(
+                    cli_u,
+                    titulo="🔄 Buscando otro conductor",
+                    cuerpo=f"Tu viaje #{pedido.id} volvió al radar disponible ({razon}).",
+                    tipo="viaje_cancelado",
+                    data_extra={'pedido_id': pedido.id},
+                )
+
         return jsonify({"status": "success", "mensaje": "Viaje actualizado correctamente"}), 200
     except Exception as e:
         db.session.rollback()
@@ -3397,9 +3473,9 @@ def completar_viaje_driver():
 
         if conductor_u:
             cuerpo_fin = (
-                f"Viaje a {destino_limpio} terminado. ¡Recibiste ${propina_acreditada:.2f} de propina!"
+                f"Viaje a {destino_limpio} terminado. ¡Recibiste ${propina_acreditada:.2f} de propina! Ya puedes aceptar otra carrera."
                 if propina_acreditada > 0
-                else f"El viaje hacia {destino_limpio} con {nombre_cliente} ha terminado."
+                else f"El viaje hacia {destino_limpio} con {nombre_cliente} ha terminado. Ya puedes aceptar otra carrera."
             )
             _enviar_push_a_usuario(
                 conductor_u,
@@ -3615,6 +3691,17 @@ def pedidos_disponibles():
         tipo = request.args.get('tipo', 'inmediatos').strip().lower()
         filtro_vehiculo_raw = request.args.get('tipo_vehiculo', '').strip().lower()
         filtro_vehiculo = filtro_vehiculo_raw if filtro_vehiculo_raw in ('moto', 'carro') else ''
+        repartidor_id_q = (
+            request.args.get('repartidor_id')
+            or request.args.get('conductor_id')
+            or request.args.get('user_id')
+            or ''
+        ).strip()
+
+        # Si el conductor consultando ya tiene una carrera en curso, no le devolvemos carreras nuevas inmediatas
+        if repartidor_id_q and tipo != 'agendados':
+            if _obtener_carrera_activa_conductor(repartidor_id_q) is not None:
+                return jsonify([]), 200
 
         if tipo == 'agendados':
             pedidos = Pedido.query.filter(
@@ -3695,6 +3782,17 @@ def aceptar_pedido(pedido_id=None):
         if not repartidor or not repartidor.verificado:
             return jsonify({"status": "error", "error": "Cuenta de repartidor no verificada o inexistente"}), 403
 
+        # BLOQUEO ESTRICTO: impedir aceptar otra carrera si ya hay una en curso
+        carrera_activa = _obtener_carrera_activa_conductor(repartidor.id)
+        if carrera_activa and (not id_ped or int(carrera_activa.id) != int(id_ped)):
+            return jsonify({
+                "status": "error",
+                "codigo": "CARRERA_EN_CURSO",
+                "carrera_activa_id": carrera_activa.id,
+                "mensaje": f"Ya tienes una carrera en curso (#{carrera_activa.id}). No puedes aceptar otra hasta que el cliente finalice o se cancele.",
+                "error": "CARRERA_EN_CURSO"
+            }), 409
+
         pedido = _get_by_id(Pedido, id_ped)
         if pedido and pedido.estado in ['pendiente', 'listo_para_entrega', 'agendado']:
             if pedido.estado == 'agendado' and pedido.repartidor_id is not None:
@@ -3730,6 +3828,19 @@ def aceptar_pedido(pedido_id=None):
             pedido.repartidor_id = int(repartidor_id)
             pedido.estado = 'agendado' if es_agendado else 'en camino'
             db.session.commit()
+
+            # Notificar al cliente por FCM cuando un conductor acepta su solicitud
+            cliente = _get_by_id(Usuario, pedido.id_usuario)
+            if cliente:
+                nombre_cond_formal = _formatear_nombre_con_genero(repartidor.nombre, repartidor.sexo)
+                _enviar_push_a_usuario(
+                    cliente,
+                    titulo="🚗 ¡Conductor asignado en Jaydi!",
+                    cuerpo=f"{nombre_cond_formal} aceptó tu viaje #{pedido.id} y ya va en camino.",
+                    tipo="viaje_aceptado",
+                    data_extra={'pedido_id': pedido.id},
+                )
+
             return jsonify({"status": "success", "mensaje": "Pedido aceptado con éxito", "message": "¡Pedido aceptado!"}), 200
         return jsonify({"status": "error", "mensaje": "Pedido no encontrado o ya no disponible", "error": "Pedido ya no disponible"}), 404
     except Exception as e:
@@ -3931,6 +4042,7 @@ def verificar_estatus(user_id):
         if usuario:
             conductor = Conductor.query.filter_by(user_id=user_id).first()
             veh_estado = _estado_vehiculos_conductor(conductor, usuario)
+            carrera_activa = _obtener_carrera_activa_conductor(user_id)
             placa_activa = (
                 veh_estado["placa_carro"]
                 if veh_estado["vehiculo_activo"] == 'carro'
@@ -3952,6 +4064,8 @@ def verificar_estatus(user_id):
                 "placa_moto": veh_estado["placa_moto"],
                 "placa_carro": veh_estado["placa_carro"],
                 "placa": placa_activa,
+                "tiene_carrera_activa": carrera_activa is not None,
+                "carrera_activa_id": carrera_activa.id if carrera_activa else None,
             }), 200
         return jsonify({"status": "error", "mensaje": "Usuario no encontrado"}), 404
     except Exception as e:
@@ -3959,7 +4073,7 @@ def verificar_estatus(user_id):
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
 
-# --- CHAT INTELIGENTE ---
+# --- CHAT INTELIGENTE (CON DISPARO PUSH FCM FUERA DE LA APP) ---
 
 @app.route('/api/chat/<int:pedido_id>', methods=['GET'])
 def obtener_mensajes(pedido_id):
