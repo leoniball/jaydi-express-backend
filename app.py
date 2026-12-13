@@ -26,11 +26,48 @@ from werkzeug.utils import secure_filename
 from flask_socketio import SocketIO, emit, join_room, leave_room
 from dotenv import load_dotenv
 
+try:
+    import firebase_admin
+    from firebase_admin import credentials as fb_credentials
+    from firebase_admin import messaging as fb_messaging
+except ImportError:
+    firebase_admin = None
+    fb_credentials = None
+    fb_messaging = None
+
 load_dotenv()
 
 app = Flask(__name__)
 CORS(app)
 socketio = SocketIO(app, cors_allowed_origins="*")
+
+# --- INICIALIZACIÓN DE FIREBASE ADMIN SDK (FCM PUSH NATIVO ANDROID & IOS) ---
+FCM_ACTIVO = False
+
+
+def inicializar_firebase_admin():
+    global FCM_ACTIVO
+    if firebase_admin is None:
+        print("⚠️ firebase-admin no está instalado. Revisa requirements.txt.", flush=True)
+        return
+    if firebase_admin._apps:
+        FCM_ACTIVO = True
+        return
+    raw_cred = (os.environ.get('FIREBASE_CREDENTIALS_JSON') or '').strip()
+    if not raw_cred:
+        print("⚠️ FIREBASE_CREDENTIALS_JSON no está configurada en Render. Push FCM desactivado.", flush=True)
+        return
+    try:
+        cred_dict = json.loads(raw_cred)
+        cred = fb_credentials.Certificate(cred_dict)
+        firebase_admin.initialize_app(cred)
+        FCM_ACTIVO = True
+        print("✅ Firebase Admin SDK (FCM) inicializado correctamente.", flush=True)
+    except Exception as e:
+        print(f"⚠️ Error inicializando Firebase Admin SDK: {e}", flush=True)
+
+
+inicializar_firebase_admin()
 
 # --- REGLAS FINANCIERAS Y OPERATIVAS GLOBALES ---
 COMISION_PLATAFORMA_PCT = float(os.environ.get('JAYDI_COMISION_PCT', '15.0'))
@@ -106,6 +143,19 @@ def _normalizar_tipo_vehiculo(raw, default='moto'):
     if 'moto' in texto:
         return 'moto'
     return default
+
+
+def _formatear_nombre_con_genero(nombre, sexo):
+    limpio = str(nombre or 'Usuario').strip() or 'Usuario'
+    lower_n = limpio.lower()
+    if lower_n.startswith(('señor ', 'señora ', 'sr. ', 'sra. ')):
+        return limpio
+    g = str(sexo or '').strip().lower()
+    if g in ('mujer', 'femenino', 'femenina', 'f', 'señora'):
+        return f"Señora {limpio}"
+    if g in ('hombre', 'masculino', 'm', 'señor'):
+        return f"Señor {limpio}"
+    return limpio
 
 
 def _calcular_distancia_vial_aprox_km(lat1, lng1, lat2, lng2):
@@ -211,6 +261,169 @@ def _estado_vehiculos_conductor(conductor, usuario=None):
         "placa_moto": (conductor.placa_moto or "").strip(),
         "placa_carro": (conductor.placa_carro or "").strip(),
     }
+
+
+# --- MOTOR DE ENVÍO PUSH FCM (ANDROID DATA-ONLY CON ACCIÓN + IOS APNS CON SONIDO) ---
+
+def _enviar_push_a_usuario(usuario, titulo, cuerpo, tipo='aviso', data_extra=None):
+    """Envía notificación push FCM al teléfono del usuario (Android o iOS)."""
+    if not FCM_ACTIVO or fb_messaging is None or not usuario:
+        return False
+
+    token = str(getattr(usuario, 'fcm_token', '') or '').strip()
+    if not token:
+        return False
+
+    plataforma = str(getattr(usuario, 'fcm_plataforma', 'android') or 'android').strip().lower()
+    payload_data = {
+        'tipo': str(tipo),
+        'titulo': str(titulo),
+        'cuerpo': str(cuerpo),
+    }
+    if isinstance(data_extra, dict):
+        for k, v in data_extra.items():
+            if v is not None:
+                payload_data[str(k)] = str(v)
+
+    try:
+        if plataforma == 'ios':
+            categoria_ios = 'jaydi_nueva_carrera' if tipo == 'nueva_carrera' else None
+            msg = fb_messaging.Message(
+                token=token,
+                notification=fb_messaging.Notification(
+                    title=str(titulo),
+                    body=str(cuerpo),
+                ),
+                data=payload_data,
+                apns=fb_messaging.APNSConfig(
+                    headers={'apns-priority': '10'},
+                    payload=fb_messaging.APNSPayload(
+                        aps=fb_messaging.Aps(
+                            sound='default',
+                            badge=1,
+                            category=categoria_ios,
+                            content_available=True,
+                        )
+                    ),
+                ),
+            )
+        else:
+            # Android: mensaje data-only en prioridad alta para que FcmService pinte
+            # logo de Jaydi, sonido nativo en canal v2 y botón ACEPTAR CARRERA fuera de la app.
+            msg = fb_messaging.Message(
+                token=token,
+                data=payload_data,
+                android=fb_messaging.AndroidConfig(
+                    priority='high',
+                    ttl=timedelta(minutes=5),
+                ),
+            )
+
+        fb_messaging.send(msg)
+        return True
+    except Exception as e:
+        err_str = str(e).lower()
+        if 'unregistered' in err_str or 'not found' in err_str or 'invalid-registration-token' in err_str:
+            try:
+                usuario.fcm_token = None
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+        print(f"⚠️ Aviso enviando push FCM a usuario #{usuario.id}: {e}", flush=True)
+        return False
+
+
+def _notificar_conductores_nueva_carrera(pedido, tipo_vehiculo, distancia_km, origen, destino, total_usd):
+    """Notifica por FCM solo a conductores verificados cuyo vehículo activo coincida."""
+    if not FCM_ACTIVO:
+        return
+    try:
+        if tipo_vehiculo == 'carro' and distancia_km <= KM_MINIMO_CARRO:
+            return
+
+        conductores_usuarios = Usuario.query.filter(
+            Usuario.verificado.is_(True),
+            Usuario.fcm_token.isnot(None),
+            Usuario.fcm_token != ''
+        ).all()
+
+        etiqueta = 'CARRO' if tipo_vehiculo == 'carro' else 'MOTO'
+        titulo = f"¡Nueva carrera {etiqueta} • ${float(total_usd):.2f}!"
+        cuerpo = f"Ruta: {origen} -> {destino}"
+
+        enviados = 0
+        for u in conductores_usuarios:
+            if u.id == pedido.id_usuario:
+                continue
+            cond = Conductor.query.filter_by(user_id=u.id).first()
+            veh_estado = _estado_vehiculos_conductor(cond, u)
+
+            if tipo_vehiculo == 'carro':
+                if not (veh_estado["carro_aprobado"] and veh_estado["vehiculo_activo"] == 'carro'):
+                    continue
+            else:
+                if not (veh_estado["moto_aprobada"] and veh_estado["vehiculo_activo"] == 'moto'):
+                    continue
+
+            ok = _enviar_push_a_usuario(
+                u,
+                titulo=titulo,
+                cuerpo=cuerpo,
+                tipo='nueva_carrera',
+                data_extra={
+                    'pedido_id': pedido.id,
+                    'tipo_vehiculo': tipo_vehiculo,
+                    'ruta': f"{origen} -> {destino}",
+                    'tarifa': f"{float(total_usd):.2f}",
+                },
+            )
+            if ok:
+                enviados += 1
+
+        if enviados > 0:
+            print(f"📲 Push FCM nueva carrera #{pedido.id} ({etiqueta}) enviado a {enviados} conductor(es).", flush=True)
+    except Exception as e:
+        print(f"⚠️ Error notificando nueva carrera por FCM: {e}", flush=True)
+
+
+def _notificar_mensaje_chat_fcm(pedido_id, remitente_tipo, texto, mensaje_id):
+    """Dispara push FCM con sonido al destinatario del chat (cliente o conductor)."""
+    if not FCM_ACTIVO:
+        return
+    try:
+        pedido = _get_by_id(Pedido, pedido_id)
+        if not pedido or not pedido.repartidor_id:
+            return
+
+        es_cliente_envia = str(remitente_tipo or '').strip().lower() == 'cliente'
+        if es_cliente_envia:
+            remitente = _get_by_id(Usuario, pedido.id_usuario)
+            destinatario = _get_by_id(Usuario, pedido.repartidor_id)
+        else:
+            remitente = _get_by_id(Usuario, pedido.repartidor_id)
+            destinatario = _get_by_id(Usuario, pedido.id_usuario)
+
+        if not destinatario:
+            return
+
+        nombre_formal = _formatear_nombre_con_genero(
+            remitente.nombre if remitente else ('Cliente' if es_cliente_envia else 'Conductor'),
+            remitente.sexo if remitente else '',
+        )
+
+        _enviar_push_a_usuario(
+            destinatario,
+            titulo=nombre_formal,
+            cuerpo=str(texto or '').strip()[:240],
+            tipo='nuevo_mensaje_chat',
+            data_extra={
+                'pedido_id': pedido.id,
+                'mensaje_id': mensaje_id,
+                'remitente_tipo': remitente_tipo,
+            },
+        )
+    except Exception as e:
+        print(f"⚠️ Error notificando mensaje de chat por FCM: {e}", flush=True)
 
 
 def upload_document_to_s3(file_obj, filename):
@@ -449,6 +662,8 @@ class Usuario(db.Model):
     latitud = db.Column(db.Float, nullable=True)
     longitud = db.Column(db.Float, nullable=True)
     ultima_conexion = db.Column(db.DateTime, default=datetime.utcnow)
+    fcm_token = db.Column(db.String(500), nullable=True)
+    fcm_plataforma = db.Column(db.String(20), nullable=True)
     perfil_conductor = db.relationship('Conductor', backref='usuario_relacion', uselist=False, lazy=True)
 
 
@@ -642,6 +857,8 @@ def sincronizar_columnas_bd():
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS latitud FLOAT;",
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS longitud FLOAT;",
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS ultima_conexion TIMESTAMP;",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS fcm_token VARCHAR(500);",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS fcm_plataforma VARCHAR(20);",
         "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS latitud_actual FLOAT;",
         "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS longitud_actual FLOAT;",
         "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS latitud_destino FLOAT;",
@@ -701,7 +918,7 @@ def sincronizar_columnas_bd():
 with app.app_context():
     db.create_all()
     sincronizar_columnas_bd()
-    print("¡Base de Datos Sincronizada con Moto/Carro + Cascos S3 + BNC + Wallet Ledger!", flush=True)
+    print("¡Base de Datos Sincronizada con FCM Push + Moto/Carro + Cascos S3 + BNC + Wallet Ledger!", flush=True)
 
 
 # --- MOTOR CONTABLE (LEDGER REAL PARA CONDUCTORES Y CLIENTES) ---
@@ -1285,10 +1502,45 @@ def handle_send_message(data):
 
             room = f"pedido_{pedido_id}"
             emit('nuevo_mensaje_pedido', mensaje_formateado, room=room)
+            _notificar_mensaje_chat_fcm(pedido_id, remitente_tipo, texto, nuevo_mensaje.id)
             print(f"Mensaje enviado a la sala {room}: {texto}", flush=True)
         except Exception as e:
             db.session.rollback()
             print(f"Error al guardar o emitir mensaje vía socket: {e}", flush=True)
+
+
+# --- ENDPOINT DE SINCRONIZACIÓN DE TOKEN PUSH FCM ---
+
+@app.route('/api/usuario/fcm_token', methods=['POST'])
+def guardar_fcm_token_usuario():
+    try:
+        datos = request.get_json() or {}
+        raw_uid = datos.get('user_id')
+        if not raw_uid:
+            return jsonify({"status": "error", "mensaje": "user_id requerido"}), 400
+
+        usuario = _get_by_id(Usuario, raw_uid)
+        if not usuario:
+            return jsonify({"status": "error", "mensaje": "Usuario no encontrado"}), 404
+
+        token = str(datos.get('fcm_token') or '').strip()
+        plataforma = str(datos.get('plataforma') or 'android').strip().lower()
+        if plataforma not in ('android', 'ios'):
+            plataforma = 'android'
+
+        usuario.fcm_token = token if token else None
+        usuario.fcm_plataforma = plataforma
+        db.session.commit()
+
+        return jsonify({
+            "status": "success",
+            "fcm_activo_servidor": FCM_ACTIVO,
+            "mensaje": "Token FCM actualizado correctamente"
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR GUARDANDO FCM TOKEN:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
 
 
 # ==============================================================================
@@ -2349,7 +2601,8 @@ def obtener_chats_conductor(user_id):
 def index():
     return jsonify({
         "status": "online",
-        "mensaje": "Servidor Único Jaydi (Express + Delivery + Rides Moto/Carro + BNC SNP + Wallet Ledger) funcionando 24/7"
+        "fcm_push_activo": FCM_ACTIVO,
+        "mensaje": "Servidor Único Jaydi (Express + Delivery + Rides Moto/Carro + FCM Push + BNC SNP + Wallet Ledger) funcionando 24/7"
     })
 
 
@@ -2374,7 +2627,10 @@ def actualizar_bd_perfil():
     try:
         db.create_all()
         sincronizar_columnas_bd()
-        return jsonify({"mensaje": "¡Éxito! Base de Datos Neon actualizada y sincronizada."}), 200
+        return jsonify({
+            "mensaje": "¡Éxito! Base de Datos Neon actualizada y sincronizada.",
+            "fcm_push_activo": FCM_ACTIVO
+        }), 200
     except Exception as e:
         db.session.rollback()
         return jsonify({"mensaje": "Aviso: " + str(e)}), 200
@@ -2936,6 +3192,14 @@ def solicitar_viaje_o_envio():
                 'latitud_destino': lat_destino,
                 'longitud_destino': lon_destino
             })
+            _notificar_conductores_nueva_carrera(
+                nuevo_viaje,
+                tipo_vehiculo=tipo_vehiculo,
+                distancia_km=distancia_km_num,
+                origen=origen_texto,
+                destino=destino_texto,
+                total_usd=total_usd,
+            )
 
         print(f"🚗 NUEVO {tipo_servicio.upper()} ({etiqueta_veh}) -> ID #{nuevo_viaje.id} | {distancia_km_num:.2f} km | {estado_inicial}", flush=True)
         return jsonify({
@@ -3093,10 +3357,9 @@ def completar_viaje_driver():
         pedido.notificado_conductor_fin = False
 
         id_cond = repartidor_id or pedido.repartidor_id
-        if id_cond and not ya_estaba_entregado:
-            conductor_u = _get_by_id(Usuario, id_cond)
-            if conductor_u:
-                conductor_u.viajes_completados = (conductor_u.viajes_completados or 0) + 1
+        conductor_u = _get_by_id(Usuario, id_cond) if id_cond else None
+        if conductor_u and not ya_estaba_entregado:
+            conductor_u.viajes_completados = (conductor_u.viajes_completados or 0) + 1
 
         tx_viaje = _registrar_asientos_de_viaje_entregado(pedido)
 
@@ -3131,6 +3394,20 @@ def completar_viaje_driver():
             'neto_conductor_usd': round(float(pedido.neto_conductor_usd or 0.0), 2),
             'nuevo_saldo_conductor_usd': nuevo_saldo
         })
+
+        if conductor_u:
+            cuerpo_fin = (
+                f"Viaje a {destino_limpio} terminado. ¡Recibiste ${propina_acreditada:.2f} de propina!"
+                if propina_acreditada > 0
+                else f"El viaje hacia {destino_limpio} con {nombre_cliente} ha terminado."
+            )
+            _enviar_push_a_usuario(
+                conductor_u,
+                titulo="🏁 ¡Viaje culminado!",
+                cuerpo=cuerpo_fin,
+                tipo="viaje_culminado",
+                data_extra={'pedido_id': pedido.id},
+            )
 
         return jsonify({
             "status": "success",
@@ -3733,7 +4010,9 @@ def enviar_mensaje():
         if pedido.estado == 'entregado':
             return jsonify({'error': 'El viaje ya fue culminado. Chat archivado.'}), 403
 
-        nuevo_mensaje = Mensaje(pedido_id=pedido_id, remitente_tipo=datos.get('remitente_tipo'), texto=datos.get('texto'))
+        remitente_tipo = datos.get('remitente_tipo')
+        texto = datos.get('texto')
+        nuevo_mensaje = Mensaje(pedido_id=pedido_id, remitente_tipo=remitente_tipo, texto=texto)
         db.session.add(nuevo_mensaje)
         db.session.commit()
 
@@ -3745,6 +4024,7 @@ def enviar_mensaje():
             'fecha': nuevo_mensaje.fecha.strftime('%Y-%m-%d %H:%M:%S')
         }
         socketio.emit('nuevo_mensaje_pedido', mensaje_formateado, room=f"pedido_{pedido_id}")
+        _notificar_mensaje_chat_fcm(pedido_id, remitente_tipo, texto, nuevo_mensaje.id)
 
         return jsonify({'status': 'success', 'mensaje': 'Enviado correctamente'}), 200
     except Exception as e:
