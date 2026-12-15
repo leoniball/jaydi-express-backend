@@ -5097,17 +5097,34 @@ def api_listar_sectores_verificados():
 
 
 # ==============================================================================
-# --- OPCIÓN B: MOTOR DOBLE NACIONAL (GOOGLE + MAPBOX v6) + CACHÉ NEON + MEMORIA VIVA ---
+# --- OPCIÓN B v3: MOTOR DOBLE NACIONAL (GOOGLE + MAPBOX v6) + BUSCADOR BACKEND ---
 # ==============================================================================
 
 MAPA_CACHE_DIAS = int(os.environ.get('MAPA_CACHE_DIAS', '30') or 30)
+MAPA_CACHE_VERSION = 'v2'
+
 _TIPOS_SOLO_ADMIN_GOOGLE = {
     'political', 'locality', 'sublocality', 'sublocality_level_1',
-    'sublocality_level_2', 'administrative_area_level_1',
+    'sublocality_level_2', 'sublocality_level_3', 'administrative_area_level_1',
     'administrative_area_level_2', 'administrative_area_level_3',
     'country', 'postal_code', 'plus_code', 'route', 'street_address',
     'intersection', 'neighborhood', 'colloquial_area', 'geocode',
 }
+
+_TIPOS_HITO_PRINCIPAL_GOOGLE = {
+    'shopping_mall', 'hospital', 'university', 'subway_station',
+    'train_station', 'bus_station', 'transit_station', 'airport',
+    'stadium', 'park', 'plaza', 'city_hall', 'courthouse',
+    'amusement_park', 'museum', 'library', 'church',
+}
+
+_PATRON_NOMBRE_SECTOR_VE = re.compile(
+    r'^(sector|urb\.?|urbanizaci[oó]n|barrio|res\.?|residencias|conjunto(\s+residencial)?|'
+    r'lomas\s+de|colinas\s+de|altos\s+de|terrazas\s+de|cumbres\s+de|prados\s+de|'
+    r'casco\s+(central|hist[oó]rico)|zona\s+industrial|pueblo|aldea|caser[ií]o|'
+    r'quinta|quintas|villa|villas|parque\s+residencial)\b',
+    re.IGNORECASE,
+)
 
 
 def _obtener_google_maps_key_backend():
@@ -5126,6 +5143,10 @@ def _obtener_mapbox_token_backend():
     ).strip()
 
 
+def _esta_en_venezuela_backend(lat, lng):
+    return 0.6 <= float(lat) <= 12.6 and -73.5 <= float(lng) <= -59.7
+
+
 def _distancia_metros_haversine(lat1, lng1, lat2, lng2):
     r = 6371000.0
     dlat = math.radians(float(lat2) - float(lat1))
@@ -5137,6 +5158,68 @@ def _distancia_metros_haversine(lat1, lng1, lat2, lng2):
         * (math.sin(dlon / 2.0) ** 2)
     )
     return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def _formatear_distancia_corta_backend(km):
+    if km < 1.0:
+        return f"{max(10, int(round(km * 1000.0)))} m"
+    if km < 10.0:
+        return f"{km:.1f} km"
+    return f"{int(round(km))} km"
+
+
+def _clasificar_categoria_backend(tipos):
+    if not tipos:
+        return 'place'
+    tset = {str(t).strip().lower() for t in tipos if str(t).strip()}
+    if any(k in t for t in tset for k in ('hospital', 'clinic', 'doctor', 'health')):
+        return 'hospital'
+    if any(k in t for t in tset for k in ('pharmacy', 'drugstore')):
+        return 'pharmacy'
+    if any(k in t for t in tset for k in ('shopping_mall', 'department_store', 'shopping')):
+        return 'mall'
+    if any(k in t for t in tset for k in ('supermarket', 'grocery', 'store', 'market')):
+        return 'store'
+    if any(k in t for t in tset for k in ('restaurant', 'cafe', 'bakery', 'food')):
+        return 'food'
+    if any(k in t for t in tset for k in ('subway', 'transit', 'bus_station', 'train_station', 'airport')):
+        return 'transit'
+    if any(k in t for t in tset for k in ('gas_station', 'fuel')):
+        return 'gas'
+    if any(k in t for t in tset for k in ('bank', 'atm')):
+        return 'bank'
+    if any(k in t for t in tset for k in ('school', 'university', 'college')):
+        return 'school'
+    if any(k in t for t in tset for k in ('park', 'plaza', 'stadium')):
+        return 'park'
+    if any(k in t for t in tset for k in ('route', 'street_address', 'intersection')):
+        return 'route'
+    return 'place'
+
+
+def _normalizar_capitalizacion_sector(texto):
+    """Embellece 'Sector la cruz' -> 'Sector La Cruz' respetando siglas como 'C.C.' o 'UPTAMCA'."""
+    s = str(texto or '').strip()
+    if not s:
+        return ''
+    # Si ya tiene mayúsculas mixtas bien puestas o siglas todo en mayúsculas, ajustar solo palabras minúsculas clave
+    palabras = s.split()
+    preposiciones = {'de', 'del', 'la', 'las', 'los', 'el', 'y', 'en', 'a', 'con', 'por'}
+    resultado = []
+    for idx, p in enumerate(palabras):
+        if p.isupper() and len(p) >= 2:
+            resultado.append(p)
+        elif '.' in p:
+            resultado.append(p)
+        elif idx == 0:
+            resultado.append(p[0].upper() + p[1:] if len(p) > 1 else p.upper())
+        elif p.lower() in preposiciones and idx > 1 and palabras[idx - 1].lower() not in ('sector', 'barrio', 'urb', 'urb.', 'urbanización', 'urbanizacion'):
+            resultado.append(p.lower())
+        elif p.islower():
+            resultado.append(p[0].upper() + p[1:] if len(p) > 1 else p.upper())
+        else:
+            resultado.append(p)
+    return ' '.join(resultado)
 
 
 def _es_texto_generico_mapa(valor):
@@ -5179,10 +5262,26 @@ def _limpiar_segmento_venezuela(raw):
     return s
 
 
+def _limpiar_direccion_completa_venezuela(raw, max_seg=3):
+    partes = []
+    vistos = set()
+    for seg in str(raw or '').split(','):
+        if re.match(r'^\d{4}$', seg.strip()):
+            continue
+        limpio = _limpiar_segmento_venezuela(seg)
+        if not limpio:
+            continue
+        k = limpio.lower()
+        if k not in vistos:
+            vistos.add(k)
+            partes.append(limpio)
+    return ', '.join(partes[:max_seg])
+
+
 def _buscar_lugar_verificado_cercano(lat, lng):
     """Busca una corrección aprobada en Neon dentro de su radio configurado."""
     try:
-        delta = 0.0025  # ~275 m caja rápida indexada
+        delta = 0.0025
         candidatos = LugarVerificado.query.filter(
             LugarVerificado.aprobado.is_(True),
             LugarVerificado.lat >= lat - delta,
@@ -5213,20 +5312,27 @@ def _buscar_lugar_verificado_cercano(lat, lng):
     return None
 
 
-def _consultar_google_places_nearby_backend(lat, lng, api_key):
-    """Motor Google Places API (New) searchNearby ordenado por distancia (<= 60 m)."""
+def _consultar_google_zona_y_hitos_backend(lat, lng, api_key):
+    """
+    Escanea Google Places API (New) searchNearby en radio de 300 m (hasta 20 sitios por distancia)
+    y separa estrictamente:
+      - sector_poi:   nombre de sector/urbanización/barrio mapeado en Google Maps (ej. 'Sector la cruz')
+      - hito_principal: hito público mayor solo si el pin cae encima (<= 35 m: hospital, mall, metro, univ.)
+      - poi_respaldo: comercio cercano (<= 45 m) usado SOLO si faltan tanto sector como calle.
+    Así un comercio pequeño cercano (ej. 'Multiservicios Richards') nunca tapa el nombre real del sector.
+    """
     if not api_key:
         return None
     try:
         payload = json.dumps({
-            "maxResultCount": 6,
+            "maxResultCount": 20,
             "rankPreference": "DISTANCE",
             "languageCode": "es",
             "regionCode": "VE",
             "locationRestriction": {
                 "circle": {
                     "center": {"latitude": lat, "longitude": lng},
-                    "radius": 60.0,
+                    "radius": 300.0,
                 }
             },
         }).encode("utf-8")
@@ -5246,37 +5352,77 @@ def _consultar_google_places_nearby_backend(lat, lng, api_key):
                 return None
             data = json.loads(resp.read().decode("utf-8"))
             places = data.get("places") or []
-            mejor = None
-            mejor_dist = 999999.0
+
+            sector_poi = None
+            sector_dist = 999999.0
+            hito_principal = None
+            hito_dist = 999999.0
+            poi_respaldo = None
+            respaldo_dist = 999999.0
+
             for p in places:
                 if not isinstance(p, dict):
                     continue
-                nombre = str((p.get("displayName") or {}).get("text") or "").strip()
-                if not nombre or _es_texto_generico_mapa(nombre):
+                nombre_raw = str((p.get("displayName") or {}).get("text") or "").strip()
+                if not nombre_raw or _es_texto_generico_mapa(nombre_raw):
                     continue
-                primary_type = str(p.get("primaryType") or "").strip().lower()
-                tipos = [str(t).strip().lower() for t in (p.get("types") or []) if str(t).strip()]
-                if primary_type and primary_type in _TIPOS_SOLO_ADMIN_GOOGLE:
-                    continue
-                if tipos and all(t in _TIPOS_SOLO_ADMIN_GOOGLE for t in tipos):
-                    continue
+
                 loc = p.get("location") or {}
                 if loc.get("latitude") is None or loc.get("longitude") is None:
                     continue
                 dist_m = _distancia_metros_haversine(lat, lng, loc["latitude"], loc["longitude"])
-                if dist_m <= 60.0 and dist_m < mejor_dist:
-                    mejor_dist = dist_m
-                    mejor = {
-                        "place_id": str(p.get("id") or ""),
-                        "nombre": nombre,
+
+                primary_type = str(p.get("primaryType") or "").strip().lower()
+                tipos = [str(t).strip().lower() for t in (p.get("types") or []) if str(t).strip()]
+                tipos_set = set(tipos)
+                if primary_type:
+                    tipos_set.add(primary_type)
+
+                # 1) Detectar sectores/urbanizaciones/barrios mapeados como lugar en Google Maps (<= 300 m)
+                es_nombre_sector = bool(_PATRON_NOMBRE_SECTOR_VE.search(nombre_raw))
+                es_tipo_sector = bool(tipos_set & {'neighborhood', 'sublocality', 'sublocality_level_1', 'colloquial_area', 'residential_complex', 'housing_complex'})
+                if (es_nombre_sector or es_tipo_sector) and dist_m <= 300.0 and dist_m < sector_dist:
+                    sector_dist = dist_m
+                    sector_poi = {
+                        "nombre": _normalizar_capitalizacion_sector(_limpiar_segmento_venezuela(nombre_raw)),
                         "distancia_m": dist_m,
                     }
-            return mejor
+                    continue
+
+                # Descartar tipos puramente administrativos para hitos/comercios
+                if primary_type and primary_type in _TIPOS_SOLO_ADMIN_GOOGLE:
+                    continue
+                if tipos and all(t in _TIPOS_SOLO_ADMIN_GOOGLE for t in tipos):
+                    continue
+
+                # 2) Hito público mayor justo debajo del pin (<= 35 m)
+                if (tipos_set & _TIPOS_HITO_PRINCIPAL_GOOGLE) and dist_m <= 35.0 and dist_m < hito_dist:
+                    hito_dist = dist_m
+                    hito_principal = {
+                        "place_id": str(p.get("id") or ""),
+                        "nombre": nombre_raw,
+                        "distancia_m": dist_m,
+                    }
+
+                # 3) Respaldo comercial solo si no existe ni sector ni calle (<= 45 m)
+                if dist_m <= 45.0 and dist_m < respaldo_dist:
+                    respaldo_dist = dist_m
+                    poi_respaldo = {
+                        "place_id": str(p.get("id") or ""),
+                        "nombre": nombre_raw,
+                        "distancia_m": dist_m,
+                    }
+
+            return {
+                "sector_poi": sector_poi,
+                "hito_principal": hito_principal,
+                "poi_respaldo": poi_respaldo,
+            }
     except urllib.error.HTTPError as e:
         detalle = e.read().decode("utf-8", errors="ignore")[:220]
-        print(f"⚠️ [MAPA-BACKEND] Google Places Nearby HTTP {e.code}: {detalle}", flush=True)
+        print(f"⚠️ [MAPA-BACKEND] Google Places Zona/Hitos HTTP {e.code}: {detalle}", flush=True)
     except Exception as e:
-        print(f"⚠️ [MAPA-BACKEND] Aviso Google Places Nearby: {e}", flush=True)
+        print(f"⚠️ [MAPA-BACKEND] Aviso Google Places Zona/Hitos: {e}", flush=True)
     return None
 
 
@@ -5337,7 +5483,7 @@ def _consultar_google_geocoding_backend(lat, lng, api_key):
                         numero = val
                     if not interseccion and "intersection" in tipos:
                         interseccion = val
-                    if not sector and any(t in tipos for t in ("neighborhood", "sublocality_level_1", "sublocality")):
+                    if not sector and any(t in tipos for t in ("neighborhood", "sublocality_level_2", "sublocality_level_1", "sublocality", "colloquial_area")):
                         sector = val
                     if not ciudad and any(t in tipos for t in ("locality", "administrative_area_level_2")):
                         ciudad = val
@@ -5363,7 +5509,7 @@ def _consultar_google_geocoding_backend(lat, lng, api_key):
 
 
 def _consultar_mapbox_reverse_v6_backend(lat, lng, token):
-    """Motor Mapbox Geocoding API v6 Reverse: excelente precisión de barrios/urbanizaciones (OSM + comercial)."""
+    """Motor Mapbox Geocoding API v6 Reverse: barrios/urbanizaciones (OSM + comercial)."""
     if not token:
         return None
     try:
@@ -5448,7 +5594,6 @@ def _consultar_mapbox_reverse_v6_backend(lat, lng, token):
                     if e_cand:
                         estado = e_cand
 
-            # Priorizar neighborhood sobre locality, evitando duplicar el nombre de la ciudad
             sector_elegido = ""
             for cand in (sector_neigh, sector_loc):
                 c_limpio = _limpiar_segmento_venezuela(cand)
@@ -5471,11 +5616,56 @@ def _consultar_mapbox_reverse_v6_backend(lat, lng, token):
     return None
 
 
+def _consultar_nominatim_sector_backend(lat, lng):
+    """Respaldo puntual OSM para rescatar el nombre de barrio/sector si Google + Mapbox no devolvieron sector."""
+    try:
+        qs = urllib.parse.urlencode({
+            "lat": f"{lat:.6f}",
+            "lon": f"{lng:.6f}",
+            "zoom": "16",
+            "format": "json",
+            "addressdetails": "1",
+            "accept-language": "es",
+        })
+        url = f"https://nominatim.openstreetmap.org/reverse?{qs}"
+        req = urllib.request.Request(
+            url,
+            headers={"Accept": "application/json", "User-Agent": "JaydiExpressServer/1.0 (com.jaydi.express)"},
+            method="GET",
+        )
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=2.5, context=ctx) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+            addr = data.get("address") or {}
+            if not isinstance(addr, dict):
+                return None
+            sector = str(
+                addr.get("neighbourhood")
+                or addr.get("quarter")
+                or addr.get("residential")
+                or addr.get("suburb")
+                or ""
+            ).strip()
+            calle = str(addr.get("road") or addr.get("pedestrian") or "").strip()
+            ciudad = str(addr.get("city") or addr.get("town") or addr.get("municipality") or "").strip()
+            estado = str(addr.get("state") or "").strip()
+            return {
+                "sector": _limpiar_segmento_venezuela(sector),
+                "calle": _limpiar_segmento_venezuela(calle),
+                "ciudad": _limpiar_segmento_venezuela(ciudad),
+                "estado": _limpiar_segmento_venezuela(estado),
+            }
+    except Exception:
+        return None
+
+
 def _construir_payload_direccion(
     lat,
     lng,
-    etiqueta_lugar="",
-    nombre_lugar_raw="",
+    hito_principal="",
+    poi_respaldo="",
     calle="",
     sector="",
     ciudad="",
@@ -5486,57 +5676,58 @@ def _construir_payload_direccion(
     fuente="doble_motor",
     desde_cache=False,
 ):
-    etiqueta_limpia = (
-        str(etiqueta_lugar).strip()
-        if str(etiqueta_lugar or "").startswith("Cerca de ")
-        else _limpiar_segmento_venezuela(etiqueta_lugar)
-    )
+    """
+    Formato estilo Google Maps para Venezuela:
+    - Título (Línea 1): Hito mayor (<=35 m, ej. UPTAMCA/C.C. La Cascada) > Sector/Barrio (ej. Sector La Cruz) > Calle > POI respaldo > Ciudad
+    - Subtítulo (Línea 2): Calle (si no está en título) + Sector (si no está en título) + Ciudad + Estado
+    """
+    hito_limpio = _limpiar_segmento_venezuela(hito_principal)
+    poi_resp_limpio = _limpiar_segmento_venezuela(poi_respaldo)
     calle_limpia = _limpiar_segmento_venezuela(calle)
-    sector_limpio = _limpiar_segmento_venezuela(sector)
+    sector_limpio = _normalizar_capitalizacion_sector(_limpiar_segmento_venezuela(sector))
     ciudad_limpia = _limpiar_segmento_venezuela(ciudad)
     estado_limpio = _limpiar_segmento_venezuela(estado)
 
     if sector_limpio and ciudad_limpia and sector_limpio.lower() == ciudad_limpia.lower():
         sector_limpio = ""
 
-    # Línea 1 (Título): Lugar exacto > Calle > Sector > Ciudad
-    if etiqueta_limpia:
-        titulo = etiqueta_limpia
-    elif calle_limpia:
-        titulo = calle_limpia
+    es_hito = False
+    if hito_limpio:
+        titulo = hito_limpio
+        es_hito = True
     elif sector_limpio:
         titulo = sector_limpio
+    elif calle_limpia:
+        titulo = calle_limpia
+    elif poi_resp_limpio:
+        titulo = poi_resp_limpio
     elif ciudad_limpia:
         titulo = ciudad_limpia
     elif formatted_fallback:
-        partes_fb = [_limpiar_segmento_venezuela(p) for p in str(formatted_fallback).split(",")]
-        partes_fb = [p for p in partes_fb if p]
-        titulo = ", ".join(partes_fb[:2]) if partes_fb else ""
+        titulo = _limpiar_direccion_completa_venezuela(formatted_fallback, max_seg=2)
     else:
         titulo = ""
 
     if not titulo:
         titulo = f"Ubicación ({lat:.5f}, {lng:.5f})"
 
-    # Línea 2 (Subtítulo): calle (si título es POI) + sector + ciudad + estado sin duplicados
     sub_partes = []
     titulo_low = titulo.lower()
-    poi_low = str(nombre_lugar_raw or "").strip().lower()
 
     def _add_sub(val):
         v = _limpiar_segmento_venezuela(val)
         if not v:
             return
         vl = v.lower()
-        if vl == "venezuela" or vl == titulo_low or (poi_low and vl == poi_low):
+        if vl == "venezuela" or vl == titulo_low:
             return
         if any(x.lower() == vl for x in sub_partes):
             return
         sub_partes.append(v)
 
-    if etiqueta_limpia and calle_limpia:
+    if calle_limpia and calle_limpia.lower() != titulo_low:
         _add_sub(calle_limpia)
-    if sector_limpio:
+    if sector_limpio and sector_limpio.lower() != titulo_low:
         _add_sub(sector_limpio)
     if ciudad_limpia:
         _add_sub(ciudad_limpia)
@@ -5545,7 +5736,7 @@ def _construir_payload_direccion(
 
     subtitulo = ", ".join(sub_partes)
 
-    if etiqueta_limpia and subtitulo:
+    if es_hito and subtitulo:
         direccion_completa = f"{titulo} • {subtitulo}"
     elif subtitulo:
         direccion_completa = f"{titulo}, {subtitulo}"
@@ -5557,12 +5748,12 @@ def _construir_payload_direccion(
         "titulo": titulo,
         "subtitulo": subtitulo or "Venezuela",
         "direccion_completa": direccion_completa,
-        "nombre_lugar": str(nombre_lugar_raw or "").strip(),
+        "nombre_lugar": hito_limpio or poi_resp_limpio,
         "calle": calle_limpia,
         "sector": sector_limpio,
         "ciudad": ciudad_limpia,
         "estado": estado_limpio,
-        "sector_verificado": bool(sector_verificado),
+        "sector_verificado": bool(sector_verificado and sector_limpio),
         "distancia_poi_m": int(round(distancia_poi_m)) if distancia_poi_m is not None else None,
         "fuente": fuente,
         "desde_cache": bool(desde_cache),
@@ -5588,10 +5779,11 @@ def _invalidar_cache_mapa_cercano(lat, lng, radio_metros=75.0):
 @app.route('/api/mapa/direccion_exacta', methods=['GET', 'POST'])
 def api_direccion_exacta_doble_motor():
     """
-    Endpoint unificado Opción B (Cobertura Nacional):
-    1) Memoria Viva (lugares_verificados en Neon) + GeoJSON opcional
-    2) Caché persistente en Neon (cuadrícula ~11 m, 30 días, $0 costo repetido)
-    3) Doble motor en paralelo: Google Places Nearby (60 m) + Google Geocoding + Mapbox Geocoding v6
+    Endpoint unificado Opción B v3 (Estilo Google Maps Nacional):
+    1) Overrides verificados (Neon / GeoJSON opcional)
+    2) Caché persistente en Neon (versión v2, cuadrícula ~11 m, 30 días)
+    3) Paralelo: Google Places Zona/Hitos (300 m) + Google Geocoding + Mapbox Geocoding v6
+    4) Respaldo OSM Nominatim solo si el sector quedó vacío
     """
     try:
         if request.method == 'POST':
@@ -5611,13 +5803,11 @@ def api_direccion_exacta_doble_motor():
 
         lat = float(raw_lat)
         lng = float(raw_lng)
-        celda_key = f"{lat:.4f}_{lng:.4f}_{1 if incluir_poi else 0}"
+        celda_key = f"{MAPA_CACHE_VERSION}_{lat:.4f}_{lng:.4f}_{1 if incluir_poi else 0}"
 
-        # 1) Overrides verificados (Memoria Viva Neon + GeoJSON local opcional)
         lugar_verif = _buscar_lugar_verificado_cercano(lat, lng)
         sector_geo = resolver_sector_verificado(lat, lng)
 
-        # 2) Caché persistente en Neon
         if not forzar:
             cache_row = UbicacionCache.query.filter_by(celda_key=celda_key).first()
             limite_vigencia = datetime.utcnow() - timedelta(days=MAPA_CACHE_DIAS)
@@ -5646,19 +5836,17 @@ def api_direccion_exacta_doble_motor():
                         or (sector_geo.get("estado") if sector_geo else "")
                         or cache_row.estado
                     )
-                    payload = _construir_payload_direccion(
+                    return jsonify(_construir_payload_direccion(
                         lat, lng,
-                        etiqueta_lugar=nombre_ov,
-                        nombre_lugar_raw=nombre_ov,
+                        hito_principal=nombre_ov,
                         calle=calle_ov,
                         sector=sector_ov,
                         ciudad=ciudad_ov,
                         estado=estado_ov,
-                        sector_verificado=True,
+                        sector_verificado=bool(sector_ov),
                         fuente="cache_neon+verificado",
                         desde_cache=True,
-                    )
-                    return jsonify(payload), 200
+                    )), 200
 
                 return jsonify({
                     "exito": True,
@@ -5670,113 +5858,81 @@ def api_direccion_exacta_doble_motor():
                     "sector": cache_row.sector,
                     "ciudad": cache_row.ciudad,
                     "estado": cache_row.estado,
-                    "sector_verificado": bool(cache_row.fuente and ("verificado" in cache_row.fuente or "mapbox" in cache_row.fuente)),
+                    "sector_verificado": bool(cache_row.sector),
                     "distancia_poi_m": None,
                     "fuente": f"cache_neon({cache_row.fuente})",
                     "desde_cache": True,
                 }), 200
 
-        # 3) Verificar proveedores configurados en variables de entorno de Render
         google_key = _obtener_google_maps_key_backend()
         mapbox_token = _obtener_mapbox_token_backend()
 
         if not google_key and not mapbox_token:
-            if lugar_verif or sector_geo:
-                nombre_ov = lugar_verif.get("nombre_lugar", "") if lugar_verif else ""
-                calle_ov = lugar_verif.get("calle", "") if lugar_verif else ""
-                sector_ov = (lugar_verif.get("sector") if lugar_verif else "") or (sector_geo.get("sector") if sector_geo else "")
-                ciudad_ov = (lugar_verif.get("ciudad") if lugar_verif else "") or (sector_geo.get("ciudad") if sector_geo else "")
-                estado_ov = (lugar_verif.get("estado") if lugar_verif else "") or (sector_geo.get("estado") if sector_geo else "")
-                return jsonify(_construir_payload_direccion(
-                    lat, lng,
-                    etiqueta_lugar=nombre_ov,
-                    nombre_lugar_raw=nombre_ov,
-                    calle=calle_ov,
-                    sector=sector_ov,
-                    ciudad=ciudad_ov,
-                    estado=estado_ov,
-                    sector_verificado=True,
-                    fuente="memoria_viva",
-                )), 200
             return jsonify({
                 "exito": False,
                 "motivo": "sin_proveedores_configurados",
-                "mensaje": "Configura GOOGLE_MAPS_API_KEY y/o MAPBOX_ACCESS_TOKEN en Render para activar el doble motor en backend."
+                "mensaje": "Configura GOOGLE_MAPS_API_KEY y MAPBOX_ACCESS_TOKEN en Render."
             }), 200
 
-        # 4) Consultas en paralelo (Google Places Nearby + Google Geocoding + Mapbox Geocoding v6)
-        poi_google = None
+        zona_google = None
         geo_google = None
         geo_mapbox = None
 
         with ThreadPoolExecutor(max_workers=3) as pool:
-            f_poi = pool.submit(_consultar_google_places_nearby_backend, lat, lng, google_key) if (google_key and incluir_poi) else None
+            f_zona = pool.submit(_consultar_google_zona_y_hitos_backend, lat, lng, google_key) if (google_key and incluir_poi) else None
             f_geo = pool.submit(_consultar_google_geocoding_backend, lat, lng, google_key) if google_key else None
             f_mbx = pool.submit(_consultar_mapbox_reverse_v6_backend, lat, lng, mapbox_token) if mapbox_token else None
 
-            if f_poi is not None:
-                poi_google = f_poi.result()
+            if f_zona is not None:
+                zona_google = f_zona.result()
             if f_geo is not None:
                 geo_google = f_geo.result()
             if f_mbx is not None:
                 geo_mapbox = f_mbx.result()
 
-        if not poi_google and not geo_google and not geo_mapbox and not lugar_verif and not sector_geo:
-            return jsonify({
-                "exito": False,
-                "motivo": "proveedores_sin_respuesta",
-                "mensaje": "Los proveedores de mapas no devolvieron resultados para esta coordenada."
-            }), 200
+        sector_poi = (zona_google or {}).get("sector_poi")
+        hito_principal_obj = (zona_google or {}).get("hito_principal")
+        poi_respaldo_obj = (zona_google or {}).get("poi_respaldo")
 
-        # 5) Fusión inteligente de máxima precisión:
-        #    - Lugar/POI: Memoria Viva > Google Places Nearby (<=60 m) > Google Geocoding establecimiento
-        #    - Calle:     Memoria Viva > Google route > Mapbox street > Google intersección
-        #    - Sector:    Memoria Viva > GeoJSON > Mapbox neighborhood/locality > Google sublocality
-        #    - Ciudad/Estado: Memoria Viva > GeoJSON > Mapbox > Google
-        nombre_poi_raw = ""
-        etiqueta_lugar = ""
-        dist_poi_m = None
-
-        if lugar_verif and lugar_verif.get("nombre_lugar"):
-            nombre_poi_raw = lugar_verif["nombre_lugar"]
-            etiqueta_lugar = nombre_poi_raw
-        elif poi_google and poi_google.get("nombre"):
-            nombre_poi_raw = poi_google["nombre"]
-            dist_poi_m = poi_google.get("distancia_m")
-            if dist_poi_m is not None and dist_poi_m > 25.0:
-                etiqueta_lugar = f"Cerca de {nombre_poi_raw}"
-            else:
-                etiqueta_lugar = nombre_poi_raw
-        elif geo_google and geo_google.get("establecimiento"):
-            nombre_poi_raw = geo_google["establecimiento"]
-            etiqueta_lugar = nombre_poi_raw
-
-        calle_final = (
-            (lugar_verif.get("calle") if lugar_verif else "")
-            or (geo_google.get("calle") if geo_google else "")
-            or (geo_mapbox.get("calle") if geo_mapbox else "")
-            or (geo_google.get("interseccion") if geo_google else "")
-        )
-
+        # Prioridad de Sector: Verificado > GeoJSON > Google Sector POI (<=300m, ej. 'Sector La Cruz') > Mapbox > OSM > Google Geocoding
         es_sector_verif = False
+        sector_final = ""
         if lugar_verif and lugar_verif.get("sector"):
             sector_final = lugar_verif["sector"]
             es_sector_verif = True
         elif sector_geo and sector_geo.get("sector"):
             sector_final = sector_geo["sector"]
             es_sector_verif = True
+        elif sector_poi and sector_poi.get("nombre"):
+            sector_final = sector_poi["nombre"]
+            es_sector_verif = True
         elif geo_mapbox and geo_mapbox.get("sector"):
             sector_final = geo_mapbox["sector"]
-        elif geo_google and geo_google.get("sector"):
-            sector_final = geo_google["sector"]
-        else:
-            sector_final = ""
+            es_sector_verif = True
+
+        # Si todavía falta sector, consultar OSM Nominatim puntualmente (luego queda cacheado 30 días en Neon)
+        geo_nom = None
+        if not sector_final:
+            geo_nom = _consultar_nominatim_sector_backend(lat, lng)
+            if geo_nom and geo_nom.get("sector"):
+                sector_final = geo_nom["sector"]
+            elif geo_google and geo_google.get("sector"):
+                sector_final = geo_google["sector"]
+
+        calle_final = (
+            (lugar_verif.get("calle") if lugar_verif else "")
+            or (geo_google.get("calle") if geo_google else "")
+            or (geo_mapbox.get("calle") if geo_mapbox else "")
+            or (geo_nom.get("calle") if geo_nom else "")
+            or (geo_google.get("interseccion") if geo_google else "")
+        )
 
         ciudad_final = (
             (lugar_verif.get("ciudad") if lugar_verif else "")
             or (sector_geo.get("ciudad") if sector_geo else "")
             or (geo_mapbox.get("ciudad") if geo_mapbox else "")
             or (geo_google.get("ciudad") if geo_google else "")
+            or (geo_nom.get("ciudad") if geo_nom else "")
         )
 
         estado_final = (
@@ -5784,6 +5940,19 @@ def api_direccion_exacta_doble_motor():
             or (sector_geo.get("estado") if sector_geo else "")
             or (geo_mapbox.get("estado") if geo_mapbox else "")
             or (geo_google.get("estado") if geo_google else "")
+            or (geo_nom.get("estado") if geo_nom else "")
+        )
+
+        hito_nombre = ""
+        dist_poi_m = None
+        if lugar_verif and lugar_verif.get("nombre_lugar"):
+            hito_nombre = lugar_verif["nombre_lugar"]
+        elif hito_principal_obj and hito_principal_obj.get("nombre"):
+            hito_nombre = hito_principal_obj["nombre"]
+            dist_poi_m = hito_principal_obj.get("distancia_m")
+
+        poi_respaldo_nombre = (poi_respaldo_obj.get("nombre") if poi_respaldo_obj else "") or (
+            geo_google.get("establecimiento") if geo_google else ""
         )
 
         formatted_fb = (
@@ -5792,30 +5961,31 @@ def api_direccion_exacta_doble_motor():
         )
 
         partes_fuente = []
-        if poi_google or geo_google:
+        if zona_google or geo_google:
             partes_fuente.append("google")
         if geo_mapbox:
             partes_fuente.append("mapbox_v6")
-        if es_sector_verif:
-            partes_fuente.append("verificado")
+        if sector_poi:
+            partes_fuente.append("google_sector_poi")
+        if geo_nom and geo_nom.get("sector"):
+            partes_fuente.append("osm")
         fuente_str = "+".join(partes_fuente) if partes_fuente else "doble_motor"
 
         payload = _construir_payload_direccion(
             lat, lng,
-            etiqueta_lugar=etiqueta_lugar,
-            nombre_lugar_raw=nombre_poi_raw,
+            hito_principal=hito_nombre,
+            poi_respaldo=poi_respaldo_nombre,
             calle=calle_final,
             sector=sector_final,
             ciudad=ciudad_final,
             estado=estado_final,
             formatted_fallback=formatted_fb,
-            sector_verificado=es_sector_verif or bool(geo_mapbox and geo_mapbox.get("sector")),
+            sector_verificado=es_sector_verif,
             distancia_poi_m=dist_poi_m,
             fuente=fuente_str,
             desde_cache=False,
         )
 
-        # 6) Guardar en caché persistente Neon solo si contiene datos reales útiles
         if payload["calle"] or payload["sector"] or payload["nombre_lugar"]:
             try:
                 existente = UbicacionCache.query.filter_by(celda_key=celda_key).first()
@@ -5868,13 +6038,436 @@ def api_direccion_exacta_doble_motor():
         return jsonify({"exito": False, "mensaje": str(e)}), 500
 
 
+# ==============================================================================
+# --- BUSCADOR NACIONAL EN BACKEND (AUTOCOMPLETE + TEXT SEARCH + MAPBOX v6) ---
+# ==============================================================================
+
+def _buscar_google_autocomplete_backend(query, lat, lng, api_key, session_token=""):
+    if not api_key:
+        return []
+    try:
+        body = {
+            "input": query,
+            "includedRegionCodes": ["ve"],
+            "languageCode": "es",
+            "regionCode": "VE",
+            "locationBias": {
+                "circle": {
+                    "center": {"latitude": lat, "longitude": lng},
+                    "radius": 25000.0,
+                }
+            },
+            "origin": {"latitude": lat, "longitude": lng},
+        }
+        if session_token:
+            body["sessionToken"] = session_token
+
+        req = urllib.request.Request(
+            "https://places.googleapis.com/v1/places:autocomplete",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": api_key,
+                "X-Goog-FieldMask": "suggestions.placePrediction",
+            },
+            method="POST",
+        )
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=4.5, context=ctx) as resp:
+            if resp.status != 200:
+                return []
+            data = json.loads(resp.read().decode("utf-8"))
+            out = []
+            for item in (data.get("suggestions") or []):
+                pred = item.get("placePrediction")
+                if not isinstance(pred, dict):
+                    continue
+                pid = str(pred.get("placeId") or "").strip()
+                if not pid:
+                    continue
+                sf = pred.get("structuredFormat") or {}
+                main_t = str((sf.get("mainText") or {}).get("text") or "").strip()
+                sec_t = str((sf.get("secondaryText") or {}).get("text") or "").strip()
+                full_t = str((pred.get("text") or {}).get("text") or "").strip()
+                nombre = main_t or _limpiar_direccion_completa_venezuela(full_t, max_seg=2)
+                sub = _limpiar_direccion_completa_venezuela(sec_t, max_seg=3) or "Venezuela"
+                completo = _limpiar_direccion_completa_venezuela(full_t or f"{nombre}, {sub}", max_seg=4)
+                dist_m = pred.get("distanceMeters")
+                dist_km = (float(dist_m) / 1000.0) if dist_m is not None else None
+                out.append({
+                    "place_id": pid,
+                    "nombre": nombre,
+                    "subtitulo": sub,
+                    "nombre_completo": completo or nombre,
+                    "lat": None,
+                    "lng": None,
+                    "distancia_km": dist_km,
+                    "distancia_texto": _formatear_distancia_corta_backend(dist_km) if dist_km is not None else "",
+                    "categoria": _clasificar_categoria_backend(pred.get("types") or []),
+                    "requiere_detalle": True,
+                    "fuente": "google_autocomplete_backend",
+                })
+            return out
+    except urllib.error.HTTPError as e:
+        detalle = e.read().decode("utf-8", errors="ignore")[:200]
+        print(f"⚠️ [MAPA-BACKEND] Autocomplete HTTP {e.code}: {detalle}", flush=True)
+    except Exception as e:
+        print(f"⚠️ [MAPA-BACKEND] Aviso Autocomplete: {e}", flush=True)
+    return []
+
+
+def _buscar_google_textsearch_backend(query, lat, lng, api_key):
+    """Complemento vital en Venezuela: encuentra sectores/barrios (ej. 'Sector la cruz') con lat/lng exactas."""
+    if not api_key or len(query) < 3:
+        return []
+    try:
+        body = {
+            "textQuery": query,
+            "languageCode": "es",
+            "regionCode": "VE",
+            "maxResultCount": 8,
+            "locationBias": {
+                "circle": {
+                    "center": {"latitude": lat, "longitude": lng},
+                    "radius": 25000.0,
+                }
+            },
+        }
+        req = urllib.request.Request(
+            "https://places.googleapis.com/v1/places:searchText",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": api_key,
+                "X-Goog-FieldMask": "places.id,places.displayName,places.shortFormattedAddress,places.formattedAddress,places.location,places.types",
+            },
+            method="POST",
+        )
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=4.5, context=ctx) as resp:
+            if resp.status != 200:
+                return []
+            data = json.loads(resp.read().decode("utf-8"))
+            out = []
+            for p in (data.get("places") or []):
+                if not isinstance(p, dict):
+                    continue
+                loc = p.get("location") or {}
+                if loc.get("latitude") is None or loc.get("longitude") is None:
+                    continue
+                plat = float(loc["latitude"])
+                plng = float(loc["longitude"])
+                if not _esta_en_venezuela_backend(plat, plng):
+                    continue
+                pid = str(p.get("id") or "").strip()
+                display = str((p.get("displayName") or {}).get("text") or "").strip()
+                raw_dir = str(p.get("shortFormattedAddress") or p.get("formattedAddress") or "").strip()
+                dir_limpia = _limpiar_direccion_completa_venezuela(raw_dir, max_seg=3)
+                partes = [x.strip() for x in dir_limpia.split(",") if x.strip()]
+                nombre = _normalizar_capitalizacion_sector(display) if _PATRON_NOMBRE_SECTOR_VE.search(display) else (display or (partes[0] if partes else query))
+                sub = dir_limpia
+                if partes and partes[0].lower() == nombre.lower():
+                    sub = ", ".join(partes[1:])
+                completo = f"{nombre}, {sub}" if (sub and nombre.lower() not in sub.lower()) else (dir_limpia or nombre)
+                dist_km = _distancia_metros_haversine(lat, lng, plat, plng) / 1000.0
+                out.append({
+                    "place_id": pid,
+                    "nombre": nombre,
+                    "subtitulo": sub or "Venezuela",
+                    "nombre_completo": completo,
+                    "lat": plat,
+                    "lng": plng,
+                    "distancia_km": dist_km,
+                    "distancia_texto": _formatear_distancia_corta_backend(dist_km),
+                    "categoria": _clasificar_categoria_backend(p.get("types") or []),
+                    "requiere_detalle": False,
+                    "fuente": "google_textsearch_backend",
+                })
+            return out
+    except urllib.error.HTTPError as e:
+        detalle = e.read().decode("utf-8", errors="ignore")[:200]
+        print(f"⚠️ [MAPA-BACKEND] TextSearch HTTP {e.code}: {detalle}", flush=True)
+    except Exception as e:
+        print(f"⚠️ [MAPA-BACKEND] Aviso TextSearch: {e}", flush=True)
+    return []
+
+
+def _buscar_mapbox_forward_v6_backend(query, lat, lng, token):
+    if not token or len(query) < 2:
+        return []
+    try:
+        qs = urllib.parse.urlencode({
+            "q": query,
+            "proximity": f"{lng:.6f},{lat:.6f}",
+            "country": "ve",
+            "language": "es",
+            "autocomplete": "true",
+            "limit": "6",
+            "access_token": token,
+        })
+        url = f"https://api.mapbox.com/search/geocode/v6/forward?{qs}"
+        req = urllib.request.Request(
+            url,
+            headers={"Accept": "application/json", "User-Agent": "JaydiExpressServer/1.0"},
+            method="GET",
+        )
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=4.0, context=ctx) as resp:
+            if resp.status != 200:
+                return []
+            data = json.loads(resp.read().decode("utf-8"))
+            out = []
+            for feat in (data.get("features") or []):
+                if not isinstance(feat, dict):
+                    continue
+                coords = (feat.get("geometry") or {}).get("coordinates")
+                props = feat.get("properties") or {}
+                if not isinstance(coords, list) or len(coords) < 2:
+                    continue
+                plng, plat = float(coords[0]), float(coords[1])
+                if not _esta_en_venezuela_backend(plat, plng):
+                    continue
+                nombre = str(props.get("name_preferred") or props.get("name") or "").strip()
+                if not nombre:
+                    continue
+                place_fmt = _limpiar_direccion_completa_venezuela(props.get("place_formatted") or "", max_seg=3)
+                full_addr = _limpiar_direccion_completa_venezuela(props.get("full_address") or f"{nombre}, {place_fmt}", max_seg=4)
+                dist_km = _distancia_metros_haversine(lat, lng, plat, plng) / 1000.0
+                ftype = str(props.get("feature_type") or "")
+                out.append({
+                    "place_id": "",
+                    "nombre": _normalizar_capitalizacion_sector(nombre) if _PATRON_NOMBRE_SECTOR_VE.search(nombre) else nombre,
+                    "subtitulo": place_fmt or "Venezuela",
+                    "nombre_completo": full_addr or nombre,
+                    "lat": plat,
+                    "lng": plng,
+                    "distancia_km": dist_km,
+                    "distancia_texto": _formatear_distancia_corta_backend(dist_km),
+                    "categoria": "route" if ftype in ("street", "address") else "place",
+                    "requiere_detalle": False,
+                    "fuente": "mapbox_v6_forward",
+                })
+            return out
+    except Exception as e:
+        print(f"⚠️ [MAPA-BACKEND] Aviso Mapbox forward: {e}", flush=True)
+    return []
+
+
+@app.route('/api/mapa/autocompletar', methods=['POST'])
+def api_autocompletar_nacional():
+    """
+    Buscador inteligente nacional (Android + iOS sin 403):
+    Combina en paralelo Google Places TextSearch + Google Places Autocomplete + Mapbox v6 Forward,
+    sesgado a la zona actual del usuario y ordenado priorizando coincidencias cercanas.
+    """
+    try:
+        datos = request.get_json(silent=True) or {}
+        query = str(datos.get('query') or '').strip()
+        if len(query) < 2:
+            return jsonify({"exito": True, "resultados": []}), 200
+
+        lat = float(datos.get('lat') or 10.3445)
+        lng = float(datos.get('lng') or -67.0432)
+        session_token = str(datos.get('session_token') or '').strip()
+
+        google_key = _obtener_google_maps_key_backend()
+        mapbox_token = _obtener_mapbox_token_backend()
+
+        res_text = []
+        res_auto = []
+        res_mbx = []
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_text = pool.submit(_buscar_google_textsearch_backend, query, lat, lng, google_key) if google_key else None
+            f_auto = pool.submit(_buscar_google_autocomplete_backend, query, lat, lng, google_key, session_token) if google_key else None
+            f_mbx = pool.submit(_buscar_mapbox_forward_v6_backend, query, lat, lng, mapbox_token) if mapbox_token else None
+
+            if f_text is not None:
+                res_text = f_text.result() or []
+            if f_auto is not None:
+                res_auto = f_auto.result() or []
+            if f_mbx is not None:
+                res_mbx = f_mbx.result() or []
+
+        # Deduplicar dando prioridad a los que ya tienen lat/lng (TextSearch y Mapbox) sobre Autocomplete
+        combinados = []
+        vistos_pid = set()
+        vistos_nom = set()
+
+        for lista in (res_text, res_auto, res_mbx):
+            for item in lista:
+                pid = str(item.get("place_id") or "").strip()
+                nom_key = f"{str(item.get('nombre') or '').strip().lower()}|{str(item.get('subtitulo') or '').strip().lower()}"
+                if pid and pid in vistos_pid:
+                    continue
+                if nom_key in vistos_nom:
+                    continue
+                if pid:
+                    vistos_pid.add(pid)
+                vistos_nom.add(nom_key)
+                combinados.append(item)
+
+        q_low = query.lower()
+
+        def _score_orden(it):
+            nom = str(it.get("nombre") or "").lower()
+            dist = float(it.get("distancia_km")) if it.get("distancia_km") is not None else 9999.0
+            cerca_zona = 0 if dist <= 25.0 else 1
+            coincide_inicio = 0 if (nom.startswith(q_low) or q_low in nom) else 1
+            return (cerca_zona, coincide_inicio, dist)
+
+        combinados.sort(key=_score_orden)
+        return jsonify({
+            "exito": True,
+            "total": len(combinados[:10]),
+            "resultados": combinados[:10],
+        }), 200
+    except Exception as e:
+        print("ERROR EN /api/mapa/autocompletar:\n", traceback.format_exc(), flush=True)
+        return jsonify({"exito": False, "resultados": [], "mensaje": str(e)}), 500
+
+
+@app.route('/api/mapa/detalle_lugar', methods=['POST'])
+def api_detalle_lugar_backend():
+    """Resuelve coordenadas exactas de un place_id vía Google Place Details (New) desde el servidor."""
+    try:
+        datos = request.get_json(silent=True) or {}
+        place_id = str(datos.get('place_id') or '').strip()
+        session_token = str(datos.get('session_token') or '').strip()
+        google_key = _obtener_google_maps_key_backend()
+
+        if not place_id or not google_key:
+            return jsonify({"exito": False, "mensaje": "place_id o clave Google faltante"}), 400
+
+        params = {"languageCode": "es", "regionCode": "VE"}
+        if session_token:
+            params["sessionToken"] = session_token
+        url = f"https://places.googleapis.com/v1/places/{urllib.parse.quote(place_id)}?{urllib.parse.urlencode(params)}"
+
+        req = urllib.request.Request(
+            url,
+            headers={
+                "X-Goog-Api-Key": google_key,
+                "X-Goog-FieldMask": "id,displayName,formattedAddress,shortFormattedAddress,location",
+            },
+            method="GET",
+        )
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=6.0, context=ctx) as resp:
+            if resp.status != 200:
+                return jsonify({"exito": False}), 404
+            data = json.loads(resp.read().decode("utf-8"))
+            loc = data.get("location") or {}
+            if loc.get("latitude") is None or loc.get("longitude") is None:
+                return jsonify({"exito": False}), 404
+            display = str((data.get("displayName") or {}).get("text") or "").strip()
+            short_addr = str(data.get("shortFormattedAddress") or "").strip()
+            full_addr = str(data.get("formattedAddress") or "").strip()
+            dir_limpia = _limpiar_direccion_completa_venezuela(short_addr or full_addr, max_seg=3)
+            nombre_final = _normalizar_capitalizacion_sector(display) if _PATRON_NOMBRE_SECTOR_VE.search(display) else (display or dir_limpia or full_addr)
+            completo = f"{nombre_final}, {dir_limpia}" if (nombre_final and dir_limpia and nombre_final.lower() not in dir_limpia.lower()) else (dir_limpia or nombre_final)
+            return jsonify({
+                "exito": True,
+                "place_id": place_id,
+                "nombre": nombre_final,
+                "subtitulo": dir_limpia or "Venezuela",
+                "nombre_completo": completo,
+                "direccion_exacta": full_addr,
+                "lat": float(loc["latitude"]),
+                "lng": float(loc["longitude"]),
+                "requiere_detalle": False,
+                "fuente": "google_place_details_backend",
+            }), 200
+    except Exception as e:
+        print("ERROR EN /api/mapa/detalle_lugar:\n", traceback.format_exc(), flush=True)
+        return jsonify({"exito": False, "mensaje": str(e)}), 500
+
+
+@app.route('/api/mapa/populares', methods=['POST'])
+def api_lugares_populares_cercanos_backend():
+    """Devuelve lugares populares cerca del GPS del usuario usando la clave del servidor (Android + iOS)."""
+    try:
+        datos = request.get_json(silent=True) or {}
+        lat = float(datos.get('lat') or 10.3445)
+        lng = float(datos.get('lng') or -67.0432)
+        google_key = _obtener_google_maps_key_backend()
+        if not google_key:
+            return jsonify({"exito": False, "resultados": []}), 200
+
+        body = {
+            "includedTypes": [
+                "shopping_mall", "hospital", "pharmacy", "supermarket",
+                "subway_station", "bus_station", "park", "university",
+            ],
+            "maxResultCount": 8,
+            "rankPreference": "POPULARITY",
+            "languageCode": "es",
+            "regionCode": "VE",
+            "locationRestriction": {
+                "circle": {
+                    "center": {"latitude": lat, "longitude": lng},
+                    "radius": 6000.0,
+                }
+            },
+        }
+        req = urllib.request.Request(
+            "https://places.googleapis.com/v1/places:searchNearby",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": google_key,
+                "X-Goog-FieldMask": "places.id,places.displayName,places.shortFormattedAddress,places.formattedAddress,places.location,places.types",
+            },
+            method="POST",
+        )
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=5.0, context=ctx) as resp:
+            if resp.status != 200:
+                return jsonify({"exito": False, "resultados": []}), 200
+            data = json.loads(resp.read().decode("utf-8"))
+            out = []
+            vistos = set()
+            for p in (data.get("places") or []):
+                if not isinstance(p, dict):
+                    continue
+                loc = p.get("location") or {}
+                if loc.get("latitude") is None or loc.get("longitude") is None:
+                    continue
+                plat, plng = float(loc["latitude"]), float(loc["longitude"])
+                if not _esta_en_venezuela_backend(plat, plng):
+                    continue
+                pid = str(p.get("id") or "").strip()
+                nombre = str((p.get("displayName") or {}).get("text") or "").strip()
+                if not nombre or (pid and pid in vistos):
+                    continue
+                if pid:
+                    vistos.add(pid)
+                raw_dir = str(p.get("shortFormattedAddress") or p.get("formattedAddress") or "").strip()
+                sub = _limpiar_direccion_completa_venezuela(raw_dir, max_seg=3)
+                dist_km = _distancia_metros_haversine(lat, lng, plat, plng) / 1000.0
+                out.append({
+                    "place_id": pid,
+                    "nombre": nombre,
+                    "subtitulo": sub or "Cerca de ti",
+                    "nombre_completo": f"{nombre}, {sub}" if sub else nombre,
+                    "lat": plat,
+                    "lng": plng,
+                    "distancia_km": dist_km,
+                    "distancia_texto": _formatear_distancia_corta_backend(dist_km),
+                    "categoria": _clasificar_categoria_backend(p.get("types") or []),
+                    "requiere_detalle": False,
+                    "fuente": "google_nearby_popular_backend",
+                })
+            out.sort(key=lambda x: x["distancia_km"])
+            return jsonify({"exito": True, "resultados": out}), 200
+    except Exception as e:
+        print(f"⚠️ Aviso /api/mapa/populares: {e}", flush=True)
+        return jsonify({"exito": False, "resultados": []}), 200
+
+
 @app.route('/api/mapa/reportar_ubicacion', methods=['POST'])
 def api_reportar_correccion_ubicacion():
-    """
-    Memoria Viva: permite reportar el sector/lugar real de cualquier coordenada en Venezuela.
-    Se auto-aprueba al recibir 2 confirmaciones independientes (o de inmediato si
-    MAPA_AUTO_APROBAR_CORRECCIONES=true en Render) e invalida el caché cercano en Neon.
-    """
+    """Endpoint administrativo / interno para correcciones manuales verificadas en Neon."""
     try:
         datos = request.get_json(silent=True) or {}
         raw_lat = datos.get('lat')
@@ -5887,80 +6480,34 @@ def api_reportar_correccion_ubicacion():
         user_id = datos.get('user_id')
 
         if raw_lat is None or raw_lng is None or not sector:
-            return jsonify({
-                "exito": False,
-                "mensaje": "Debes indicar coordenadas válidas y el nombre exacto del sector."
-            }), 400
+            return jsonify({"exito": False, "mensaje": "Coordenadas y sector requeridos"}), 400
 
         lat = float(raw_lat)
         lng = float(raw_lng)
         auto_aprobar = os.environ.get('MAPA_AUTO_APROBAR_CORRECCIONES', 'false').strip().lower() == 'true'
 
-        delta = 0.0006
-        existentes = LugarVerificado.query.filter(
-            LugarVerificado.lat >= lat - delta,
-            LugarVerificado.lat <= lat + delta,
-            LugarVerificado.lng >= lng - delta,
-            LugarVerificado.lng <= lng + delta,
-        ).all()
-
-        coincidencia = None
-        for ex in existentes:
-            if (ex.sector or '').strip().lower() == sector.lower() and _distancia_metros_haversine(lat, lng, ex.lat, ex.lng) <= 50.0:
-                coincidencia = ex
-                break
-
-        if coincidencia:
-            coincidencia.confirmaciones = int(coincidencia.confirmaciones or 1) + 1
-            if nombre_lugar and not coincidencia.nombre_lugar:
-                coincidencia.nombre_lugar = nombre_lugar[:200]
-            if calle and not coincidencia.calle:
-                coincidencia.calle = calle[:200]
-            if ciudad and not coincidencia.ciudad:
-                coincidencia.ciudad = ciudad[:120]
-            if estado and not coincidencia.estado:
-                coincidencia.estado = estado[:120]
-            if coincidencia.confirmaciones >= 2 or auto_aprobar:
-                coincidencia.aprobado = True
-            coincidencia.updated_at = datetime.utcnow()
-            registro = coincidencia
-        else:
-            registro = LugarVerificado(
-                lat=lat,
-                lng=lng,
-                radio_metros=float(datos.get('radio_metros') or 55.0),
-                nombre_lugar=nombre_lugar[:200],
-                calle=calle[:200],
-                sector=sector[:150],
-                ciudad=ciudad[:120],
-                estado=estado[:120],
-                confirmaciones=1,
-                aprobado=auto_aprobar,
-                reportado_por_id=int(user_id) if user_id else None,
-                created_at=datetime.utcnow(),
-                updated_at=datetime.utcnow(),
-            )
-            db.session.add(registro)
-
+        registro = LugarVerificado(
+            lat=lat,
+            lng=lng,
+            radio_metros=float(datos.get('radio_metros') or 55.0),
+            nombre_lugar=nombre_lugar[:200],
+            calle=calle[:200],
+            sector=sector[:150],
+            ciudad=ciudad[:120],
+            estado=estado[:120],
+            confirmaciones=1,
+            aprobado=auto_aprobar,
+            reportado_por_id=int(user_id) if user_id else None,
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow(),
+        )
+        db.session.add(registro)
         if registro.aprobado:
             _invalidar_cache_mapa_cercano(lat, lng, radio_metros=float(registro.radio_metros or 55.0) + 20.0)
-
         db.session.commit()
-
-        return jsonify({
-            "exito": True,
-            "id": registro.id,
-            "aprobado": bool(registro.aprobado),
-            "confirmaciones": registro.confirmaciones,
-            "mensaje": (
-                f"Ubicación actualizada de inmediato como '{sector}' para todos los usuarios."
-                if registro.aprobado
-                else f"Corrección '{sector}' registrada. Se activará al ser confirmada o aprobada."
-            ),
-        }), 201
+        return jsonify({"exito": True, "id": registro.id, "aprobado": bool(registro.aprobado)}), 201
     except Exception as e:
         db.session.rollback()
-        print("ERROR REPORTANDO CORRECCIÓN MAPA:\n", traceback.format_exc(), flush=True)
         return jsonify({"exito": False, "mensaje": str(e)}), 500
 
 
@@ -6024,7 +6571,8 @@ def api_diagnostico_mapa_doble_motor():
 
     return jsonify({
         "status": "success",
-        "motor": "opcion_b_doble_motor_nacional",
+        "motor": "opcion_b_v3_google_maps_style_nacional",
+        "cache_version": MAPA_CACHE_VERSION,
         "google_configurado": bool(_obtener_google_maps_key_backend()),
         "mapbox_configurado": bool(_obtener_mapbox_token_backend()),
         "cache_dias": MAPA_CACHE_DIAS,
@@ -6032,7 +6580,6 @@ def api_diagnostico_mapa_doble_motor():
         "total_lugares_verificados": total_verificados,
         "total_correcciones_pendientes": total_pendientes,
         "total_poligonos_geojson": len(_cargar_sectores_geojson()),
-        "auto_aprobar_correcciones": os.environ.get('MAPA_AUTO_APROBAR_CORRECCIONES', 'false').strip().lower() == 'true',
     }), 200
 
 
