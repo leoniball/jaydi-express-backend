@@ -7,6 +7,8 @@ import ssl
 import shutil
 import urllib.request
 import urllib.error
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 import traceback
 import smtplib
 import random
@@ -864,6 +866,46 @@ class WalletTransaccion(db.Model):
     estado = db.Column(db.String(30), default='confirmado')
     datos_recibo = db.Column(db.JSON, nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+
+
+class UbicacionCache(db.Model):
+    """Caché persistente en Neon por cuadrícula (~11 m) para reducir costos de Google + Mapbox."""
+    __tablename__ = 'ubicaciones_cache'
+    id = db.Column(db.Integer, primary_key=True)
+    celda_key = db.Column(db.String(60), unique=True, nullable=False, index=True)
+    lat = db.Column(db.Float, nullable=False)
+    lng = db.Column(db.Float, nullable=False)
+    titulo = db.Column(db.String(200), default='')
+    subtitulo = db.Column(db.String(255), default='')
+    direccion_completa = db.Column(db.String(350), default='')
+    nombre_lugar = db.Column(db.String(200), default='')
+    calle = db.Column(db.String(200), default='')
+    sector = db.Column(db.String(150), default='')
+    ciudad = db.Column(db.String(120), default='')
+    estado = db.Column(db.String(120), default='')
+    fuente = db.Column(db.String(100), default='doble_motor')
+    hits = db.Column(db.Integer, default=1)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+
+
+class LugarVerificado(db.Model):
+    """Memoria Viva: correcciones verificadas de sectores/lugares en cualquier parte de Venezuela."""
+    __tablename__ = 'lugares_verificados'
+    id = db.Column(db.Integer, primary_key=True)
+    lat = db.Column(db.Float, nullable=False, index=True)
+    lng = db.Column(db.Float, nullable=False, index=True)
+    radio_metros = db.Column(db.Float, default=45.0)
+    nombre_lugar = db.Column(db.String(200), default='')
+    calle = db.Column(db.String(200), default='')
+    sector = db.Column(db.String(150), nullable=False)
+    ciudad = db.Column(db.String(120), default='')
+    estado = db.Column(db.String(120), default='')
+    confirmaciones = db.Column(db.Integer, default=1)
+    aprobado = db.Column(db.Boolean, default=False, index=True)
+    reportado_por_id = db.Column(db.Integer, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow)
 
 
 def sincronizar_columnas_bd():
@@ -4898,6 +4940,1100 @@ def obtener_recibos_usuario(usuario_id):
     except Exception as e:
         print("ERROR EN OBTENER RECIBOS:\n", traceback.format_exc(), flush=True)
         return jsonify([]), 200
+
+
+# ==============================================================================
+# --- MOTOR DE SECTORES VERIFICADOS (GEOJSON POINT-IN-POLYGON SIN DEPENDENCIAS) ---
+# ==============================================================================
+
+SECTORES_GEOJSON_PATH = os.path.join(BASE_DIR, 'sectores_altos_mirandinos.json')
+_SECTORES_GEOJSON_CACHE = {
+    "mtime": None,
+    "features": []
+}
+
+
+def _cargar_sectores_geojson():
+    """Carga polígonos de sectores oficiales desde JSON con recarga automática al editar el archivo."""
+    try:
+        if not os.path.exists(SECTORES_GEOJSON_PATH):
+            return []
+        mtime = os.path.getmtime(SECTORES_GEOJSON_PATH)
+        if _SECTORES_GEOJSON_CACHE["mtime"] == mtime:
+            return _SECTORES_GEOJSON_CACHE["features"]
+
+        with open(SECTORES_GEOJSON_PATH, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+
+        features_raw = data.get('features', []) if isinstance(data, dict) else []
+        features_validas = []
+        for feat in features_raw:
+            if not isinstance(feat, dict):
+                continue
+            geom = feat.get('geometry')
+            props = feat.get('properties') or {}
+            sector = str(props.get('sector') or props.get('nombre') or props.get('name') or '').strip()
+            if not geom or not sector:
+                continue
+            features_validas.append({
+                "sector": sector,
+                "ciudad": str(props.get('ciudad') or 'Los Teques').strip(),
+                "estado": str(props.get('estado') or 'Miranda').strip(),
+                "geometry": geom,
+            })
+
+        _SECTORES_GEOJSON_CACHE["mtime"] = mtime
+        _SECTORES_GEOJSON_CACHE["features"] = features_validas
+        print(f"🗺️ Sectores GeoJSON cargados: {len(features_validas)} polígono(s) verificado(s).", flush=True)
+        return features_validas
+    except Exception as e:
+        print(f"⚠️ Error cargando sectores_altos_mirandinos.json: {e}", flush=True)
+        return _SECTORES_GEOJSON_CACHE.get("features", [])
+
+
+def _punto_en_segmento(px, py, x1, y1, x2, y2, eps=1e-9):
+    cross = (py - y1) * (x2 - x1) - (px - x1) * (y2 - y1)
+    if abs(cross) > eps:
+        return False
+    return (min(x1, x2) - eps <= px <= max(x1, x2) + eps) and (min(y1, y2) - eps <= py <= max(y1, y2) + eps)
+
+
+def _punto_en_anillo(lng, lat, anillo):
+    """Algoritmo Ray-Casting en Python puro (anillo GeoJSON usa pares [lng, lat])."""
+    n = len(anillo)
+    if n < 3:
+        return False
+
+    dentro = False
+    x1, y1 = float(anillo[0][0]), float(anillo[0][1])
+    for i in range(1, n + 1):
+        p = anillo[i % n]
+        x2, y2 = float(p[0]), float(p[1])
+        if _punto_en_segmento(lng, lat, x1, y1, x2, y2):
+            return True
+        if (y1 > lat) != (y2 > lat):
+            x_intersect = (x2 - x1) * (lat - y1) / ((y2 - y1) or 1e-15) + x1
+            if lng <= x_intersect:
+                dentro = not dentro
+        x1, y1 = x2, y2
+    return dentro
+
+
+def _punto_en_poligono_coords(lng, lat, coords_poligono):
+    if not coords_poligono or not isinstance(coords_poligono, list):
+        return False
+    if not _punto_en_anillo(lng, lat, coords_poligono[0]):
+        return False
+    # Si cae dentro de un hueco (hole), no pertenece al polígono
+    for hueco in coords_poligono[1:]:
+        if _punto_en_anillo(lng, lat, hueco):
+            return False
+    return True
+
+
+def _punto_en_geometria_geojson(lng, lat, geometry):
+    gtype = str(geometry.get('type') or '').strip()
+    coords = geometry.get('coordinates')
+    if not coords:
+        return False
+    if gtype == 'Polygon':
+        return _punto_en_poligono_coords(lng, lat, coords)
+    if gtype == 'MultiPolygon':
+        return any(_punto_en_poligono_coords(lng, lat, poly) for poly in coords)
+    return False
+
+
+def resolver_sector_verificado(lat, lng):
+    for feat in _cargar_sectores_geojson():
+        if _punto_en_geometria_geojson(lng, lat, feat["geometry"]):
+            return {
+                "encontrado": True,
+                "sector": feat["sector"],
+                "ciudad": feat["ciudad"],
+                "estado": feat["estado"],
+                "fuente": "geojson_verificado",
+            }
+    return None
+
+
+@app.route('/api/mapa/resolver_sector', methods=['GET', 'POST'])
+def api_resolver_sector_mapa():
+    try:
+        if request.method == 'POST':
+            datos = request.get_json(silent=True) or {}
+            raw_lat = datos.get('lat')
+            raw_lng = datos.get('lng')
+        else:
+            raw_lat = request.args.get('lat')
+            raw_lng = request.args.get('lng')
+
+        if raw_lat is None or raw_lng is None:
+            return jsonify({"encontrado": False, "mensaje": "Parámetros lat y lng requeridos"}), 400
+
+        lat = float(raw_lat)
+        lng = float(raw_lng)
+        match = resolver_sector_verificado(lat, lng)
+        if match:
+            return jsonify(match), 200
+        return jsonify({"encontrado": False}), 200
+    except (ValueError, TypeError):
+        return jsonify({"encontrado": False, "mensaje": "Coordenadas inválidas"}), 400
+    except Exception as e:
+        return jsonify({"encontrado": False, "mensaje": str(e)}), 500
+
+
+@app.route('/api/mapa/sectores', methods=['GET'])
+def api_listar_sectores_verificados():
+    feats = _cargar_sectores_geojson()
+    return jsonify({
+        "status": "success",
+        "total": len(feats),
+        "archivo": os.path.basename(SECTORES_GEOJSON_PATH),
+        "sectores": [
+            {"sector": f["sector"], "ciudad": f["ciudad"], "estado": f["estado"]}
+            for f in feats
+        ]
+    }), 200
+
+
+# ==============================================================================
+# --- OPCIÓN B: MOTOR DOBLE NACIONAL (GOOGLE + MAPBOX v6) + CACHÉ NEON + MEMORIA VIVA ---
+# ==============================================================================
+
+MAPA_CACHE_DIAS = int(os.environ.get('MAPA_CACHE_DIAS', '30') or 30)
+_TIPOS_SOLO_ADMIN_GOOGLE = {
+    'political', 'locality', 'sublocality', 'sublocality_level_1',
+    'sublocality_level_2', 'administrative_area_level_1',
+    'administrative_area_level_2', 'administrative_area_level_3',
+    'country', 'postal_code', 'plus_code', 'route', 'street_address',
+    'intersection', 'neighborhood', 'colloquial_area', 'geocode',
+}
+
+
+def _obtener_google_maps_key_backend():
+    return (
+        os.environ.get('GOOGLE_MAPS_API_KEY')
+        or os.environ.get('GOOGLE_API_KEY')
+        or ''
+    ).strip()
+
+
+def _obtener_mapbox_token_backend():
+    return (
+        os.environ.get('MAPBOX_ACCESS_TOKEN')
+        or os.environ.get('MAPBOX_TOKEN')
+        or ''
+    ).strip()
+
+
+def _distancia_metros_haversine(lat1, lng1, lat2, lng2):
+    r = 6371000.0
+    dlat = math.radians(float(lat2) - float(lat1))
+    dlon = math.radians(float(lng2) - float(lng1))
+    a = (
+        math.sin(dlat / 2.0) ** 2
+        + math.cos(math.radians(float(lat1)))
+        * math.cos(math.radians(float(lat2)))
+        * (math.sin(dlon / 2.0) ** 2)
+    )
+    return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def _es_texto_generico_mapa(valor):
+    v = str(valor or '').strip().lower()
+    if not v:
+        return True
+    if v in ('venezuela', 'miranda', 'distrito capital', 'los teques', 'carrizal',
+             'san antonio de los altos', 'caracas', 'valencia', 'maracay', 'maracaibo'):
+        return True
+    if ('unnamed road' in v or 'sin nombre' in v
+            or v.startswith('municipio ') or v.startswith('parroquia ')
+            or v.startswith('estado ')):
+        return True
+    if re.match(r'^[23456789CFGHJMPQRVWX]{4,8}\+[23456789CFGHJMPQRVWX]{2,3}', str(valor or '').strip(), re.IGNORECASE):
+        return True
+    return False
+
+
+def _limpiar_segmento_venezuela(raw):
+    s = str(raw or '').strip()
+    if not s:
+        return ''
+    s = re.sub(r'^[23456789CFGHJMPQRVWX]{4,8}\+[23456789CFGHJMPQRVWX]{2,3}\s*', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'\bUnnamed\s+Road\b', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'\bCarretera\s+sin\s+nombre\b', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'\bV[ií]a\s+sin\s+nombre\b', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'\bEstado\s+Bolivariano\s+de\s+', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'\bMunicipio\s+Bolivariano\s+Guaicaipuro\b', 'Los Teques', s, flags=re.IGNORECASE)
+    s = re.sub(r'\bBolivariano\s+Guaicaipuro\b', 'Los Teques', s, flags=re.IGNORECASE)
+    s = re.sub(r'\bMunicipio\s+Guaicaipuro\b', 'Los Teques', s, flags=re.IGNORECASE)
+    s = re.sub(r'\bMunicipio\s+Bolivariano\s+', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'\bMunicipio\s+', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'\bParroquia\s+', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'\bEstado\s+', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'\bRep[uú]blica\s+Bolivariana\s+de\s+Venezuela\b', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'\s+\d{4}$', '', s)
+    s = re.sub(r'\s{2,}', ' ', s).strip(' ,-')
+    if s.lower() == 'venezuela':
+        return ''
+    return s
+
+
+def _buscar_lugar_verificado_cercano(lat, lng):
+    """Busca una corrección aprobada en Neon dentro de su radio configurado."""
+    try:
+        delta = 0.0025  # ~275 m caja rápida indexada
+        candidatos = LugarVerificado.query.filter(
+            LugarVerificado.aprobado.is_(True),
+            LugarVerificado.lat >= lat - delta,
+            LugarVerificado.lat <= lat + delta,
+            LugarVerificado.lng >= lng - delta,
+            LugarVerificado.lng <= lng + delta,
+        ).all()
+        mejor = None
+        mejor_dist = 999999.0
+        for c in candidatos:
+            dist = _distancia_metros_haversine(lat, lng, c.lat, c.lng)
+            radio = float(c.radio_metros or 45.0)
+            if dist <= radio and dist < mejor_dist:
+                mejor_dist = dist
+                mejor = c
+        if mejor:
+            return {
+                "id": mejor.id,
+                "nombre_lugar": (mejor.nombre_lugar or "").strip(),
+                "calle": (mejor.calle or "").strip(),
+                "sector": (mejor.sector or "").strip(),
+                "ciudad": (mejor.ciudad or "").strip(),
+                "estado": (mejor.estado or "").strip(),
+                "distancia_m": round(mejor_dist, 1),
+            }
+    except Exception as e:
+        print(f"⚠️ Aviso consultando LugarVerificado: {e}", flush=True)
+    return None
+
+
+def _consultar_google_places_nearby_backend(lat, lng, api_key):
+    """Motor Google Places API (New) searchNearby ordenado por distancia (<= 60 m)."""
+    if not api_key:
+        return None
+    try:
+        payload = json.dumps({
+            "maxResultCount": 6,
+            "rankPreference": "DISTANCE",
+            "languageCode": "es",
+            "regionCode": "VE",
+            "locationRestriction": {
+                "circle": {
+                    "center": {"latitude": lat, "longitude": lng},
+                    "radius": 60.0,
+                }
+            },
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://places.googleapis.com/v1/places:searchNearby",
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": api_key,
+                "X-Goog-FieldMask": "places.id,places.displayName,places.location,places.types,places.primaryType",
+            },
+            method="POST",
+        )
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=4.5, context=ctx) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+            places = data.get("places") or []
+            mejor = None
+            mejor_dist = 999999.0
+            for p in places:
+                if not isinstance(p, dict):
+                    continue
+                nombre = str((p.get("displayName") or {}).get("text") or "").strip()
+                if not nombre or _es_texto_generico_mapa(nombre):
+                    continue
+                primary_type = str(p.get("primaryType") or "").strip().lower()
+                tipos = [str(t).strip().lower() for t in (p.get("types") or []) if str(t).strip()]
+                if primary_type and primary_type in _TIPOS_SOLO_ADMIN_GOOGLE:
+                    continue
+                if tipos and all(t in _TIPOS_SOLO_ADMIN_GOOGLE for t in tipos):
+                    continue
+                loc = p.get("location") or {}
+                if loc.get("latitude") is None or loc.get("longitude") is None:
+                    continue
+                dist_m = _distancia_metros_haversine(lat, lng, loc["latitude"], loc["longitude"])
+                if dist_m <= 60.0 and dist_m < mejor_dist:
+                    mejor_dist = dist_m
+                    mejor = {
+                        "place_id": str(p.get("id") or ""),
+                        "nombre": nombre,
+                        "distancia_m": dist_m,
+                    }
+            return mejor
+    except urllib.error.HTTPError as e:
+        detalle = e.read().decode("utf-8", errors="ignore")[:220]
+        print(f"⚠️ [MAPA-BACKEND] Google Places Nearby HTTP {e.code}: {detalle}", flush=True)
+    except Exception as e:
+        print(f"⚠️ [MAPA-BACKEND] Aviso Google Places Nearby: {e}", flush=True)
+    return None
+
+
+def _consultar_google_geocoding_backend(lat, lng, api_key):
+    """Motor Google Geocoding API recorriendo TODOS los resultados para rescatar calle, cruce y sector."""
+    if not api_key:
+        return None
+    try:
+        qs = urllib.parse.urlencode({
+            "latlng": f"{lat},{lng}",
+            "language": "es",
+            "region": "ve",
+            "key": api_key,
+        })
+        url = f"https://maps.googleapis.com/maps/api/geocode/json?{qs}"
+        req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=4.5, context=ctx) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+            if data.get("status") != "OK" or not data.get("results"):
+                return None
+
+            establecimiento = ""
+            calle = ""
+            numero = ""
+            interseccion = ""
+            sector = ""
+            ciudad = ""
+            estado = ""
+            formatted_mejor = ""
+
+            for r in data["results"]:
+                if not isinstance(r, dict):
+                    continue
+                tipos_res = r.get("types") or []
+                solo_plus = len(tipos_res) == 1 and str(tipos_res[0]) == "plus_code"
+                if not formatted_mejor and not solo_plus:
+                    formatted_mejor = str(r.get("formatted_address") or "").strip()
+
+                for comp in (r.get("address_components") or []):
+                    if not isinstance(comp, dict):
+                        continue
+                    tipos = comp.get("types") or []
+                    val = str(comp.get("long_name") or "").strip()
+                    if not val:
+                        continue
+
+                    if not establecimiento and any(t in tipos for t in ("point_of_interest", "establishment", "premise", "subpremise")):
+                        if not _es_texto_generico_mapa(val):
+                            establecimiento = val
+                    if not calle and "route" in tipos:
+                        vl = val.lower()
+                        if "unnamed road" not in vl and "sin nombre" not in vl and not _es_texto_generico_mapa(val):
+                            calle = val
+                    if not numero and "street_number" in tipos:
+                        numero = val
+                    if not interseccion and "intersection" in tipos:
+                        interseccion = val
+                    if not sector and any(t in tipos for t in ("neighborhood", "sublocality_level_1", "sublocality")):
+                        sector = val
+                    if not ciudad and any(t in tipos for t in ("locality", "administrative_area_level_2")):
+                        ciudad = val
+                    if not estado and "administrative_area_level_1" in tipos:
+                        estado = val
+
+            calle_final = f"{calle} {numero}".strip() if calle else ""
+            return {
+                "establecimiento": establecimiento,
+                "calle": calle_final,
+                "interseccion": interseccion,
+                "sector": sector,
+                "ciudad": ciudad,
+                "estado": estado,
+                "formatted_address": formatted_mejor,
+            }
+    except urllib.error.HTTPError as e:
+        detalle = e.read().decode("utf-8", errors="ignore")[:220]
+        print(f"⚠️ [MAPA-BACKEND] Google Geocoding HTTP {e.code}: {detalle}", flush=True)
+    except Exception as e:
+        print(f"⚠️ [MAPA-BACKEND] Aviso Google Geocoding: {e}", flush=True)
+    return None
+
+
+def _consultar_mapbox_reverse_v6_backend(lat, lng, token):
+    """Motor Mapbox Geocoding API v6 Reverse: excelente precisión de barrios/urbanizaciones (OSM + comercial)."""
+    if not token:
+        return None
+    try:
+        qs = urllib.parse.urlencode({
+            "longitude": f"{lng:.6f}",
+            "latitude": f"{lat:.6f}",
+            "language": "es",
+            "country": "ve",
+            "access_token": token,
+        })
+        url = f"https://api.mapbox.com/search/geocode/v6/reverse?{qs}"
+        req = urllib.request.Request(
+            url,
+            headers={"Accept": "application/json", "User-Agent": "JaydiExpressServer/1.0"},
+            method="GET",
+        )
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=4.5, context=ctx) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+            features = data.get("features") or []
+            if not features:
+                return None
+
+            calle = ""
+            sector_neigh = ""
+            sector_loc = ""
+            ciudad = ""
+            estado = ""
+            full_address = ""
+
+            for feat in features:
+                if not isinstance(feat, dict):
+                    continue
+                props = feat.get("properties") or {}
+                ftype = str(props.get("feature_type") or "").strip().lower()
+                name = str(props.get("name_preferred") or props.get("name") or "").strip()
+                context = props.get("context") or {}
+
+                if not full_address:
+                    full_address = str(props.get("full_address") or props.get("place_formatted") or "").strip()
+
+                if not calle:
+                    addr_ctx = context.get("address") or {}
+                    street_ctx = context.get("street") or {}
+                    c_cand = str(
+                        addr_ctx.get("name")
+                        or addr_ctx.get("street_name")
+                        or street_ctx.get("name")
+                        or (name if ftype in ("address", "street") else "")
+                    ).strip()
+                    if c_cand and not _es_texto_generico_mapa(c_cand):
+                        calle = c_cand
+
+                if not sector_neigh:
+                    n_ctx = context.get("neighborhood") or {}
+                    n_cand = str(n_ctx.get("name") or (name if ftype == "neighborhood" else "")).strip()
+                    if n_cand:
+                        sector_neigh = n_cand
+
+                if not sector_loc:
+                    l_ctx = context.get("locality") or {}
+                    l_cand = str(l_ctx.get("name") or (name if ftype == "locality" else "")).strip()
+                    if l_cand:
+                        sector_loc = l_cand
+
+                if not ciudad:
+                    p_ctx = context.get("place") or {}
+                    d_ctx = context.get("district") or {}
+                    ci_cand = str(
+                        p_ctx.get("name")
+                        or (name if ftype == "place" else "")
+                        or d_ctx.get("name")
+                    ).strip()
+                    if ci_cand:
+                        ciudad = ci_cand
+
+                if not estado:
+                    r_ctx = context.get("region") or {}
+                    e_cand = str(r_ctx.get("name") or (name if ftype == "region" else "")).strip()
+                    if e_cand:
+                        estado = e_cand
+
+            # Priorizar neighborhood sobre locality, evitando duplicar el nombre de la ciudad
+            sector_elegido = ""
+            for cand in (sector_neigh, sector_loc):
+                c_limpio = _limpiar_segmento_venezuela(cand)
+                if c_limpio and c_limpio.lower() != _limpiar_segmento_venezuela(ciudad).lower():
+                    sector_elegido = c_limpio
+                    break
+
+            return {
+                "calle": _limpiar_segmento_venezuela(calle),
+                "sector": sector_elegido,
+                "ciudad": _limpiar_segmento_venezuela(ciudad),
+                "estado": _limpiar_segmento_venezuela(estado),
+                "full_address": full_address,
+            }
+    except urllib.error.HTTPError as e:
+        detalle = e.read().decode("utf-8", errors="ignore")[:220]
+        print(f"⚠️ [MAPA-BACKEND] Mapbox v6 HTTP {e.code}: {detalle}", flush=True)
+    except Exception as e:
+        print(f"⚠️ [MAPA-BACKEND] Aviso Mapbox v6: {e}", flush=True)
+    return None
+
+
+def _construir_payload_direccion(
+    lat,
+    lng,
+    etiqueta_lugar="",
+    nombre_lugar_raw="",
+    calle="",
+    sector="",
+    ciudad="",
+    estado="",
+    formatted_fallback="",
+    sector_verificado=False,
+    distancia_poi_m=None,
+    fuente="doble_motor",
+    desde_cache=False,
+):
+    etiqueta_limpia = (
+        str(etiqueta_lugar).strip()
+        if str(etiqueta_lugar or "").startswith("Cerca de ")
+        else _limpiar_segmento_venezuela(etiqueta_lugar)
+    )
+    calle_limpia = _limpiar_segmento_venezuela(calle)
+    sector_limpio = _limpiar_segmento_venezuela(sector)
+    ciudad_limpia = _limpiar_segmento_venezuela(ciudad)
+    estado_limpio = _limpiar_segmento_venezuela(estado)
+
+    if sector_limpio and ciudad_limpia and sector_limpio.lower() == ciudad_limpia.lower():
+        sector_limpio = ""
+
+    # Línea 1 (Título): Lugar exacto > Calle > Sector > Ciudad
+    if etiqueta_limpia:
+        titulo = etiqueta_limpia
+    elif calle_limpia:
+        titulo = calle_limpia
+    elif sector_limpio:
+        titulo = sector_limpio
+    elif ciudad_limpia:
+        titulo = ciudad_limpia
+    elif formatted_fallback:
+        partes_fb = [_limpiar_segmento_venezuela(p) for p in str(formatted_fallback).split(",")]
+        partes_fb = [p for p in partes_fb if p]
+        titulo = ", ".join(partes_fb[:2]) if partes_fb else ""
+    else:
+        titulo = ""
+
+    if not titulo:
+        titulo = f"Ubicación ({lat:.5f}, {lng:.5f})"
+
+    # Línea 2 (Subtítulo): calle (si título es POI) + sector + ciudad + estado sin duplicados
+    sub_partes = []
+    titulo_low = titulo.lower()
+    poi_low = str(nombre_lugar_raw or "").strip().lower()
+
+    def _add_sub(val):
+        v = _limpiar_segmento_venezuela(val)
+        if not v:
+            return
+        vl = v.lower()
+        if vl == "venezuela" or vl == titulo_low or (poi_low and vl == poi_low):
+            return
+        if any(x.lower() == vl for x in sub_partes):
+            return
+        sub_partes.append(v)
+
+    if etiqueta_limpia and calle_limpia:
+        _add_sub(calle_limpia)
+    if sector_limpio:
+        _add_sub(sector_limpio)
+    if ciudad_limpia:
+        _add_sub(ciudad_limpia)
+    if estado_limpio and len(sub_partes) < 3:
+        _add_sub(estado_limpio)
+
+    subtitulo = ", ".join(sub_partes)
+
+    if etiqueta_limpia and subtitulo:
+        direccion_completa = f"{titulo} • {subtitulo}"
+    elif subtitulo:
+        direccion_completa = f"{titulo}, {subtitulo}"
+    else:
+        direccion_completa = titulo
+
+    return {
+        "exito": True,
+        "titulo": titulo,
+        "subtitulo": subtitulo or "Venezuela",
+        "direccion_completa": direccion_completa,
+        "nombre_lugar": str(nombre_lugar_raw or "").strip(),
+        "calle": calle_limpia,
+        "sector": sector_limpio,
+        "ciudad": ciudad_limpia,
+        "estado": estado_limpio,
+        "sector_verificado": bool(sector_verificado),
+        "distancia_poi_m": int(round(distancia_poi_m)) if distancia_poi_m is not None else None,
+        "fuente": fuente,
+        "desde_cache": bool(desde_cache),
+    }
+
+
+def _invalidar_cache_mapa_cercano(lat, lng, radio_metros=75.0):
+    try:
+        delta = max(0.0008, radio_metros / 111000.0 * 1.5)
+        filas = UbicacionCache.query.filter(
+            UbicacionCache.lat >= lat - delta,
+            UbicacionCache.lat <= lat + delta,
+            UbicacionCache.lng >= lng - delta,
+            UbicacionCache.lng <= lng + delta,
+        ).all()
+        for fila in filas:
+            if _distancia_metros_haversine(lat, lng, fila.lat, fila.lng) <= radio_metros:
+                db.session.delete(fila)
+    except Exception as e:
+        print(f"⚠️ Aviso invalidando caché mapa: {e}", flush=True)
+
+
+@app.route('/api/mapa/direccion_exacta', methods=['GET', 'POST'])
+def api_direccion_exacta_doble_motor():
+    """
+    Endpoint unificado Opción B (Cobertura Nacional):
+    1) Memoria Viva (lugares_verificados en Neon) + GeoJSON opcional
+    2) Caché persistente en Neon (cuadrícula ~11 m, 30 días, $0 costo repetido)
+    3) Doble motor en paralelo: Google Places Nearby (60 m) + Google Geocoding + Mapbox Geocoding v6
+    """
+    try:
+        if request.method == 'POST':
+            datos = request.get_json(silent=True) or {}
+            raw_lat = datos.get('lat')
+            raw_lng = datos.get('lng')
+            incluir_poi = bool(datos.get('incluir_poi', True))
+            forzar = bool(datos.get('forzar', False))
+        else:
+            raw_lat = request.args.get('lat')
+            raw_lng = request.args.get('lng')
+            incluir_poi = str(request.args.get('incluir_poi', '1')).lower() not in ('0', 'false')
+            forzar = str(request.args.get('forzar', '0')).lower() in ('1', 'true')
+
+        if raw_lat is None or raw_lng is None:
+            return jsonify({"exito": False, "mensaje": "Parámetros lat y lng requeridos"}), 400
+
+        lat = float(raw_lat)
+        lng = float(raw_lng)
+        celda_key = f"{lat:.4f}_{lng:.4f}_{1 if incluir_poi else 0}"
+
+        # 1) Overrides verificados (Memoria Viva Neon + GeoJSON local opcional)
+        lugar_verif = _buscar_lugar_verificado_cercano(lat, lng)
+        sector_geo = resolver_sector_verificado(lat, lng)
+
+        # 2) Caché persistente en Neon
+        if not forzar:
+            cache_row = UbicacionCache.query.filter_by(celda_key=celda_key).first()
+            limite_vigencia = datetime.utcnow() - timedelta(days=MAPA_CACHE_DIAS)
+            if cache_row and cache_row.updated_at and cache_row.updated_at >= limite_vigencia:
+                cache_row.hits = int(cache_row.hits or 0) + 1
+                try:
+                    db.session.commit()
+                except Exception:
+                    db.session.rollback()
+
+                if lugar_verif or sector_geo:
+                    nombre_ov = (lugar_verif.get("nombre_lugar") if lugar_verif else "") or cache_row.nombre_lugar
+                    calle_ov = (lugar_verif.get("calle") if lugar_verif else "") or cache_row.calle
+                    sector_ov = (
+                        (lugar_verif.get("sector") if lugar_verif else "")
+                        or (sector_geo.get("sector") if sector_geo else "")
+                        or cache_row.sector
+                    )
+                    ciudad_ov = (
+                        (lugar_verif.get("ciudad") if lugar_verif else "")
+                        or (sector_geo.get("ciudad") if sector_geo else "")
+                        or cache_row.ciudad
+                    )
+                    estado_ov = (
+                        (lugar_verif.get("estado") if lugar_verif else "")
+                        or (sector_geo.get("estado") if sector_geo else "")
+                        or cache_row.estado
+                    )
+                    payload = _construir_payload_direccion(
+                        lat, lng,
+                        etiqueta_lugar=nombre_ov,
+                        nombre_lugar_raw=nombre_ov,
+                        calle=calle_ov,
+                        sector=sector_ov,
+                        ciudad=ciudad_ov,
+                        estado=estado_ov,
+                        sector_verificado=True,
+                        fuente="cache_neon+verificado",
+                        desde_cache=True,
+                    )
+                    return jsonify(payload), 200
+
+                return jsonify({
+                    "exito": True,
+                    "titulo": cache_row.titulo,
+                    "subtitulo": cache_row.subtitulo,
+                    "direccion_completa": cache_row.direccion_completa,
+                    "nombre_lugar": cache_row.nombre_lugar,
+                    "calle": cache_row.calle,
+                    "sector": cache_row.sector,
+                    "ciudad": cache_row.ciudad,
+                    "estado": cache_row.estado,
+                    "sector_verificado": bool(cache_row.fuente and ("verificado" in cache_row.fuente or "mapbox" in cache_row.fuente)),
+                    "distancia_poi_m": None,
+                    "fuente": f"cache_neon({cache_row.fuente})",
+                    "desde_cache": True,
+                }), 200
+
+        # 3) Verificar proveedores configurados en variables de entorno de Render
+        google_key = _obtener_google_maps_key_backend()
+        mapbox_token = _obtener_mapbox_token_backend()
+
+        if not google_key and not mapbox_token:
+            if lugar_verif or sector_geo:
+                nombre_ov = lugar_verif.get("nombre_lugar", "") if lugar_verif else ""
+                calle_ov = lugar_verif.get("calle", "") if lugar_verif else ""
+                sector_ov = (lugar_verif.get("sector") if lugar_verif else "") or (sector_geo.get("sector") if sector_geo else "")
+                ciudad_ov = (lugar_verif.get("ciudad") if lugar_verif else "") or (sector_geo.get("ciudad") if sector_geo else "")
+                estado_ov = (lugar_verif.get("estado") if lugar_verif else "") or (sector_geo.get("estado") if sector_geo else "")
+                return jsonify(_construir_payload_direccion(
+                    lat, lng,
+                    etiqueta_lugar=nombre_ov,
+                    nombre_lugar_raw=nombre_ov,
+                    calle=calle_ov,
+                    sector=sector_ov,
+                    ciudad=ciudad_ov,
+                    estado=estado_ov,
+                    sector_verificado=True,
+                    fuente="memoria_viva",
+                )), 200
+            return jsonify({
+                "exito": False,
+                "motivo": "sin_proveedores_configurados",
+                "mensaje": "Configura GOOGLE_MAPS_API_KEY y/o MAPBOX_ACCESS_TOKEN en Render para activar el doble motor en backend."
+            }), 200
+
+        # 4) Consultas en paralelo (Google Places Nearby + Google Geocoding + Mapbox Geocoding v6)
+        poi_google = None
+        geo_google = None
+        geo_mapbox = None
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_poi = pool.submit(_consultar_google_places_nearby_backend, lat, lng, google_key) if (google_key and incluir_poi) else None
+            f_geo = pool.submit(_consultar_google_geocoding_backend, lat, lng, google_key) if google_key else None
+            f_mbx = pool.submit(_consultar_mapbox_reverse_v6_backend, lat, lng, mapbox_token) if mapbox_token else None
+
+            if f_poi is not None:
+                poi_google = f_poi.result()
+            if f_geo is not None:
+                geo_google = f_geo.result()
+            if f_mbx is not None:
+                geo_mapbox = f_mbx.result()
+
+        if not poi_google and not geo_google and not geo_mapbox and not lugar_verif and not sector_geo:
+            return jsonify({
+                "exito": False,
+                "motivo": "proveedores_sin_respuesta",
+                "mensaje": "Los proveedores de mapas no devolvieron resultados para esta coordenada."
+            }), 200
+
+        # 5) Fusión inteligente de máxima precisión:
+        #    - Lugar/POI: Memoria Viva > Google Places Nearby (<=60 m) > Google Geocoding establecimiento
+        #    - Calle:     Memoria Viva > Google route > Mapbox street > Google intersección
+        #    - Sector:    Memoria Viva > GeoJSON > Mapbox neighborhood/locality > Google sublocality
+        #    - Ciudad/Estado: Memoria Viva > GeoJSON > Mapbox > Google
+        nombre_poi_raw = ""
+        etiqueta_lugar = ""
+        dist_poi_m = None
+
+        if lugar_verif and lugar_verif.get("nombre_lugar"):
+            nombre_poi_raw = lugar_verif["nombre_lugar"]
+            etiqueta_lugar = nombre_poi_raw
+        elif poi_google and poi_google.get("nombre"):
+            nombre_poi_raw = poi_google["nombre"]
+            dist_poi_m = poi_google.get("distancia_m")
+            if dist_poi_m is not None and dist_poi_m > 25.0:
+                etiqueta_lugar = f"Cerca de {nombre_poi_raw}"
+            else:
+                etiqueta_lugar = nombre_poi_raw
+        elif geo_google and geo_google.get("establecimiento"):
+            nombre_poi_raw = geo_google["establecimiento"]
+            etiqueta_lugar = nombre_poi_raw
+
+        calle_final = (
+            (lugar_verif.get("calle") if lugar_verif else "")
+            or (geo_google.get("calle") if geo_google else "")
+            or (geo_mapbox.get("calle") if geo_mapbox else "")
+            or (geo_google.get("interseccion") if geo_google else "")
+        )
+
+        es_sector_verif = False
+        if lugar_verif and lugar_verif.get("sector"):
+            sector_final = lugar_verif["sector"]
+            es_sector_verif = True
+        elif sector_geo and sector_geo.get("sector"):
+            sector_final = sector_geo["sector"]
+            es_sector_verif = True
+        elif geo_mapbox and geo_mapbox.get("sector"):
+            sector_final = geo_mapbox["sector"]
+        elif geo_google and geo_google.get("sector"):
+            sector_final = geo_google["sector"]
+        else:
+            sector_final = ""
+
+        ciudad_final = (
+            (lugar_verif.get("ciudad") if lugar_verif else "")
+            or (sector_geo.get("ciudad") if sector_geo else "")
+            or (geo_mapbox.get("ciudad") if geo_mapbox else "")
+            or (geo_google.get("ciudad") if geo_google else "")
+        )
+
+        estado_final = (
+            (lugar_verif.get("estado") if lugar_verif else "")
+            or (sector_geo.get("estado") if sector_geo else "")
+            or (geo_mapbox.get("estado") if geo_mapbox else "")
+            or (geo_google.get("estado") if geo_google else "")
+        )
+
+        formatted_fb = (
+            (geo_mapbox.get("full_address") if geo_mapbox else "")
+            or (geo_google.get("formatted_address") if geo_google else "")
+        )
+
+        partes_fuente = []
+        if poi_google or geo_google:
+            partes_fuente.append("google")
+        if geo_mapbox:
+            partes_fuente.append("mapbox_v6")
+        if es_sector_verif:
+            partes_fuente.append("verificado")
+        fuente_str = "+".join(partes_fuente) if partes_fuente else "doble_motor"
+
+        payload = _construir_payload_direccion(
+            lat, lng,
+            etiqueta_lugar=etiqueta_lugar,
+            nombre_lugar_raw=nombre_poi_raw,
+            calle=calle_final,
+            sector=sector_final,
+            ciudad=ciudad_final,
+            estado=estado_final,
+            formatted_fallback=formatted_fb,
+            sector_verificado=es_sector_verif or bool(geo_mapbox and geo_mapbox.get("sector")),
+            distancia_poi_m=dist_poi_m,
+            fuente=fuente_str,
+            desde_cache=False,
+        )
+
+        # 6) Guardar en caché persistente Neon solo si contiene datos reales útiles
+        if payload["calle"] or payload["sector"] or payload["nombre_lugar"]:
+            try:
+                existente = UbicacionCache.query.filter_by(celda_key=celda_key).first()
+                ahora_utc = datetime.utcnow()
+                if existente:
+                    existente.lat = lat
+                    existente.lng = lng
+                    existente.titulo = payload["titulo"][:200]
+                    existente.subtitulo = payload["subtitulo"][:255]
+                    existente.direccion_completa = payload["direccion_completa"][:350]
+                    existente.nombre_lugar = payload["nombre_lugar"][:200]
+                    existente.calle = payload["calle"][:200]
+                    existente.sector = payload["sector"][:150]
+                    existente.ciudad = payload["ciudad"][:120]
+                    existente.estado = payload["estado"][:120]
+                    existente.fuente = fuente_str[:100]
+                    existente.updated_at = ahora_utc
+                else:
+                    nuevo_cache = UbicacionCache(
+                        celda_key=celda_key,
+                        lat=lat,
+                        lng=lng,
+                        titulo=payload["titulo"][:200],
+                        subtitulo=payload["subtitulo"][:255],
+                        direccion_completa=payload["direccion_completa"][:350],
+                        nombre_lugar=payload["nombre_lugar"][:200],
+                        calle=payload["calle"][:200],
+                        sector=payload["sector"][:150],
+                        ciudad=payload["ciudad"][:120],
+                        estado=payload["estado"][:120],
+                        fuente=fuente_str[:100],
+                        hits=1,
+                        created_at=ahora_utc,
+                        updated_at=ahora_utc,
+                    )
+                    db.session.add(nuevo_cache)
+                db.session.commit()
+            except IntegrityError:
+                db.session.rollback()
+            except Exception as e_cache:
+                db.session.rollback()
+                print(f"⚠️ Aviso guardando caché de mapa en Neon: {e_cache}", flush=True)
+
+        return jsonify(payload), 200
+    except (ValueError, TypeError):
+        return jsonify({"exito": False, "mensaje": "Coordenadas inválidas"}), 400
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN /api/mapa/direccion_exacta:\n", traceback.format_exc(), flush=True)
+        return jsonify({"exito": False, "mensaje": str(e)}), 500
+
+
+@app.route('/api/mapa/reportar_ubicacion', methods=['POST'])
+def api_reportar_correccion_ubicacion():
+    """
+    Memoria Viva: permite reportar el sector/lugar real de cualquier coordenada en Venezuela.
+    Se auto-aprueba al recibir 2 confirmaciones independientes (o de inmediato si
+    MAPA_AUTO_APROBAR_CORRECCIONES=true en Render) e invalida el caché cercano en Neon.
+    """
+    try:
+        datos = request.get_json(silent=True) or {}
+        raw_lat = datos.get('lat')
+        raw_lng = datos.get('lng')
+        sector = _limpiar_segmento_venezuela(datos.get('sector') or '')
+        nombre_lugar = _limpiar_segmento_venezuela(datos.get('nombre_lugar') or '')
+        calle = _limpiar_segmento_venezuela(datos.get('calle') or '')
+        ciudad = _limpiar_segmento_venezuela(datos.get('ciudad') or '')
+        estado = _limpiar_segmento_venezuela(datos.get('estado') or '')
+        user_id = datos.get('user_id')
+
+        if raw_lat is None or raw_lng is None or not sector:
+            return jsonify({
+                "exito": False,
+                "mensaje": "Debes indicar coordenadas válidas y el nombre exacto del sector."
+            }), 400
+
+        lat = float(raw_lat)
+        lng = float(raw_lng)
+        auto_aprobar = os.environ.get('MAPA_AUTO_APROBAR_CORRECCIONES', 'false').strip().lower() == 'true'
+
+        delta = 0.0006
+        existentes = LugarVerificado.query.filter(
+            LugarVerificado.lat >= lat - delta,
+            LugarVerificado.lat <= lat + delta,
+            LugarVerificado.lng >= lng - delta,
+            LugarVerificado.lng <= lng + delta,
+        ).all()
+
+        coincidencia = None
+        for ex in existentes:
+            if (ex.sector or '').strip().lower() == sector.lower() and _distancia_metros_haversine(lat, lng, ex.lat, ex.lng) <= 50.0:
+                coincidencia = ex
+                break
+
+        if coincidencia:
+            coincidencia.confirmaciones = int(coincidencia.confirmaciones or 1) + 1
+            if nombre_lugar and not coincidencia.nombre_lugar:
+                coincidencia.nombre_lugar = nombre_lugar[:200]
+            if calle and not coincidencia.calle:
+                coincidencia.calle = calle[:200]
+            if ciudad and not coincidencia.ciudad:
+                coincidencia.ciudad = ciudad[:120]
+            if estado and not coincidencia.estado:
+                coincidencia.estado = estado[:120]
+            if coincidencia.confirmaciones >= 2 or auto_aprobar:
+                coincidencia.aprobado = True
+            coincidencia.updated_at = datetime.utcnow()
+            registro = coincidencia
+        else:
+            registro = LugarVerificado(
+                lat=lat,
+                lng=lng,
+                radio_metros=float(datos.get('radio_metros') or 55.0),
+                nombre_lugar=nombre_lugar[:200],
+                calle=calle[:200],
+                sector=sector[:150],
+                ciudad=ciudad[:120],
+                estado=estado[:120],
+                confirmaciones=1,
+                aprobado=auto_aprobar,
+                reportado_por_id=int(user_id) if user_id else None,
+                created_at=datetime.utcnow(),
+                updated_at=datetime.utcnow(),
+            )
+            db.session.add(registro)
+
+        if registro.aprobado:
+            _invalidar_cache_mapa_cercano(lat, lng, radio_metros=float(registro.radio_metros or 55.0) + 20.0)
+
+        db.session.commit()
+
+        return jsonify({
+            "exito": True,
+            "id": registro.id,
+            "aprobado": bool(registro.aprobado),
+            "confirmaciones": registro.confirmaciones,
+            "mensaje": (
+                f"Ubicación actualizada de inmediato como '{sector}' para todos los usuarios."
+                if registro.aprobado
+                else f"Corrección '{sector}' registrada. Se activará al ser confirmada o aprobada."
+            ),
+        }), 201
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR REPORTANDO CORRECCIÓN MAPA:\n", traceback.format_exc(), flush=True)
+        return jsonify({"exito": False, "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/mapa/correcciones', methods=['GET'])
+def api_admin_listar_correcciones_mapa():
+    try:
+        items = LugarVerificado.query.order_by(LugarVerificado.updated_at.desc()).limit(100).all()
+        return jsonify([{
+            "id": c.id,
+            "lat": c.lat,
+            "lng": c.lng,
+            "radio_metros": c.radio_metros,
+            "nombre_lugar": c.nombre_lugar,
+            "calle": c.calle,
+            "sector": c.sector,
+            "ciudad": c.ciudad,
+            "estado": c.estado,
+            "confirmaciones": c.confirmaciones,
+            "aprobado": bool(c.aprobado),
+            "fecha_ve": utc_a_venezuela_str(c.updated_at or c.created_at),
+        } for c in items]), 200
+    except Exception as e:
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/mapa/correcciones/<int:corr_id>/aprobar', methods=['POST'])
+def api_admin_aprobar_correccion_mapa(corr_id):
+    try:
+        item = _get_by_id(LugarVerificado, corr_id)
+        if not item:
+            return jsonify({"status": "error", "mensaje": "Corrección no encontrada"}), 404
+        item.aprobado = True
+        item.updated_at = datetime.utcnow()
+        _invalidar_cache_mapa_cercano(item.lat, item.lng, radio_metros=float(item.radio_metros or 55.0) + 20.0)
+        db.session.commit()
+        return jsonify({"status": "success", "mensaje": f"Sector '{item.sector}' aprobado y caché actualizado"}), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/mapa/limpiar_cache', methods=['POST'])
+def api_admin_limpiar_cache_mapa():
+    try:
+        eliminados = UbicacionCache.query.delete(synchronize_session=False)
+        db.session.commit()
+        return jsonify({"status": "success", "eliminados": eliminados}), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/mapa/diagnostico', methods=['GET'])
+def api_diagnostico_mapa_doble_motor():
+    try:
+        total_cache = UbicacionCache.query.count()
+        total_verificados = LugarVerificado.query.filter_by(aprobado=True).count()
+        total_pendientes = LugarVerificado.query.filter_by(aprobado=False).count()
+    except Exception:
+        total_cache, total_verificados, total_pendientes = 0, 0, 0
+
+    return jsonify({
+        "status": "success",
+        "motor": "opcion_b_doble_motor_nacional",
+        "google_configurado": bool(_obtener_google_maps_key_backend()),
+        "mapbox_configurado": bool(_obtener_mapbox_token_backend()),
+        "cache_dias": MAPA_CACHE_DIAS,
+        "total_cache_neon": total_cache,
+        "total_lugares_verificados": total_verificados,
+        "total_correcciones_pendientes": total_pendientes,
+        "total_poligonos_geojson": len(_cargar_sectores_geojson()),
+        "auto_aprobar_correcciones": os.environ.get('MAPA_AUTO_APROBAR_CORRECCIONES', 'false').strip().lower() == 'true',
+    }), 200
 
 
 @app.route('/privacy')
