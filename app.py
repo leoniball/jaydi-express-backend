@@ -6465,6 +6465,102 @@ def api_lugares_populares_cercanos_backend():
         return jsonify({"exito": False, "resultados": []}), 200
 
 
+@app.route('/api/mapa/ruta', methods=['POST'])
+def api_calcular_ruta_google_backend():
+    """
+    Proxy seguro de Google Routes API v2 en el servidor (Android + iOS sin exponer API Key en la app).
+    Recibe: origin_lat, origin_lng, dest_lat, dest_lng, incluir_polyline (bool, default True).
+    Requiere que 'Routes API' esté habilitada en la clave GOOGLE_MAPS_API_KEY de Render.
+    """
+    try:
+        datos = request.get_json(silent=True) or {}
+        raw_olat = datos.get('origin_lat')
+        raw_olng = datos.get('origin_lng')
+        raw_dlat = datos.get('dest_lat')
+        raw_dlng = datos.get('dest_lng')
+        incluir_polyline = bool(datos.get('incluir_polyline', True))
+
+        if None in (raw_olat, raw_olng, raw_dlat, raw_dlng):
+            return jsonify({"exito": False, "mensaje": "Coordenadas de origen y destino requeridas"}), 400
+
+        olat = float(raw_olat)
+        olng = float(raw_olng)
+        dlat = float(raw_dlat)
+        dlng = float(raw_dlng)
+
+        google_key = _obtener_google_maps_key_backend()
+        if not google_key:
+            return jsonify({"exito": False, "motivo": "sin_google_key"}), 200
+
+        field_mask = (
+            "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline"
+            if incluir_polyline
+            else "routes.duration,routes.distanceMeters"
+        )
+        payload = json.dumps({
+            "origin": {
+                "location": {
+                    "latLng": {"latitude": olat, "longitude": olng}
+                }
+            },
+            "destination": {
+                "location": {
+                    "latLng": {"latitude": dlat, "longitude": dlng}
+                }
+            },
+            "travelMode": "DRIVE",
+            "routingPreference": "TRAFFIC_UNAWARE",
+            "computeAlternativeRoutes": False,
+            "languageCode": "es-419",
+            "units": "METRIC",
+        }).encode("utf-8")
+
+        req = urllib.request.Request(
+            "https://routes.googleapis.com/directions/v2:computeRoutes",
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": google_key,
+                "X-Goog-FieldMask": field_mask,
+            },
+            method="POST",
+        )
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=8.0, context=ctx) as resp:
+            if resp.status != 200:
+                return jsonify({"exito": False, "motivo": f"http_{resp.status}"}), 200
+            data = json.loads(resp.read().decode("utf-8"))
+            routes = data.get("routes") or []
+            if not routes:
+                return jsonify({"exito": False, "motivo": "sin_rutas"}), 200
+
+            r0 = routes[0]
+            dist_m = float(r0.get("distanceMeters") or 0.0)
+            dur_raw = str(r0.get("duration") or "0s").strip().rstrip("s")
+            try:
+                dur_s = float(dur_raw)
+            except ValueError:
+                dur_s = 0.0
+            encoded = str((r0.get("polyline") or {}).get("encodedPolyline") or "")
+
+            return jsonify({
+                "exito": True,
+                "distance": dist_m,
+                "duration": dur_s,
+                "encoded_polyline": encoded,
+                "fuente": "google_routes_backend",
+            }), 200
+    except urllib.error.HTTPError as e:
+        detalle = e.read().decode("utf-8", errors="ignore")[:240]
+        print(f"⚠️ [MAPA-BACKEND] Routes API HTTP {e.code}: {detalle}", flush=True)
+        return jsonify({"exito": False, "motivo": f"google_http_{e.code}", "detalle": detalle}), 200
+    except (ValueError, TypeError):
+        return jsonify({"exito": False, "mensaje": "Coordenadas inválidas"}), 400
+    except Exception as e:
+        print("ERROR EN /api/mapa/ruta:\n", traceback.format_exc(), flush=True)
+        return jsonify({"exito": False, "mensaje": str(e)}), 500
+
+
 @app.route('/api/mapa/reportar_ubicacion', methods=['POST'])
 def api_reportar_correccion_ubicacion():
     """Endpoint administrativo / interno para correcciones manuales verificadas en Neon."""
@@ -6571,7 +6667,7 @@ def api_diagnostico_mapa_doble_motor():
 
     return jsonify({
         "status": "success",
-        "motor": "opcion_b_v3_google_maps_style_nacional",
+        "motor": "opcion_b_v4_seguro_rutas_y_busqueda_backend",
         "cache_version": MAPA_CACHE_VERSION,
         "google_configurado": bool(_obtener_google_maps_key_backend()),
         "mapbox_configurado": bool(_obtener_mapbox_token_backend()),
