@@ -282,14 +282,16 @@ def _estado_vehiculos_conductor(conductor, usuario=None):
 
 # --- MOTOR DE ENVÍO PUSH FCM (ANDROID DATA-ONLY CON ACCIÓN + IOS APNS CON SONIDO) ---
 
-def _enviar_push_a_usuario(usuario, titulo, cuerpo, tipo='aviso', data_extra=None):
-    """Envía notificación push FCM al teléfono del usuario (Android o iOS)."""
-    if not FCM_ACTIVO or fb_messaging is None or not usuario:
-        return False
+def _enviar_push_a_usuario_detallado(usuario, titulo, cuerpo, tipo='aviso', data_extra=None):
+    """Envía notificación push FCM al teléfono del usuario (Android o iOS) y retorna (ok, detalle)."""
+    if not FCM_ACTIVO or fb_messaging is None:
+        return False, "FCM no está activo en Render (revisa FIREBASE_CREDENTIALS_JSON)"
+    if not usuario:
+        return False, "Usuario no encontrado"
 
     token = str(getattr(usuario, 'fcm_token', '') or '').strip()
     if not token:
-        return False
+        return False, f"El usuario #{usuario.id} no tiene fcm_token guardado en Neon"
 
     plataforma = str(getattr(usuario, 'fcm_plataforma', 'android') or 'android').strip().lower()
     payload_data = {
@@ -302,6 +304,26 @@ def _enviar_push_a_usuario(usuario, titulo, cuerpo, tipo='aviso', data_extra=Non
             if v is not None:
                 payload_data[str(k)] = str(v)
 
+    # Para iOS: incluir clave 'payload' con JSON compatible con flutter_local_notifications
+    # para que el botón "Aceptar carrera" desde la notificación remota reciba pedido_id.
+    if 'payload' not in payload_data and tipo == 'nueva_carrera' and payload_data.get('pedido_id'):
+        try:
+            payload_data['payload'] = json.dumps({
+                'accion': 'aceptar_carrera',
+                'pedido_id': int(payload_data['pedido_id']),
+                'ruta': payload_data.get('ruta', str(cuerpo)),
+            }, ensure_ascii=False)
+        except Exception:
+            pass
+    elif 'payload' not in payload_data and tipo == 'nuevo_mensaje_chat' and payload_data.get('pedido_id'):
+        try:
+            payload_data['payload'] = json.dumps({
+                'accion': 'abrir_chat',
+                'pedido_id': int(payload_data['pedido_id']),
+            }, ensure_ascii=False)
+        except Exception:
+            pass
+
     try:
         if plataforma == 'ios':
             categoria_ios = 'jaydi_nueva_carrera' if tipo == 'nueva_carrera' else None
@@ -313,12 +335,17 @@ def _enviar_push_a_usuario(usuario, titulo, cuerpo, tipo='aviso', data_extra=Non
                 ),
                 data=payload_data,
                 apns=fb_messaging.APNSConfig(
-                    headers={'apns-priority': '10'},
+                    headers={
+                        'apns-push-type': 'alert',
+                        'apns-priority': '10',
+                    },
                     payload=fb_messaging.APNSPayload(
                         aps=fb_messaging.Aps(
                             sound='default',
                             badge=1,
                             category=categoria_ios,
+                            thread_id=f"jaydi_{tipo}",
+                            mutable_content=True,
                             content_available=True,
                         )
                     ),
@@ -336,18 +363,32 @@ def _enviar_push_a_usuario(usuario, titulo, cuerpo, tipo='aviso', data_extra=Non
                 ),
             )
 
-        fb_messaging.send(msg)
-        return True
+        msg_id = fb_messaging.send(msg)
+        print(f"📲 Push FCM ({plataforma}) enviado a usuario #{usuario.id} [{tipo}] -> {msg_id}", flush=True)
+        return True, str(msg_id)
     except Exception as e:
-        err_str = str(e).lower()
-        if 'unregistered' in err_str or 'not found' in err_str or 'invalid-registration-token' in err_str:
+        err_str = str(e)
+        err_low = err_str.lower()
+        if 'unregistered' in err_low or 'not found' in err_low or 'invalid-registration-token' in err_low:
             try:
                 usuario.fcm_token = None
                 db.session.commit()
             except Exception:
                 db.session.rollback()
-        print(f"⚠️ Aviso enviando push FCM a usuario #{usuario.id}: {e}", flush=True)
-        return False
+        print(f"⚠️ Error enviando push FCM ({plataforma}) a usuario #{usuario.id}: {err_str}", flush=True)
+        return False, err_str
+
+
+def _enviar_push_a_usuario(usuario, titulo, cuerpo, tipo='aviso', data_extra=None):
+    """Envía notificación push FCM al teléfono del usuario (Android o iOS)."""
+    ok, _ = _enviar_push_a_usuario_detallado(
+        usuario,
+        titulo=titulo,
+        cuerpo=cuerpo,
+        tipo=tipo,
+        data_extra=data_extra,
+    )
+    return ok
 
 
 def _notificar_conductores_nueva_carrera(pedido, tipo_vehiculo, distancia_km, origen, destino, total_usd):
@@ -1609,6 +1650,60 @@ def guardar_fcm_token_usuario():
         db.session.rollback()
         print("ERROR GUARDANDO FCM TOKEN:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/usuario/fcm_estado/<int:user_id>', methods=['GET'])
+def consultar_estado_fcm_usuario(user_id):
+    """Diagnóstico rápido para confirmar si el iPhone/Android guardó su token FCM en Neon."""
+    usuario = _get_by_id(Usuario, user_id)
+    if not usuario:
+        return jsonify({"status": "error", "mensaje": "Usuario no encontrado"}), 404
+    token = str(getattr(usuario, 'fcm_token', '') or '').strip()
+    return jsonify({
+        "status": "success",
+        "user_id": usuario.id,
+        "nombre": usuario.nombre,
+        "verificado_conductor": bool(usuario.verificado),
+        "fcm_activo_servidor": FCM_ACTIVO,
+        "tiene_token": bool(token),
+        "plataforma": usuario.fcm_plataforma or "",
+        "token_preview": f"{token[:14]}...{token[-8:]}" if len(token) > 24 else token,
+    }), 200
+
+
+@app.route('/api/usuario/test_push', methods=['POST'])
+def probar_push_usuario():
+    """Envía una notificación push real de prueba a un user_id y devuelve la respuesta exacta de Firebase/APNs."""
+    try:
+        datos = request.get_json(silent=True) or {}
+        raw_uid = datos.get('user_id')
+        if not raw_uid:
+            return jsonify({"status": "error", "mensaje": "user_id requerido"}), 400
+        usuario = _get_by_id(Usuario, raw_uid)
+        if not usuario:
+            return jsonify({"status": "error", "mensaje": "Usuario no encontrado"}), 404
+
+        titulo = str(datos.get('titulo') or '🔔 Prueba Jaydi Push iOS/Android').strip()
+        cuerpo = str(datos.get('cuerpo') or 'Si ves esto con sonido, tus notificaciones funcionan al 100%.').strip()
+        tipo = str(datos.get('tipo') or 'aviso').strip()
+
+        ok, detalle = _enviar_push_a_usuario_detallado(
+            usuario,
+            titulo=titulo,
+            cuerpo=cuerpo,
+            tipo=tipo,
+            data_extra={'pedido_id': datos.get('pedido_id') or 9999, 'ruta': 'Prueba de notificación Jaydi'},
+        )
+        return jsonify({
+            "status": "success" if ok else "error",
+            "exito": ok,
+            "user_id": usuario.id,
+            "plataforma": usuario.fcm_plataforma or "",
+            "fcm_activo_servidor": FCM_ACTIVO,
+            "detalle": detalle,
+        }), 200 if ok else 400
+    except Exception as e:
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
 
 
 # ==============================================================================
@@ -3994,6 +4089,18 @@ def admin_aprobar_pago(pedido_id):
         if pedido.estado == 'verificando_pago':
             pedido.estado = 'pendiente'
             db.session.commit()
+            try:
+                meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
+                _notificar_conductores_nueva_carrera(
+                    pedido,
+                    tipo_vehiculo=_extraer_tipo_vehiculo_pedido(pedido),
+                    distancia_km=_extraer_distancia_km_pedido(pedido) or 2.0,
+                    origen=str(meta.get('origen') or 'Comercio Jaydi'),
+                    destino=str(meta.get('destino') or pedido.direccion_entrega or 'Los Teques'),
+                    total_usd=float(pedido.total or 0.0),
+                )
+            except Exception as e_push:
+                print(f"⚠️ Aviso push al aprobar pago pedido #{pedido_id}: {e_push}", flush=True)
             return jsonify({
                 "status": "success",
                 "mensaje": f"Pago del pedido {pedido_id} verificado. Orden enviada a los domiciliarios."
