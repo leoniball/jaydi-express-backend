@@ -289,6 +289,9 @@ def _enviar_push_a_usuario_detallado(usuario, titulo, cuerpo, tipo='aviso', data
     if not usuario:
         return False, "Usuario no encontrado"
 
+    if getattr(usuario, 'en_linea', True) is False and str(tipo) not in ('cuenta_suspendida', 'cuenta_reactivada', 'viaje_aceptado'):
+        return False, f"El usuario #{usuario.id} está Fuera de línea (notificaciones silenciadas)"
+
     token = str(getattr(usuario, 'fcm_token', '') or '').strip()
     if not token:
         return False, f"El usuario #{usuario.id} no tiene fcm_token guardado en Neon"
@@ -414,6 +417,8 @@ def _notificar_conductores_nueva_carrera(pedido, tipo_vehiculo, distancia_km, or
             if u.id == pedido.id_usuario:
                 continue
             if getattr(u, 'cuenta_suspendida', False):
+                continue
+            if getattr(u, 'en_linea', True) is False:
                 continue
             if _usuarios_bloqueados_mutuamente(pedido.id_usuario, u.id):
                 continue
@@ -730,6 +735,7 @@ class Usuario(db.Model):
     ultima_conexion = db.Column(db.DateTime, default=datetime.utcnow)
     fcm_token = db.Column(db.String(500), nullable=True)
     fcm_plataforma = db.Column(db.String(20), nullable=True)
+    en_linea = db.Column(db.Boolean, default=True)
     cuenta_suspendida = db.Column(db.Boolean, default=False)
     motivo_suspension = db.Column(db.Text, nullable=True)
     banco_pago_cliente = db.Column(db.String(100), nullable=True)
@@ -1018,6 +1024,7 @@ def sincronizar_columnas_bd():
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS ultima_conexion TIMESTAMP;",
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS fcm_token VARCHAR(500);",
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS fcm_plataforma VARCHAR(20);",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS en_linea BOOLEAN DEFAULT TRUE;",
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS cuenta_suspendida BOOLEAN DEFAULT FALSE;",
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS motivo_suspension TEXT;",
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS banco_pago_cliente VARCHAR(100);",
@@ -2042,9 +2049,75 @@ def obtener_wallet_conductor(user_id):
         ventana["monto_minimo_usd"] = MONTO_MINIMO_RETIRO_USD
         ventana["retiro_pendiente_activo"] = retiro_pendiente is not None
 
+        # --- DIAGRAMA DE ACTIVIDAD DE LOS ÚLTIMOS 7 DÍAS (ALTOS Y BAJOS EN HORA VENEZUELA) ---
+        dias_semana_es = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom']
+        hoy_ve_date = ahora_ve.date()
+        mapa_dias_7d = {}
+        claves_ordenadas_7d = []
+        for offset in range(6, -1, -1):
+            d_obj = hoy_ve_date - timedelta(days=offset)
+            k_iso = d_obj.isoformat()
+            claves_ordenadas_7d.append(k_iso)
+            mapa_dias_7d[k_iso] = {
+                "fecha_iso": k_iso,
+                "fecha_corta": d_obj.strftime("%d/%m"),
+                "dia_corto": dias_semana_es[d_obj.weekday()],
+                "es_hoy": (d_obj == hoy_ve_date),
+                "viajes": 0,
+                "ganancias_usd": 0.0,
+            }
+
+        for p in viajes_validos:
+            dt_ref = p.fecha_culminacion or p.fecha_creacion
+            if not dt_ref:
+                continue
+            fecha_p_ve = (dt_ref - timedelta(hours=4)).date().isoformat()
+            if fecha_p_ve not in mapa_dias_7d:
+                continue
+            meta_p = p.datos_pago if isinstance(p.datos_pago, dict) else {}
+            es_efec_p = es_metodo_efectivo(meta_p.get('metodo') or meta_p.get('metodo_pago'))
+            bruto_p = float(p.total or 0.0)
+            neto_p = float(p.neto_conductor_usd or 0.0)
+            if neto_p <= 0 and bruto_p > 0:
+                neto_p = round(bruto_p * (1.0 - (COMISION_PLATAFORMA_PCT / 100.0)), 2)
+            ganancia_p = bruto_p if es_efec_p else neto_p
+            prop_p = float(p.propina_usd or 0.0)
+
+            mapa_dias_7d[fecha_p_ve]["viajes"] += 1
+            mapa_dias_7d[fecha_p_ve]["ganancias_usd"] = round(
+                mapa_dias_7d[fecha_p_ve]["ganancias_usd"] + ganancia_p + prop_p, 2
+            )
+
+        lista_dias_7d = [mapa_dias_7d[k] for k in claves_ordenadas_7d]
+        total_viajes_7d = sum(d["viajes"] for d in lista_dias_7d)
+        total_ganancias_7d = round(sum(d["ganancias_usd"] for d in lista_dias_7d), 2)
+        dias_trabajados_7d = sum(1 for d in lista_dias_7d if d["viajes"] > 0)
+
+        pico_viajes_obj = max(lista_dias_7d, key=lambda x: x["viajes"]) if lista_dias_7d else None
+        pico_ganancias_obj = max(lista_dias_7d, key=lambda x: x["ganancias_usd"]) if lista_dias_7d else None
+
+        actividad_semanal = {
+            "dias": lista_dias_7d,
+            "total_viajes_7d": total_viajes_7d,
+            "total_ganancias_7d": total_ganancias_7d,
+            "dias_trabajados_7d": dias_trabajados_7d,
+            "dia_pico_viajes": (
+                f"{pico_viajes_obj['dia_corto']} ({pico_viajes_obj['viajes']})"
+                if pico_viajes_obj and pico_viajes_obj["viajes"] > 0
+                else "Sin viajes"
+            ),
+            "dia_pico_ganancias": (
+                f"{pico_ganancias_obj['dia_corto']} (${pico_ganancias_obj['ganancias_usd']:.2f})"
+                if pico_ganancias_obj and pico_ganancias_obj["ganancias_usd"] > 0
+                else "Sin ganancias"
+            ),
+        }
+
         return jsonify({
             "status": "success",
             "empresa": EMPRESA_RAZON_SOCIAL,
+            "en_linea": bool(getattr(usuario, 'en_linea', True)),
+            "actividad_semanal": actividad_semanal,
             "rif_empresa": EMPRESA_RIF,
             "comision_porcentaje": COMISION_PLATAFORMA_PCT,
             "tasa_bcv": tasa_bcv,
@@ -2701,6 +2774,69 @@ def obtener_datos_pago_conductor(user_id):
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
 
+@app.route('/api/conductor/estado_linea', methods=['POST'])
+def actualizar_estado_linea_conductor():
+    """Alterna el estado En línea / Fuera de línea del conductor (controla Radar y Push FCM)."""
+    try:
+        datos = request.get_json() or {}
+        raw_uid = datos.get('user_id') or datos.get('conductor_id')
+        if not raw_uid or 'en_linea' not in datos:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "Debes indicar user_id y en_linea (true/false)."
+            }), 400
+
+        usuario = _get_by_id(Usuario, raw_uid)
+        if not usuario:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Conductor no encontrado"}), 404
+
+        if getattr(usuario, 'cuenta_suspendida', False):
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "codigo": "CUENTA_SUSPENDIDA",
+                "mensaje": f"Tu cuenta está suspendida: {usuario.motivo_suspension or 'Contacta a soporte Jaydi.'}"
+            }), 403
+
+        raw_val = datos.get('en_linea')
+        if isinstance(raw_val, bool):
+            nuevo_estado = raw_val
+        else:
+            nuevo_estado = str(raw_val).strip().lower() in ('true', '1', 'si', 'sí', 'yes', 'on')
+
+        if not nuevo_estado:
+            carrera_activa = _obtener_carrera_activa_conductor(usuario.id)
+            if carrera_activa is not None:
+                return jsonify({
+                    "status": "error",
+                    "exito": False,
+                    "codigo": "CARRERA_EN_CURSO",
+                    "carrera_activa_id": carrera_activa.id,
+                    "en_linea": True,
+                    "mensaje": f"Tienes la carrera #{carrera_activa.id} en curso. Finalízala o cancélala antes de pasar a Fuera de línea."
+                }), 409
+
+        usuario.en_linea = nuevo_estado
+        usuario.ultima_conexion = datetime.utcnow()
+        db.session.commit()
+
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "en_linea": bool(usuario.en_linea),
+            "mensaje": (
+                "Estás En línea. Recibirás carreras y notificaciones en tiempo real."
+                if usuario.en_linea
+                else "Estás Fuera de línea. No recibirás notificaciones ni carreras hasta volver a conectarte."
+            )
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN /api/conductor/estado_linea:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+
 @app.route('/cambiar_vehiculo_activo', methods=['POST'])
 def cambiar_vehiculo_activo():
     try:
@@ -3303,6 +3439,7 @@ def gestionar_perfil(user_id):
                 "longitud": usuario.longitud or -67.0432,
                 "status": "aprobado" if usuario.verificado else "pendiente",
                 "es_verificado": usuario.verificado,
+                "en_linea": bool(getattr(usuario, 'en_linea', True)),
                 "cuenta_suspendida": bool(getattr(usuario, 'cuenta_suspendida', False)),
                 "motivo_suspension": usuario.motivo_suspension or "",
                 "banco_pago_cliente": usuario.banco_pago_cliente or "",
@@ -4164,6 +4301,8 @@ def pedidos_disponibles():
             rep_check = _get_by_id(Usuario, repartidor_id_q)
             if rep_check and getattr(rep_check, 'cuenta_suspendida', False):
                 return jsonify([]), 200
+            if rep_check and tipo != 'agendados' and getattr(rep_check, 'en_linea', True) is False:
+                return jsonify([]), 200
 
         for p in pedidos:
             texto_dir = (p.direccion_entrega or "").lower()
@@ -4239,6 +4378,12 @@ def aceptar_pedido(pedido_id=None):
                 "status": "error",
                 "codigo": "CUENTA_SUSPENDIDA",
                 "mensaje": f"Tu cuenta está suspendida: {repartidor.motivo_suspension or 'Contacta a soporte.'}"
+            }), 403
+        if getattr(repartidor, 'en_linea', True) is False:
+            return jsonify({
+                "status": "error",
+                "codigo": "CONDUCTOR_FUERA_DE_LINEA",
+                "mensaje": "Estás Fuera de línea. Activa el botón 'En línea' en el Radar para aceptar carreras."
             }), 403
 
         # BLOQUEO ESTRICTO: impedir aceptar otra carrera si ya hay una en curso
@@ -4543,6 +4688,7 @@ def verificar_estatus(user_id):
                 "placa": placa_activa,
                 "tiene_carrera_activa": carrera_activa is not None,
                 "carrera_activa_id": carrera_activa.id if carrera_activa else None,
+                "en_linea": bool(getattr(usuario, 'en_linea', True)),
                 "cuenta_suspendida": bool(getattr(usuario, 'cuenta_suspendida', False)),
                 "motivo_suspension": usuario.motivo_suspension or "",
             }), 200
