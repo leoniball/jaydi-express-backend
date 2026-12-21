@@ -395,6 +395,49 @@
       color: #E65100;
     }
 
+    .chat-img-thumb {
+      display: block;
+      max-width: 240px;
+      max-height: 220px;
+      border-radius: 10px;
+      margin-top: 6px;
+      border: 2px solid rgba(0, 51, 124, 0.25);
+      cursor: pointer;
+      object-fit: cover;
+    }
+
+    .pm-box {
+      background: #F0FDF4;
+      border: 1.5px solid #86EFAC;
+      border-radius: 12px;
+      padding: 10px 14px;
+      margin: 8px 0;
+      font-size: 12.5px;
+    }
+
+    .pm-box.incompleto {
+      background: #FFF7ED;
+      border-color: #FDBA74;
+    }
+
+    .dist-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 10px;
+      border-radius: 12px;
+      font-size: 11px;
+      font-weight: 800;
+    }
+
+    .dist-lejos { background: #FFEBEE; color: #C62828; }
+    .dist-cerca { background: #E8F5E9; color: #1B8A3D; }
+    .dist-sin { background: #F1F5F9; color: #475569; }
+
+    .badge-aprobada_por_pagar { background: #E0F2FE; color: #0369A1; }
+    .badge-reembolso_pagado { background: #E8F5E9; color: var(--verde); }
+    .badge-rechazada { background: #FFEBEE; color: var(--rojo); }
+
     /* FORMULARIO PRODUCTOS */
     .form-grid {
       display: grid;
@@ -444,7 +487,7 @@
   <header>
     <div>
       <h1>Panel Administrativo Maestro • Jaydi</h1>
-      <p style="font-size: 12px; opacity: 0.9;">Control de Conductores (Moto/Carro + Cascos S3), Retiros, Reseñas y Chats</p>
+      <p style="font-size: 12px; opacity: 0.9;">Control de Conductores, Apelaciones y Reembolsos, Bloqueos, Retiros y Auditoría de Chats con Fotos</p>
     </div>
     <div class="header-actions">
       <button class="btn btn-blanco" onclick="sincronizarYLimpiarBD()">🔄 Sincronizar y Limpiar BD Neon</button>
@@ -455,6 +498,8 @@
   <div class="container">
     <div class="tabs">
       <button class="tab-btn active" onclick="cambiarTab('conductores', this)">🏍️🚗 Conductores, Cascos y Chats</button>
+      <button class="tab-btn" onclick="cambiarTab('apelaciones', this)">⚖️ Apelaciones y Reembolsos</button>
+      <button class="tab-btn" onclick="cambiarTab('bloqueos', this)">🚫 Bloqueos y Suspensiones</button>
       <button class="tab-btn" onclick="cambiarTab('retiros', this)">🏦 Retiros de Conductores</button>
       <button class="tab-btn" onclick="cambiarTab('pagos', this)">💳 Pagos por Verificar</button>
       <button class="tab-btn" onclick="cambiarTab('productos', this)">🛍️ Subir Productos (Express)</button>
@@ -474,6 +519,56 @@
         </div>
         <div id="lista-conductores" class="grid-conductores">
           <p class="empty-msg">Cargando conductores desde Neon...</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- SECCIÓN APELACIONES Y REEMBOLSOS -->
+    <div id="sec-apelaciones" class="section">
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">⚖️ Apelaciones de Viajes y Devoluciones (Pago Móvil)</span>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button class="btn btn-naranja" onclick="cargarApelaciones('pendiente')">Pendientes</button>
+            <button class="btn btn-azul" onclick="cargarApelaciones('aprobada_por_pagar')">Aprobadas (Por Pagar)</button>
+            <button class="btn btn-verde" onclick="cargarApelaciones('reembolso_pagado')">Reembolsadas</button>
+            <button class="btn btn-rojo" onclick="cargarApelaciones('rechazada')">Rechazadas</button>
+            <button class="btn btn-gris" onclick="cargarApelaciones('')">Todas</button>
+          </div>
+        </div>
+        <div id="lista-apelaciones">
+          <p class="empty-msg">Cargando apelaciones desde Neon...</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- SECCIÓN BLOQUEOS Y SUSPENSIONES -->
+    <div id="sec-bloqueos" class="section">
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">🚫 Reportes de Bloqueos Mutuos y Suspensión de Cuentas</span>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button class="btn btn-rojo" onclick="cargarBloqueos('true')">Bloqueos Activos</button>
+            <button class="btn btn-gris" onclick="cargarBloqueos('false')">Desbloqueados</button>
+            <button class="btn btn-azul" onclick="cargarBloqueos('')">Todos</button>
+          </div>
+        </div>
+        <div id="lista-bloqueos">
+          <p class="empty-msg">Cargando bloqueos y reportes...</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">👥 Cuentas de Usuarios (Clientes y Conductores • Suspender / Reactivar)</span>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+            <input type="text" id="buscar-usuario-admin" placeholder="Buscar nombre o correo..." style="padding:8px 12px; border:1px solid #CBD5E1; border-radius:10px; font-size:12px;" onkeydown="if(event.key==='Enter') cargarUsuariosAdmin(filtroUsuariosSuspendidosActual)" />
+            <button class="btn btn-rojo" onclick="cargarUsuariosAdmin('true')">Suspendidos</button>
+            <button class="btn btn-azul" onclick="cargarUsuariosAdmin('')">Todos</button>
+          </div>
+        </div>
+        <div id="lista-usuarios-admin">
+          <p class="empty-msg">Cargando cuentas registradas...</p>
         </div>
       </div>
     </div>
@@ -560,6 +655,9 @@
   <script>
     let filtroConductoresActual = '';
     let filtroRetirosActual = 'pendiente';
+    let filtroApelacionesActual = 'pendiente';
+    let filtroBloqueosActual = 'true';
+    let filtroUsuariosSuspendidosActual = 'true';
 
     function escapeHtml(texto) {
       return String(texto ?? '')
@@ -576,6 +674,8 @@
       document.getElementById('sec-' + tabId).classList.add('active');
       btn.classList.add('active');
 
+      if (tabId === 'apelaciones') cargarApelaciones(filtroApelacionesActual);
+      if (tabId === 'bloqueos') { cargarBloqueos(filtroBloqueosActual); cargarUsuariosAdmin(filtroUsuariosSuspendidosActual); }
       if (tabId === 'retiros') cargarRetiros(filtroRetirosActual);
       if (tabId === 'pagos') cargarPagosPendientes();
     }
@@ -673,12 +773,13 @@
                   <div style="display:flex; gap:6px; align-items:center;">
                     <span class="badge badge-activo">${vehiculoActivo === 'carro' ? '🚗 Activo: Carro' : '🏍️ Activo: Moto'}</span>
                     <span class="badge badge-${escapeHtml(c.estado)}">${escapeHtml(c.estado)}</span>
+                    ${c.cuenta_suspendida ? '<span class="badge badge-suspended">CUENTA SUSPENDIDA</span>' : ''}
                   </div>
                 </div>
                 <p><strong>Cédula:</strong> ${escapeHtml(c.cedula_texto)} • <strong>Tel:</strong> ${escapeHtml(c.telefono)}</p>
                 <p><strong>Dirección:</strong> ${escapeHtml(c.direccion)}</p>
                 ${c.anio_vehiculo ? `<p><strong>Año del Vehículo:</strong> ${escapeHtml(c.anio_vehiculo)}</p>` : ''}
-                <p><strong>Viajes Culminados:</strong> ${c.viajes_completados || 0} • <strong>Monedero:</strong> $${Number(c.saldo_wallet_usd || 0).toFixed(2)}</p>
+                <p><strong>Viajes Culminados:</strong> ${c.viajes_completados || 0} • <strong>Monedero:</strong> <span style="font-weight:800; color:${Number(c.saldo_wallet_usd || 0) < 0 ? 'var(--rojo)' : 'var(--verde)'};">$${Number(c.saldo_wallet_usd || 0).toFixed(2)}</span></p>
                 <p><strong>Pago Móvil:</strong> ${escapeHtml(c.banco_pago)} | CI: ${escapeHtml(c.cedula_pago)} | Tel: ${escapeHtml(c.telefono_pago)}</p>
 
                 <!-- CONTROL DE VEHÍCULOS MOTO Y CARRO -->
@@ -728,7 +829,11 @@
               </div>
               <div class="driver-actions">
                 <button class="btn btn-verde" onclick="aprobarConductor(${c.conductor_id})">✓ Aprobar Solicitud</button>
-                <button class="btn btn-rojo" onclick="suspenderConductor(${c.conductor_id})">✕ Suspender</button>
+                <button class="btn btn-rojo" onclick="suspenderConductor(${c.conductor_id})">✕ Suspender Chofer</button>
+                ${c.cuenta_suspendida
+                  ? `<button class="btn btn-teal" onclick="reactivarCuentaUsuario(${c.user_id})">✓ Reactivar Cuenta</button>`
+                  : `<button class="btn btn-gris" onclick="suspenderCuentaUsuario(${c.user_id}, 'conductor')">🚫 Suspender Cuenta Total</button>`
+                }
                 <button class="btn btn-azul" data-userid="${c.user_id}" data-nombre="${nombreSeguroHtml}" onclick="verHistorialConductor(Number(this.dataset.userid), this.dataset.nombre)">
                   📜 Historial, Reseñas y Chats
                 </button>
@@ -793,11 +898,7 @@
           const mensajesHtml = (v.mensajes && v.mensajes.length > 0)
             ? `<div class="chat-box">
                 <strong style="font-size:11px; color:#555; display:block; margin-bottom:6px;">💬 Historial de Mensajes (${v.mensajes.length}):</strong>
-                ${v.mensajes.map(m => `
-                  <div class="chat-msg ${escapeHtml(m.remitente)}">
-                    <strong>[${escapeHtml(m.hora)}] ${escapeHtml((m.remitente || '').toUpperCase())}:</strong> ${escapeHtml(m.texto)}
-                  </div>
-                `).join('')}
+                ${v.mensajes.map(m => renderMensajeChatHtml(m)).join('')}
                </div>`
             : `<p style="font-size:11px; color:#888; margin-top:8px;">Sin mensajes de chat en esta carrera.</p>`;
 
@@ -965,8 +1066,348 @@
       }
     }
 
+    function renderMensajeChatHtml(m) {
+      const rem = escapeHtml((m.remitente || m.remitente_tipo || '').toUpperCase());
+      const cls = escapeHtml(m.remitente || m.remitente_tipo || 'cliente');
+      const hora = escapeHtml(m.hora || m.fecha || '');
+      const texto = escapeHtml(m.texto_limpio || m.texto || '');
+      const esImg = (m.tipo_mensaje === 'imagen') && m.imagen_url;
+      return `
+        <div class="chat-msg ${cls}">
+          <strong>[${hora}] ${rem}:</strong> ${texto}
+          ${esImg ? `<a href="${m.imagen_url}" target="_blank" title="Abrir foto de referencia en tamaño completo"><img class="chat-img-thumb" src="${m.imagen_url}" alt="Foto de referencia chat" /></a>` : ''}
+        </div>
+      `;
+    }
+
+    async function verChatPedidoAdmin(pedidoId) {
+      const modal = document.getElementById('modal-historial');
+      const titulo = document.getElementById('modal-titulo');
+      const cuerpo = document.getElementById('modal-cuerpo');
+
+      titulo.textContent = `Auditoría de Chat y Fotos • Orden #${pedidoId}`;
+      cuerpo.innerHTML = '<p class="empty-msg">Cargando mensajes y fotos desde Neon + AWS S3...</p>';
+      modal.classList.add('open');
+
+      try {
+        const res = await fetch(`/api/admin/pedido_chat/${pedidoId}`);
+        const data = await res.json();
+        if (!res.ok) {
+          cuerpo.innerHTML = `<p class="empty-msg">${escapeHtml(data.mensaje || 'No se pudo cargar el chat.')}</p>`;
+          return;
+        }
+        const msgs = data.mensajes || [];
+        cuerpo.innerHTML = `
+          <div class="trip-item">
+            <div class="trip-top">
+              <strong>Orden #${data.pedido_id} • ${escapeHtml(data.cliente_nombre)} ↔ ${escapeHtml(data.conductor_nombre)}</strong>
+              <span class="badge badge-${escapeHtml((data.estado || '').replace(' ', '-'))}">${escapeHtml(data.estado)} • $${Number(data.total_usd || 0).toFixed(2)}</span>
+            </div>
+            <p style="font-size:12.5px; margin-bottom:8px;"><strong>Destino:</strong> ${escapeHtml(data.destino)}</p>
+            ${msgs.length === 0
+              ? '<p class="empty-msg">No hubo mensajes ni fotos en esta carrera.</p>'
+              : `<div class="chat-box" style="max-height: 55vh;">${msgs.map(m => renderMensajeChatHtml(m)).join('')}</div>`
+            }
+          </div>
+        `;
+      } catch (e) {
+        cuerpo.innerHTML = '<p class="empty-msg">Error cargando chat del pedido.</p>';
+      }
+    }
+
+    // --- APELACIONES Y REEMBOLSOS ---
+    function etiquetaTipoEvento(t) {
+      if (t === 'cancelacion_conductor') return '🚗 Cancelación del Conductor';
+      if (t === 'cancelacion_cliente') return '👤 Cancelación del Cliente';
+      if (t === 'reclamo_post_viaje') return '⚠️ Reclamo Post-Viaje (Mitad de camino / No llegó)';
+      return t || 'Apelación';
+    }
+
+    function copiarTextoAdmin(texto) {
+      navigator.clipboard.writeText(texto).then(() => alert('Datos de Pago Móvil copiados al portapapeles.'));
+    }
+
+    async function cargarApelaciones(estado = 'pendiente') {
+      filtroApelacionesActual = estado;
+      const cont = document.getElementById('lista-apelaciones');
+      cont.innerHTML = '<p class="empty-msg">Consultando apelaciones en Neon...</p>';
+      try {
+        const url = estado ? `/api/admin/apelaciones?estado=${encodeURIComponent(estado)}` : '/api/admin/apelaciones';
+        const res = await fetch(url);
+        const lista = await res.json();
+
+        if (!Array.isArray(lista) || lista.length === 0) {
+          cont.innerHTML = '<p class="empty-msg">No hay apelaciones en este filtro.</p>';
+          return;
+        }
+
+        cont.innerHTML = lista.map(a => {
+          const pm = a.pago_movil_cliente || {};
+          const distM = a.distancia_al_destino_m;
+          let distHtml = '<span class="dist-pill dist-sin">📍 GPS final sin registro</span>';
+          if (distM !== null && distM !== undefined) {
+            const kmTxt = distM >= 1000 ? `${(distM / 1000).toFixed(2)} km` : `${Math.round(distM)} m`;
+            if (distM <= 200) {
+              distHtml = `<span class="dist-pill dist-cerca">🟢 A ${kmTxt} del destino (Llegó)</span>`;
+            } else {
+              distHtml = `<span class="dist-pill dist-lejos">🔴 A ${kmTxt} del destino (No llegó / Mitad de camino)</span>`;
+            }
+          }
+
+          const pmTextoCopiar = pm.completo
+            ? `Banco: ${pm.banco} | Cédula: ${pm.cedula} | Tel: ${pm.telefono} | Monto: Bs. ${Number(a.monto_reembolso_ves || 0).toFixed(2)}`
+            : '';
+
+          return `
+            <div class="trip-item" style="margin-bottom:14px;">
+              <div class="trip-top">
+                <div>
+                  <strong style="font-size:15px; color:var(--azul);">Apelación #${a.id} • Orden #${a.pedido_id}</strong>
+                  <span style="margin-left:8px; font-size:12px; font-weight:700; color:#475569;">${escapeHtml(etiquetaTipoEvento(a.tipo_evento))}</span>
+                </div>
+                <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                  ${distHtml}
+                  <span class="badge badge-${escapeHtml(a.estado)}">${escapeHtml(a.estado.replace(/_/g, ' '))}</span>
+                </div>
+              </div>
+
+              <p style="font-size:12.5px; margin-bottom:5px;">
+                <strong>Cliente:</strong> ${escapeHtml(a.cliente_nombre)} (${escapeHtml(a.cliente_email)}) ${a.cliente_suspendido ? '<span class="badge badge-suspended">SUSPENDIDO</span>' : ''}
+                • <strong>Conductor:</strong> ${escapeHtml(a.conductor_nombre)} ${a.conductor_id ? `(Saldo: $${Number(a.conductor_saldo_contable_usd || 0).toFixed(2)})` : ''} ${a.conductor_suspendido ? '<span class="badge badge-suspended">SUSPENDIDO</span>' : ''}
+              </p>
+              <p style="font-size:12.5px; margin-bottom:5px;">
+                <strong>Ruta:</strong> ${escapeHtml(a.origen)} → ${escapeHtml(a.destino)} • <strong>Estado viaje:</strong> ${escapeHtml(a.estado_pedido)}
+              </p>
+              <p style="font-size:13px; margin-bottom:6px;">
+                <strong>Tarifa del Viaje (100% a descontar si se aprueba):</strong>
+                <span style="color:var(--rojo); font-weight:800;">$${Number(a.monto_viaje_usd || 0).toFixed(2)} USD</span>
+                ${Number(a.monto_reembolso_ves || 0) > 0 ? ` • <strong>Bs. ${Number(a.monto_reembolso_ves).toFixed(2)}</strong> (BCV ${Number(a.tasa_bcv || 0).toFixed(2)})` : ''}
+              </p>
+
+              <div class="review-box" style="margin-bottom:8px;">
+                <strong>📝 Motivo reportado por ${escapeHtml((a.rol_iniciador || '').toUpperCase())}:</strong>
+                <p style="margin-top:4px;">"${escapeHtml(a.motivo)}"</p>
+                ${a.estrellas_otorgadas ? `<p style="margin-top:4px;"><strong>Estrellas puestas por el conductor al cancelar:</strong> <span class="stars">${renderEstrellas(a.estrellas_otorgadas)}</span></p>` : ''}
+              </div>
+
+              <div class="pm-box ${pm.completo ? '' : 'incompleto'}">
+                ${pm.completo
+                  ? `<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                       <div>
+                         <strong>💳 Pago Móvil del Cliente (Reembolso):</strong><br/>
+                         Banco: <strong>${escapeHtml(pm.banco)}</strong> • Cédula: <strong>${escapeHtml(pm.cedula)}</strong> • Teléfono: <strong>${escapeHtml(pm.telefono)}</strong>
+                       </div>
+                       <button class="btn btn-teal" data-pm="${escapeHtml(pmTextoCopiar)}" onclick="copiarTextoAdmin(this.dataset.pm)">📋 Copiar Pago Móvil</button>
+                     </div>`
+                  : `<strong>⚠️ Pago Móvil del Cliente:</strong> Aún no registrado en su perfil. Si apruebas, el cliente recibirá notificación para cargarlo en <em>Cuenta &gt; Mi Pago Móvil</em>.`
+                }
+              </div>
+
+              ${a.nota_admin ? `<p style="font-size:12px; color:#334155; margin-top:6px;"><strong>Nota Admin:</strong> ${escapeHtml(a.nota_admin)} ${a.referencia_reembolso ? `• <strong>Ref. Pago Móvil:</strong> ${escapeHtml(a.referencia_reembolso)}` : ''}</p>` : ''}
+              <p style="font-size:11px; color:#64748B; margin-top:4px;">Creada: ${escapeHtml(a.fecha_ve)} ${a.resuelto_ve ? `• Resuelta: ${escapeHtml(a.resuelto_ve)}` : ''} ${a.pagado_ve ? `• Pagada: ${escapeHtml(a.pagado_ve)}` : ''}</p>
+
+              <div style="display:flex; gap:8px; margin-top:10px; flex-wrap:wrap;">
+                <button class="btn btn-azul" onclick="verChatPedidoAdmin(${a.pedido_id})">
+                  💬 Ver Chat y Fotos (${a.cantidad_mensajes_chat || 0} msj / ${a.cantidad_fotos_chat || 0} fotos)
+                </button>
+                ${a.estado === 'pendiente' ? `
+                  <button class="btn btn-verde" onclick="resolverApelacion(${a.id}, 'aprobar', ${Number(a.monto_viaje_usd || 0)}, ${a.conductor_id ? 'true' : 'false'})">
+                    ✓ SÍ — Aprobar Devolución (Descuenta 100% al Chofer)
+                  </button>
+                  <button class="btn btn-rojo" onclick="resolverApelacion(${a.id}, 'rechazar', ${Number(a.monto_viaje_usd || 0)}, false)">
+                    ✕ NO — Rechazar (Llegó / No Procede)
+                  </button>
+                ` : ''}
+                ${a.estado === 'aprobada_por_pagar' ? `
+                  <button class="btn btn-teal" onclick="marcarReembolsoPagado(${a.id})">
+                    💸 Marcar Pago Móvil Enviado (Ref.)
+                  </button>
+                ` : ''}
+                ${a.conductor_id && !a.conductor_suspendido ? `
+                  <button class="btn btn-gris" onclick="suspenderCuentaUsuario(${a.conductor_id}, 'conductor')">🚫 Suspender Chofer</button>
+                ` : ''}
+                ${!a.cliente_suspendido ? `
+                  <button class="btn btn-gris" onclick="suspenderCuentaUsuario(${a.cliente_id}, 'cliente')">🚫 Suspender Cliente</button>
+                ` : ''}
+              </div>
+            </div>
+          `;
+        }).join('');
+      } catch (e) {
+        cont.innerHTML = '<p class="empty-msg">Error cargando apelaciones.</p>';
+      }
+    }
+
+    async function resolverApelacion(apelacionId, decision, montoUsd, tieneConductor) {
+      let nota = '';
+      if (decision === 'aprobar') {
+        const msgConfirm = tieneConductor
+          ? `¿Confirmas APROBAR devolución de $${montoUsd.toFixed(2)} al cliente?\n\nSe descontará el 100% (-$${montoUsd.toFixed(2)}) de la acumulación del chofer.`
+          : `¿Confirmas APROBAR devolución de $${montoUsd.toFixed(2)} al cliente? (Este viaje no tenía conductor asignado).`;
+        if (!confirm(msgConfirm)) return;
+        nota = prompt('Nota para el cliente y el conductor (opcional):', 'Devolución aprobada: el viaje no llegó a su destino.') ?? '';
+      } else {
+        nota = prompt('Motivo del rechazo (ej: El viaje llegó correctamente a su destino):', 'El viaje llegó a su destino; no procede devolución.');
+        if (nota === null) return;
+      }
+
+      const res = await fetch(`/api/admin/apelaciones/${apelacionId}/resolver`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          decision: decision,
+          nota_admin: nota.trim(),
+          descontar_conductor: true
+        })
+      });
+      const data = await res.json();
+      alert(data.mensaje || 'Apelación actualizada.');
+      cargarApelaciones(filtroApelacionesActual);
+      cargarConductores(filtroConductoresActual);
+    }
+
+    async function marcarReembolsoPagado(apelacionId) {
+      const ref = prompt('Ingresa el número de referencia del Pago Móvil enviado al cliente:', '');
+      if (ref === null) return;
+      const res = await fetch(`/api/admin/apelaciones/${apelacionId}/marcar_pagado`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ referencia_reembolso: ref.trim() })
+      });
+      const data = await res.json();
+      alert(data.mensaje || 'Reembolso marcado como pagado.');
+      cargarApelaciones(filtroApelacionesActual);
+    }
+
+    // --- BLOQUEOS Y SUSPENSIONES DE CUENTA ---
+    async function cargarBloqueos(activo = 'true') {
+      filtroBloqueosActual = activo;
+      const cont = document.getElementById('lista-bloqueos');
+      cont.innerHTML = '<p class="empty-msg">Consultando bloqueos mutuos...</p>';
+      try {
+        const url = activo ? `/api/admin/bloqueos?activo=${encodeURIComponent(activo)}` : '/api/admin/bloqueos';
+        const res = await fetch(url);
+        const lista = await res.json();
+
+        if (!Array.isArray(lista) || lista.length === 0) {
+          cont.innerHTML = '<p class="empty-msg">No hay reportes de bloqueos en este filtro.</p>';
+          return;
+        }
+
+        cont.innerHTML = lista.map(b => `
+          <div class="trip-item" style="margin-bottom:12px;">
+            <div class="trip-top">
+              <strong>
+                ${escapeHtml(b.bloqueador_nombre)} (${escapeHtml((b.rol_bloqueador || '').toUpperCase())})
+                🚫 bloqueó a → ${escapeHtml(b.bloqueado_nombre)} (ID #${b.bloqueado_id})
+              </strong>
+              <div style="display:flex; gap:6px; align-items:center;">
+                ${b.bloqueado_suspendido ? '<span class="badge badge-suspended">CUENTA SUSPENDIDA</span>' : ''}
+                <span class="badge ${b.activo ? 'badge-suspended' : 'badge-approved'}">${b.activo ? 'BLOQUEO ACTIVO' : 'DESBLOQUEADO'}</span>
+              </div>
+            </div>
+            <p style="font-size:12px; color:#475569; margin-bottom:6px;">
+              <strong>Reportado:</strong> ${escapeHtml(b.bloqueado_nombre)} (${escapeHtml(b.bloqueado_email)})
+              ${b.pedido_id ? `• <strong>Viaje #${b.pedido_id}</strong>` : ''}
+              • Fecha: ${escapeHtml(b.fecha_ve)}
+            </p>
+            <div class="review-box" style="border-left-color: var(--rojo); background:#FFF5F5;">
+              <strong>Motivo del bloqueo:</strong> "${escapeHtml(b.motivo)}"
+            </div>
+            <div style="display:flex; gap:8px; margin-top:10px; flex-wrap:wrap;">
+              ${b.pedido_id ? `<button class="btn btn-azul" onclick="verChatPedidoAdmin(${b.pedido_id})">💬 Auditar Chat y Fotos del Viaje #${b.pedido_id}</button>` : ''}
+              ${!b.bloqueado_suspendido
+                ? `<button class="btn btn-rojo" onclick="suspenderCuentaUsuario(${b.bloqueado_id}, 'usuario')">🚫 Suspender Cuenta de ${escapeHtml(b.bloqueado_nombre)}</button>`
+                : `<button class="btn btn-verde" onclick="reactivarCuentaUsuario(${b.bloqueado_id})">✓ Reactivar Cuenta de ${escapeHtml(b.bloqueado_nombre)}</button>`
+              }
+              ${b.bloqueado_conductor_id && b.bloqueado_conductor_estado !== 'suspended'
+                ? `<button class="btn btn-naranja" onclick="suspenderConductor(${b.bloqueado_conductor_id})">🏍️ Suspender Solo Rol Conductor</button>`
+                : ''
+              }
+            </div>
+          </div>
+        `).join('');
+      } catch (e) {
+        cont.innerHTML = '<p class="empty-msg">Error cargando bloqueos.</p>';
+      }
+    }
+
+    async function suspenderCuentaUsuario(userId, etiqueta) {
+      const motivo = prompt(`Motivo para suspender la cuenta completa (#${userId}):`, 'Reporte de conducta / incumplimiento de normas Jaydi.');
+      if (motivo === null) return;
+      const res = await fetch(`/api/admin/usuario/${userId}/suspender`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ motivo: motivo.trim() })
+      });
+      const data = await res.json();
+      alert(data.mensaje || 'Cuenta suspendida');
+      cargarTodo();
+    }
+
+    async function reactivarCuentaUsuario(userId) {
+      if (!confirm(`¿Reactivar la cuenta del usuario #${userId}?`)) return;
+      const res = await fetch(`/api/admin/usuario/${userId}/reactivar`, { method: 'POST' });
+      const data = await res.json();
+      alert(data.mensaje || 'Cuenta reactivada');
+      cargarTodo();
+    }
+
+    async function cargarUsuariosAdmin(suspendidos = 'true') {
+      filtroUsuariosSuspendidosActual = suspendidos;
+      const cont = document.getElementById('lista-usuarios-admin');
+      if (!cont) return;
+      cont.innerHTML = '<p class="empty-msg">Consultando usuarios...</p>';
+      try {
+        const qInput = document.getElementById('buscar-usuario-admin');
+        const q = qInput ? qInput.value.trim() : '';
+        const params = new URLSearchParams();
+        if (suspendidos) params.set('suspendidos', suspendidos);
+        if (q) params.set('q', q);
+        const url = `/api/admin/usuarios${params.toString() ? '?' + params.toString() : ''}`;
+        const res = await fetch(url);
+        const lista = await res.json();
+
+        if (!Array.isArray(lista) || lista.length === 0) {
+          cont.innerHTML = '<p class="empty-msg">No hay usuarios en este filtro.</p>';
+          return;
+        }
+
+        cont.innerHTML = lista.map(u => {
+          const pm = u.pago_movil_cliente || {};
+          return `
+            <div class="trip-item" style="margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+              <div>
+                <strong>${escapeHtml(u.nombre)} (ID #${u.id})</strong>
+                <span class="badge ${u.cuenta_suspendida ? 'badge-suspended' : 'badge-approved'}" style="margin-left:6px;">
+                  ${u.cuenta_suspendida ? 'SUSPENDIDA' : 'ACTIVA'} • ${escapeHtml(u.rol)}
+                </span>
+                <p style="font-size:12px; color:#475569; margin-top:4px;">
+                  ${escapeHtml(u.email)} ${u.telefono ? `• Tel: ${escapeHtml(u.telefono)}` : ''}
+                  ${u.rol === 'conductor' ? `• Saldo: <strong>$${Number(u.saldo_contable_usd || 0).toFixed(2)}</strong>` : ''}
+                </p>
+                ${pm.completo ? `<p style="font-size:11.5px; color:#0F766E; margin-top:2px;"><strong>Pago Móvil Cliente:</strong> ${escapeHtml(pm.banco)} | CI: ${escapeHtml(pm.cedula)} | Tel: ${escapeHtml(pm.telefono)}</p>` : ''}
+                ${u.cuenta_suspendida && u.motivo_suspension ? `<p style="font-size:11.5px; color:var(--rojo); margin-top:2px;"><strong>Motivo suspensión:</strong> ${escapeHtml(u.motivo_suspension)}</p>` : ''}
+              </div>
+              <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                ${u.cuenta_suspendida
+                  ? `<button class="btn btn-verde" onclick="reactivarCuentaUsuario(${u.id})">✓ Reactivar Cuenta</button>`
+                  : `<button class="btn btn-rojo" onclick="suspenderCuentaUsuario(${u.id}, '${escapeHtml(u.rol)}')">🚫 Suspender Cuenta</button>`
+                }
+              </div>
+            </div>
+          `;
+        }).join('');
+      } catch (e) {
+        cont.innerHTML = '<p class="empty-msg">Error cargando usuarios.</p>';
+      }
+    }
+
     function cargarTodo() {
       cargarConductores(filtroConductoresActual);
+      cargarApelaciones(filtroApelacionesActual);
+      cargarBloqueos(filtroBloqueosActual);
+      cargarUsuariosAdmin(filtroUsuariosSuspendidosActual);
       cargarRetiros(filtroRetirosActual);
       cargarPagosPendientes();
     }

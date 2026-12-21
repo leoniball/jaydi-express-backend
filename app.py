@@ -413,6 +413,10 @@ def _notificar_conductores_nueva_carrera(pedido, tipo_vehiculo, distancia_km, or
         for u in conductores_usuarios:
             if u.id == pedido.id_usuario:
                 continue
+            if getattr(u, 'cuenta_suspendida', False):
+                continue
+            if _usuarios_bloqueados_mutuamente(pedido.id_usuario, u.id):
+                continue
             # Bloqueo: no molestar ni ofrecer carreras a conductores que ya tienen una carrera en curso
             if _obtener_carrera_activa_conductor(u.id) is not None:
                 continue
@@ -726,6 +730,11 @@ class Usuario(db.Model):
     ultima_conexion = db.Column(db.DateTime, default=datetime.utcnow)
     fcm_token = db.Column(db.String(500), nullable=True)
     fcm_plataforma = db.Column(db.String(20), nullable=True)
+    cuenta_suspendida = db.Column(db.Boolean, default=False)
+    motivo_suspension = db.Column(db.Text, nullable=True)
+    banco_pago_cliente = db.Column(db.String(100), nullable=True)
+    cedula_pago_cliente = db.Column(db.String(50), nullable=True)
+    telefono_pago_cliente = db.Column(db.String(50), nullable=True)
     perfil_conductor = db.relationship('Conductor', backref='usuario_relacion', uselist=False, lazy=True)
 
 
@@ -822,7 +831,55 @@ class Mensaje(db.Model):
     pedido_id = db.Column(db.Integer, db.ForeignKey('pedidos.id'), nullable=False)
     remitente_tipo = db.Column(db.String(20), nullable=False)
     texto = db.Column(db.Text, nullable=False)
+    tipo_mensaje = db.Column(db.String(20), default='texto')
+    imagen_key = db.Column(db.String(255), nullable=True)
     fecha = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class BloqueoUsuario(db.Model):
+    __tablename__ = 'bloqueos_usuario'
+    id = db.Column(db.Integer, primary_key=True)
+    bloqueador_id = db.Column(db.Integer, db.ForeignKey('usuario.id'), nullable=False, index=True)
+    bloqueado_id = db.Column(db.Integer, db.ForeignKey('usuario.id'), nullable=False, index=True)
+    rol_bloqueador = db.Column(db.String(20), default='cliente')
+    pedido_id = db.Column(db.Integer, db.ForeignKey('pedidos.id'), nullable=True)
+    motivo = db.Column(db.Text, nullable=False)
+    activo = db.Column(db.Boolean, default=True, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    desbloqueado_at = db.Column(db.DateTime, nullable=True)
+
+
+class Apelacion(db.Model):
+    __tablename__ = 'apelaciones'
+    id = db.Column(db.Integer, primary_key=True)
+    pedido_id = db.Column(db.Integer, db.ForeignKey('pedidos.id'), nullable=False, index=True)
+    cliente_id = db.Column(db.Integer, db.ForeignKey('usuario.id'), nullable=False, index=True)
+    conductor_id = db.Column(db.Integer, db.ForeignKey('usuario.id'), nullable=True, index=True)
+    iniciado_por_id = db.Column(db.Integer, db.ForeignKey('usuario.id'), nullable=False)
+    rol_iniciador = db.Column(db.String(20), nullable=False)  # 'cliente' | 'conductor'
+    tipo_evento = db.Column(db.String(40), nullable=False)    # 'cancelacion_conductor' | 'cancelacion_cliente' | 'reclamo_post_viaje'
+    motivo = db.Column(db.Text, nullable=False)
+    estrellas_otorgadas = db.Column(db.Integer, nullable=True)
+    estado_pedido_al_apelar = db.Column(db.String(40), default='')
+    ultima_lat = db.Column(db.Float, nullable=True)
+    ultima_lng = db.Column(db.Float, nullable=True)
+    destino_lat = db.Column(db.Float, nullable=True)
+    destino_lng = db.Column(db.Float, nullable=True)
+    distancia_al_destino_m = db.Column(db.Float, nullable=True)
+    monto_viaje_usd = db.Column(db.Float, default=0.0)
+    monto_reembolso_usd = db.Column(db.Float, default=0.0)
+    monto_descontado_conductor_usd = db.Column(db.Float, default=0.0)
+    tasa_bcv = db.Column(db.Float, default=0.0)
+    monto_reembolso_ves = db.Column(db.Float, default=0.0)
+    banco_reembolso = db.Column(db.String(100), nullable=True)
+    cedula_reembolso = db.Column(db.String(50), nullable=True)
+    telefono_reembolso = db.Column(db.String(50), nullable=True)
+    estado = db.Column(db.String(30), default='pendiente', index=True)  # pendiente | aprobada_por_pagar | reembolso_pagado | rechazada
+    referencia_reembolso = db.Column(db.String(100), nullable=True)
+    nota_admin = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+    resuelto_at = db.Column(db.DateTime, nullable=True)
+    pagado_at = db.Column(db.DateTime, nullable=True)
 
 
 class DocumentoRepartidor(db.Model):
@@ -961,6 +1018,13 @@ def sincronizar_columnas_bd():
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS ultima_conexion TIMESTAMP;",
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS fcm_token VARCHAR(500);",
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS fcm_plataforma VARCHAR(20);",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS cuenta_suspendida BOOLEAN DEFAULT FALSE;",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS motivo_suspension TEXT;",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS banco_pago_cliente VARCHAR(100);",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS cedula_pago_cliente VARCHAR(50);",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS telefono_pago_cliente VARCHAR(50);",
+        "ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS tipo_mensaje VARCHAR(20) DEFAULT 'texto';",
+        "ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS imagen_key VARCHAR(255);",
         "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS latitud_actual FLOAT;",
         "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS longitud_actual FLOAT;",
         "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS latitud_destino FLOAT;",
@@ -1075,7 +1139,8 @@ def _obtener_snapshot_conductor(conductor_user_id):
     }
 
 
-def _recalcular_saldo_conductor(conductor_user_id):
+def _calcular_saldo_contable_conductor(conductor_user_id):
+    """Suma contable exacta (permite negativo si un descuento por apelación supera el saldo actual)."""
     total = db.session.query(
         func.coalesce(func.sum(WalletTransaccion.monto_neto_usd), 0.0)
     ).filter(
@@ -1084,12 +1149,162 @@ def _recalcular_saldo_conductor(conductor_user_id):
         WalletTransaccion.afecta_saldo.is_(True),
         WalletTransaccion.estado.in_(['confirmado', 'pendiente', 'pagado'])
     ).scalar()
-    saldo_limpio = round(max(0.0, float(total or 0.0)), 2)
+    return round(float(total or 0.0), 2)
+
+
+def _recalcular_saldo_conductor(conductor_user_id):
+    saldo_contable = _calcular_saldo_contable_conductor(conductor_user_id)
+    saldo_disponible = round(max(0.0, saldo_contable), 2)
 
     u = _get_by_id(Usuario, conductor_user_id)
     if u:
-        u.saldo = saldo_limpio
-    return saldo_limpio
+        u.saldo = saldo_contable
+    return saldo_disponible
+
+
+def _usuarios_bloqueados_mutuamente(uid1, uid2):
+    if not uid1 or not uid2:
+        return False
+    try:
+        a, b = int(uid1), int(uid2)
+        if a == b:
+            return False
+        existe = BloqueoUsuario.query.filter(
+            BloqueoUsuario.activo.is_(True),
+            or_(
+                db.and_(BloqueoUsuario.bloqueador_id == a, BloqueoUsuario.bloqueado_id == b),
+                db.and_(BloqueoUsuario.bloqueador_id == b, BloqueoUsuario.bloqueado_id == a),
+            )
+        ).first()
+        return existe is not None
+    except Exception:
+        return False
+
+
+def _serializar_mensaje_chat(m, formato_flutter=True):
+    tipo = str(getattr(m, 'tipo_mensaje', 'texto') or 'texto').strip().lower()
+    imagen_key = getattr(m, 'imagen_key', None)
+    imagen_url = get_presigned_url(imagen_key, expiration=3600) if (tipo == 'imagen' and imagen_key) else ''
+    texto_limpio = str(m.texto or '').strip()
+
+    if tipo == 'imagen' and imagen_url and formato_flutter:
+        caption = '' if texto_limpio.lower() in ('foto de referencia', '📷 foto de referencia') else texto_limpio
+        texto_out = f"[FOTO_JAYDI]|{imagen_url}|{caption}"
+    else:
+        texto_out = texto_limpio
+
+    return {
+        'id': m.id,
+        'pedido_id': m.pedido_id,
+        'remitente_tipo': m.remitente_tipo,
+        'remitente': m.remitente_tipo,
+        'tipo_mensaje': tipo,
+        'imagen_url': imagen_url,
+        'texto': texto_out,
+        'texto_limpio': texto_limpio,
+        'fecha': m.fecha.strftime('%Y-%m-%d %H:%M:%S') if m.fecha else '',
+        'hora': utc_a_venezuela_str(m.fecha, '%H:%M:%S') if m.fecha else '',
+    }
+
+
+def _guardar_pago_movil_cliente(usuario, banco, cedula, telefono):
+    if not usuario:
+        return
+    b = str(banco or '').strip()
+    c = str(cedula or '').strip()
+    t = str(telefono or '').strip()
+    if b and c and t:
+        usuario.banco_pago_cliente = b[:100]
+        usuario.cedula_pago_cliente = c[:50]
+        usuario.telefono_pago_cliente = t[:50]
+        # Actualizar apelaciones abiertas del cliente que aún no tenían Pago Móvil
+        Apelacion.query.filter(
+            Apelacion.cliente_id == usuario.id,
+            Apelacion.estado.in_(['pendiente', 'aprobada_por_pagar'])
+        ).update({
+            'banco_reembolso': usuario.banco_pago_cliente,
+            'cedula_reembolso': usuario.cedula_pago_cliente,
+            'telefono_reembolso': usuario.telefono_pago_cliente,
+        }, synchronize_session=False)
+
+
+def _crear_apelacion_desde_pedido(
+    pedido,
+    iniciado_por_id,
+    rol_iniciador,
+    tipo_evento,
+    motivo,
+    estrellas=None,
+    conductor_id_override=None,
+    banco_pago='',
+    cedula_pago='',
+    telefono_pago='',
+    guardar_pago_movil=True,
+):
+    cliente = _get_by_id(Usuario, pedido.id_usuario)
+    if cliente and guardar_pago_movil and banco_pago and cedula_pago and telefono_pago:
+        _guardar_pago_movil_cliente(cliente, banco_pago, cedula_pago, telefono_pago)
+
+    banco_final = str(banco_pago or (cliente.banco_pago_cliente if cliente else '') or '').strip()
+    cedula_final = str(cedula_pago or (cliente.cedula_pago_cliente if cliente else '') or '').strip()
+    telefono_final = str(telefono_pago or (cliente.telefono_pago_cliente if cliente else '') or '').strip()
+
+    conductor_id_final = conductor_id_override if conductor_id_override is not None else pedido.repartidor_id
+
+    ultima_lat = pedido.latitud_actual
+    ultima_lng = pedido.longitud_actual
+    dest_lat = pedido.latitud_destino
+    dest_lng = pedido.longitud_destino
+    distancia_m = None
+    try:
+        if None not in (ultima_lat, ultima_lng, dest_lat, dest_lng):
+            distancia_m = round(_distancia_metros_haversine(ultima_lat, ultima_lng, dest_lat, dest_lng), 1)
+    except Exception:
+        distancia_m = None
+
+    monto_viaje = round(float(pedido.total or 0.0), 2)
+    meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
+    tasa = float(pedido.tasa_bcv_cierre or meta.get('tasa_bcv') or 0.0)
+    if tasa <= 0:
+        tasa, _ = obtener_tasa_bcv_actual()
+    tasa = round(float(tasa or 0.0), 4)
+    monto_ves = round(monto_viaje * tasa, 2) if tasa > 0 else round(float(meta.get('monto_ves') or 0.0), 2)
+
+    estrellas_clean = None
+    if estrellas is not None:
+        try:
+            estrellas_clean = max(1, min(5, int(estrellas)))
+        except (ValueError, TypeError):
+            estrellas_clean = None
+
+    nueva_ap = Apelacion(
+        pedido_id=pedido.id,
+        cliente_id=pedido.id_usuario,
+        conductor_id=conductor_id_final,
+        iniciado_por_id=int(iniciado_por_id),
+        rol_iniciador=str(rol_iniciador).strip().lower(),
+        tipo_evento=tipo_evento,
+        motivo=str(motivo or 'Sin especificar').strip(),
+        estrellas_otorgadas=estrellas_clean,
+        estado_pedido_al_apelar=str(pedido.estado or ''),
+        ultima_lat=ultima_lat,
+        ultima_lng=ultima_lng,
+        destino_lat=dest_lat,
+        destino_lng=dest_lng,
+        distancia_al_destino_m=distancia_m,
+        monto_viaje_usd=monto_viaje,
+        monto_reembolso_usd=0.0,
+        monto_descontado_conductor_usd=0.0,
+        tasa_bcv=tasa,
+        monto_reembolso_ves=monto_ves,
+        banco_reembolso=banco_final or None,
+        cedula_reembolso=cedula_final or None,
+        telefono_reembolso=telefono_final or None,
+        estado='pendiente',
+        created_at=datetime.utcnow(),
+    )
+    db.session.add(nueva_ap)
+    return nueva_ap
 
 
 def _registrar_asientos_de_viaje_entregado(pedido, tasa_override=0.0):
@@ -1624,6 +1839,12 @@ def guardar_fcm_token_usuario():
         usuario = _get_by_id(Usuario, raw_uid)
         if not usuario:
             return jsonify({"status": "error", "mensaje": "Usuario no encontrado"}), 404
+        if getattr(usuario, 'cuenta_suspendida', False):
+            return jsonify({
+                "status": "error",
+                "codigo": "CUENTA_SUSPENDIDA",
+                "mensaje": f"Tu cuenta está suspendida: {usuario.motivo_suspension or 'Contacta a soporte Jaydi.'}"
+            }), 403
 
         token = str(datos.get('fcm_token') or '').strip()
         plataforma = str(datos.get('plataforma') or 'android').strip().lower()
@@ -1762,11 +1983,15 @@ def obtener_wallet_conductor(user_id):
         )
         inicio_semana_utc = inicio_semana_ve + timedelta(hours=4)
 
+        saldo_contable = _calcular_saldo_contable_conductor(user_id)
+        deuda_apelaciones = round(abs(saldo_contable), 2) if saldo_contable < 0 else 0.0
+
         total_ganado_historico = 0.0
         total_ganado_semana = 0.0
         total_propinas = 0.0
         total_comisiones = 0.0
         total_efectivo_cobrado = 0.0
+        total_descuentos_apelacion = 0.0
 
         for tx in transacciones:
             if tx.tipo == 'carrera_digital':
@@ -1781,6 +2006,8 @@ def obtener_wallet_conductor(user_id):
                     total_ganado_semana += float(tx.monto_neto_usd or 0.0)
             elif tx.tipo == 'carrera_efectivo':
                 total_efectivo_cobrado += float(tx.monto_bruto_usd or 0.0)
+            elif tx.tipo == 'descuento_apelacion':
+                total_descuentos_apelacion += abs(float(tx.monto_neto_usd or 0.0))
 
         retiros = SolicitudRetiro.query.filter_by(
             conductor_user_id=user_id
@@ -1803,6 +2030,9 @@ def obtener_wallet_conductor(user_id):
         elif retiro_pendiente is not None:
             puede_retirar = False
             motivo_bloqueo = f"Ya tienes una solicitud de retiro pendiente por ${retiro_pendiente.monto_usd:.2f}."
+        elif deuda_apelaciones > 0:
+            puede_retirar = False
+            motivo_bloqueo = f"Tienes un descuento pendiente por apelación de -${deuda_apelaciones:.2f} USD que se descontará de tus próximas carreras."
         elif saldo_disponible < MONTO_MINIMO_RETIRO_USD:
             puede_retirar = False
             motivo_bloqueo = f"Saldo insuficiente. El mínimo de retiro es ${MONTO_MINIMO_RETIRO_USD:.2f} USD."
@@ -1821,6 +2051,9 @@ def obtener_wallet_conductor(user_id):
             "fuente_bcv": fuente_bcv,
             "fecha_tasa_bcv": ahora_ve.strftime("%d/%m/%Y"),
             "saldo_disponible_usd": saldo_disponible,
+            "saldo_contable_usd": saldo_contable,
+            "deuda_apelaciones_usd": deuda_apelaciones,
+            "total_descuentos_apelacion_usd": round(total_descuentos_apelacion, 2),
             "saldo_disponible_ves": round(saldo_disponible * tasa_bcv, 2) if tasa_bcv > 0 else 0.0,
             "saldo_pendiente_retiro_usd": saldo_pendiente_retiro,
             "total_ganado_historico_usd": round(total_ganado_historico, 2),
@@ -1871,6 +2104,13 @@ def solicitar_retiro_conductor():
         usuario = _get_by_id(Usuario, user_id)
         if not usuario:
             return jsonify({"status": "error", "exito": False, "mensaje": "Conductor no encontrado"}), 404
+        if getattr(usuario, 'cuenta_suspendida', False):
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "codigo": "CUENTA_SUSPENDIDA",
+                "mensaje": f"Tu cuenta está suspendida: {usuario.motivo_suspension or 'Contacta a soporte Jaydi.'}"
+            }), 403
 
         ventana = obtener_estado_ventana_retiro()
         if not ventana["en_ventana_retiro"]:
@@ -2560,7 +2800,9 @@ def obtener_todos_conductores():
                 "tipo_casco": c.tipo_casco or "No aplica",
                 "cascos_buen_estado": bool(c.cascos_buen_estado),
                 "viajes_completados": u.viajes_completados if u else 0,
-                "saldo_wallet_usd": round(float(u.saldo or 0.0), 2) if u else 0.0,
+                "saldo_wallet_usd": _calcular_saldo_contable_conductor(c.user_id) if u else 0.0,
+                "cuenta_suspendida": bool(getattr(u, 'cuenta_suspendida', False)) if u else False,
+                "motivo_suspension": (u.motivo_suspension or "") if u else "",
                 "banco_pago": c.banco_pago or "No registrado",
                 "cedula_pago": c.cedula_pago or "No registrado",
                 "telefono_pago": c.telefono_pago or "No registrado",
@@ -2756,11 +2998,7 @@ def obtener_chats_conductor(user_id):
                 "resena_conductor": p.resena_conductor or "",
                 "calificacion_cliente": p.calificacion_cliente,
                 "resena_cliente": p.resena_cliente or "",
-                "mensajes": [{
-                    "remitente": m.remitente_tipo,
-                    "texto": m.texto,
-                    "hora": m.fecha.strftime('%H:%M:%S')
-                } for m in mensajes]
+                "mensajes": [_serializar_mensaje_chat(m, formato_flutter=False) for m in mensajes]
             })
 
         return jsonify(historial_completo), 200
@@ -2870,6 +3108,17 @@ def login():
         usuario = Usuario.query.filter_by(email=email).first()
 
         if usuario and check_password_hash(usuario.password, datos.get('password', '')):
+            if getattr(usuario, 'cuenta_suspendida', False):
+                motivo_susp = (usuario.motivo_suspension or 'Tu cuenta fue suspendida por el equipo de administración de Jaydi.').strip()
+                return jsonify({
+                    "status": "suspended",
+                    "codigo": "CUENTA_SUSPENDIDA",
+                    "suspendido": True,
+                    "motivo": motivo_susp,
+                    "mensaje": f"Cuenta suspendida: {motivo_susp}",
+                    "error": "CUENTA_SUSPENDIDA"
+                }), 403
+
             usuario.ultima_conexion = datetime.utcnow()
             db.session.commit()
 
@@ -2928,6 +3177,16 @@ def _eliminar_cuenta_usuario(user_id):
 
         WalletTransaccion.query.filter_by(user_id=user_id).delete(synchronize_session=False)
         SolicitudRetiro.query.filter_by(conductor_user_id=user_id).delete(synchronize_session=False)
+        BloqueoUsuario.query.filter(
+            or_(BloqueoUsuario.bloqueador_id == user_id, BloqueoUsuario.bloqueado_id == user_id)
+        ).delete(synchronize_session=False)
+        Apelacion.query.filter(
+            or_(
+                Apelacion.cliente_id == user_id,
+                Apelacion.conductor_id == user_id,
+                Apelacion.iniciado_por_id == user_id,
+            )
+        ).delete(synchronize_session=False)
 
         conductor = Conductor.query.filter_by(user_id=user_id).first()
         if conductor:
@@ -3043,7 +3302,12 @@ def gestionar_perfil(user_id):
                 "latitud": usuario.latitud or 10.3445,
                 "longitud": usuario.longitud or -67.0432,
                 "status": "aprobado" if usuario.verificado else "pendiente",
-                "es_verificado": usuario.verificado
+                "es_verificado": usuario.verificado,
+                "cuenta_suspendida": bool(getattr(usuario, 'cuenta_suspendida', False)),
+                "motivo_suspension": usuario.motivo_suspension or "",
+                "banco_pago_cliente": usuario.banco_pago_cliente or "",
+                "cedula_pago_cliente": usuario.cedula_pago_cliente or "",
+                "telefono_pago_cliente": usuario.telefono_pago_cliente or ""
             }), 200
 
         if request.method == 'PUT':
@@ -3263,6 +3527,12 @@ def solicitar_viaje_o_envio():
         usuario = _get_by_id(Usuario, raw_uid)
         if not usuario:
             return jsonify({"status": "error", "mensaje": "Usuario no encontrado"}), 404
+        if getattr(usuario, 'cuenta_suspendida', False):
+            return jsonify({
+                "status": "error",
+                "codigo": "CUENTA_SUSPENDIDA",
+                "mensaje": f"Tu cuenta está suspendida: {usuario.motivo_suspension or 'Contacta a soporte Jaydi.'}"
+            }), 403
 
         tipo_servicio = str(datos.get('tipo_servicio', 'Viajes')).strip()
         tipo_vehiculo = _normalizar_tipo_vehiculo(
@@ -3472,26 +3742,59 @@ def cancelar_viaje():
         datos = request.get_json() or {}
         pedido_id = datos.get('pedido_id')
         rol = str(datos.get('rol') or '').strip().lower()
-        razon = str(datos.get('razon') or 'Sin especificar').strip()
+        razon = str(datos.get('razon') or '').strip()
+        calificacion_cliente = datos.get('calificacion_cliente')
+        banco_pago = str(datos.get('banco_pago') or '').strip()
+        cedula_pago = str(datos.get('cedula_pago') or '').strip()
+        telefono_pago = str(datos.get('telefono_pago') or '').strip()
+        guardar_pago_movil = datos.get('guardar_pago_movil', True)
+
+        if not razon or len(razon) < 3:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "Debes explicar el motivo de la cancelación para enviarlo a revisión/apelación."
+            }), 400
 
         pedido = _get_by_id(Pedido, pedido_id)
         if not pedido:
-            return jsonify({"status": "error", "mensaje": "Viaje no encontrado"}), 404
+            return jsonify({"status": "error", "exito": False, "mensaje": "Viaje no encontrado"}), 404
 
         repartidor_previo_id = pedido.repartidor_id
 
         if rol == 'cliente':
             pedido.estado = 'cancelado'
             pedido.razon_cancelacion = f"Cliente: {razon}"
+            iniciado_por_id = pedido.id_usuario
+            tipo_evento = 'cancelacion_cliente'
         elif rol == 'conductor':
             meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
             es_agendado = (pedido.estado == 'agendado') or bool(meta.get("fecha_programada"))
             pedido.estado = 'agendado' if es_agendado else 'pendiente'
             pedido.repartidor_id = None
             pedido.razon_cancelacion = f"Conductor canceló: {razon}"
+            iniciado_por_id = repartidor_previo_id or pedido.id_usuario
+            tipo_evento = 'cancelacion_conductor'
         else:
             pedido.estado = 'cancelado'
             pedido.razon_cancelacion = razon
+            iniciado_por_id = pedido.id_usuario
+            tipo_evento = 'cancelacion_cliente'
+
+        # Registrar automáticamente en Apelaciones / Soporte Técnico
+        apelacion = _crear_apelacion_desde_pedido(
+            pedido=pedido,
+            iniciado_por_id=iniciado_por_id,
+            rol_iniciador=rol if rol in ('cliente', 'conductor') else 'cliente',
+            tipo_evento=tipo_evento,
+            motivo=razon,
+            estrellas=calificacion_cliente if rol == 'conductor' else None,
+            conductor_id_override=repartidor_previo_id,
+            banco_pago=banco_pago,
+            cedula_pago=cedula_pago,
+            telefono_pago=telefono_pago,
+            guardar_pago_movil=bool(guardar_pago_movil),
+        )
 
         db.session.commit()
 
@@ -3501,7 +3804,8 @@ def cancelar_viaje():
             'razon': razon,
             'repartidor_id': repartidor_previo_id,
             'cliente_id': pedido.id_usuario,
-            'estado': pedido.estado
+            'estado': pedido.estado,
+            'apelacion_id': apelacion.id,
         })
 
         # Notificar a la contraparte por FCM para que sepa de inmediato que la carrera se liberó/canceló
@@ -3511,22 +3815,27 @@ def cancelar_viaje():
                 _enviar_push_a_usuario(
                     cond_u,
                     titulo="⚠️ Carrera cancelada por el cliente",
-                    cuerpo=f"El viaje #{pedido.id} fue cancelado ({razon}). Ya puedes aceptar nuevas carreras.",
+                    cuerpo=f"El viaje #{pedido.id} fue cancelado ({razon}). Caso enviado a revisión de soporte.",
                     tipo="viaje_cancelado",
-                    data_extra={'pedido_id': pedido.id},
+                    data_extra={'pedido_id': pedido.id, 'apelacion_id': apelacion.id},
                 )
         elif rol == 'conductor':
             cli_u = _get_by_id(Usuario, pedido.id_usuario)
             if cli_u:
                 _enviar_push_a_usuario(
                     cli_u,
-                    titulo="🔄 Buscando otro conductor",
-                    cuerpo=f"Tu viaje #{pedido.id} volvió al radar disponible ({razon}).",
+                    titulo="🔄 Conductor canceló • Caso en apelación",
+                    cuerpo=f"Motivo: {razon}. Tu caso #{apelacion.id} fue enviado a soporte para evaluar devolución.",
                     tipo="viaje_cancelado",
-                    data_extra={'pedido_id': pedido.id},
+                    data_extra={'pedido_id': pedido.id, 'apelacion_id': apelacion.id},
                 )
 
-        return jsonify({"status": "success", "mensaje": "Viaje actualizado correctamente"}), 200
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "apelacion_id": apelacion.id,
+            "mensaje": "Cancelación registrada y enviada a revisión de soporte (apelación)."
+        }), 200
     except Exception as e:
         db.session.rollback()
         print("ERROR CANCELANDO VIAJE:\n", traceback.format_exc(), flush=True)
@@ -3851,9 +4160,16 @@ def pedidos_disponibles():
             ).order_by(Pedido.fecha_creacion.desc()).all()
 
         resultado = []
+        if repartidor_id_q:
+            rep_check = _get_by_id(Usuario, repartidor_id_q)
+            if rep_check and getattr(rep_check, 'cuenta_suspendida', False):
+                return jsonify([]), 200
+
         for p in pedidos:
             texto_dir = (p.direccion_entrega or "").lower()
             if "dirección no registrada" in texto_dir or "direccion no registrada" in texto_dir:
+                continue
+            if repartidor_id_q and _usuarios_bloqueados_mutuamente(p.id_usuario, repartidor_id_q):
                 continue
 
             meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
@@ -3918,6 +4234,12 @@ def aceptar_pedido(pedido_id=None):
         repartidor = _get_by_id(Usuario, repartidor_id)
         if not repartidor or not repartidor.verificado:
             return jsonify({"status": "error", "error": "Cuenta de repartidor no verificada o inexistente"}), 403
+        if getattr(repartidor, 'cuenta_suspendida', False):
+            return jsonify({
+                "status": "error",
+                "codigo": "CUENTA_SUSPENDIDA",
+                "mensaje": f"Tu cuenta está suspendida: {repartidor.motivo_suspension or 'Contacta a soporte.'}"
+            }), 403
 
         # BLOQUEO ESTRICTO: impedir aceptar otra carrera si ya hay una en curso
         carrera_activa = _obtener_carrera_activa_conductor(repartidor.id)
@@ -3931,6 +4253,12 @@ def aceptar_pedido(pedido_id=None):
             }), 409
 
         pedido = _get_by_id(Pedido, id_ped)
+        if pedido and _usuarios_bloqueados_mutuamente(pedido.id_usuario, repartidor.id):
+            return jsonify({
+                "status": "error",
+                "codigo": "USUARIO_BLOQUEADO",
+                "mensaje": "No puedes aceptar esta carrera porque existe un bloqueo activo entre ambos usuarios."
+            }), 403
         if pedido and pedido.estado in ['pendiente', 'listo_para_entrega', 'agendado']:
             if pedido.estado == 'agendado' and pedido.repartidor_id is not None:
                 return jsonify({"status": "error", "mensaje": "Este viaje agendado ya fue aceptado por otro conductor"}), 404
@@ -4215,6 +4543,8 @@ def verificar_estatus(user_id):
                 "placa": placa_activa,
                 "tiene_carrera_activa": carrera_activa is not None,
                 "carrera_activa_id": carrera_activa.id if carrera_activa else None,
+                "cuenta_suspendida": bool(getattr(usuario, 'cuenta_suspendida', False)),
+                "motivo_suspension": usuario.motivo_suspension or "",
             }), 200
         return jsonify({"status": "error", "mensaje": "Usuario no encontrado"}), 404
     except Exception as e:
@@ -4245,13 +4575,7 @@ def obtener_mensajes(pedido_id):
             Mensaje.pedido_id.in_(ids_comunes)
         ).order_by(Mensaje.fecha.asc()).all()
 
-        return jsonify([{
-            'id': m.id,
-            'pedido_id': m.pedido_id,
-            'remitente_tipo': m.remitente_tipo,
-            'texto': m.texto,
-            'fecha': m.fecha.strftime('%Y-%m-%d %H:%M:%S')
-        } for m in mensajes]), 200
+        return jsonify([_serializar_mensaje_chat(m, formato_flutter=True) for m in mensajes]), 200
     except Exception as e:
         print("ERROR EN OBTENER MENSAJES:\n", traceback.format_exc(), flush=True)
         return jsonify({"mensaje": str(e)}), 500
@@ -4294,6 +4618,834 @@ def enviar_mensaje():
         db.session.rollback()
         print("ERROR EN ENVIAR MENSAJE:\n", traceback.format_exc(), flush=True)
         return jsonify({"mensaje": str(e)}), 500
+
+
+@app.route('/api/chat/enviar_foto', methods=['POST'])
+def enviar_foto_chat():
+    """Sube una foto de referencia (cámara o galería) a AWS S3, la guarda en el historial y la emite por Socket.IO + FCM."""
+    try:
+        pedido_id = request.form.get('pedido_id')
+        remitente_tipo = str(request.form.get('remitente_tipo') or '').strip().lower()
+        caption = str(request.form.get('caption') or '').strip()
+
+        if not pedido_id or remitente_tipo not in ('cliente', 'repartidor', 'conductor'):
+            return jsonify({'status': 'error', 'exito': False, 'mensaje': 'Faltan pedido_id o remitente_tipo válido'}), 400
+
+        if remitente_tipo == 'conductor':
+            remitente_tipo = 'repartidor'
+
+        pedido = _get_by_id(Pedido, pedido_id)
+        if not pedido:
+            return jsonify({'status': 'error', 'exito': False, 'mensaje': 'Pedido no encontrado'}), 404
+        if pedido.estado == 'pendiente' or not pedido.repartidor_id:
+            return jsonify({'status': 'error', 'exito': False, 'mensaje': 'El chat se activará cuando un conductor acepte el viaje.'}), 403
+        if pedido.estado in ('entregado', 'cancelado'):
+            return jsonify({'status': 'error', 'exito': False, 'mensaje': 'El viaje ya finalizó. Chat archivado.'}), 403
+
+        foto = request.files.get('foto') or request.files.get('imagen') or request.files.get('file')
+        if not foto or not foto.filename:
+            return jsonify({'status': 'error', 'exito': False, 'mensaje': 'Debes adjuntar una imagen.'}), 400
+
+        s3_key = upload_document_to_s3(foto, foto.filename)
+        if not s3_key:
+            return jsonify({'status': 'error', 'exito': False, 'mensaje': 'Error subiendo la foto a AWS S3.'}), 500
+
+        nuevo_mensaje = Mensaje(
+            pedido_id=pedido.id,
+            remitente_tipo=remitente_tipo,
+            texto=caption if caption else 'Foto de referencia',
+            tipo_mensaje='imagen',
+            imagen_key=s3_key,
+        )
+        db.session.add(nuevo_mensaje)
+        db.session.commit()
+
+        mensaje_flutter = _serializar_mensaje_chat(nuevo_mensaje, formato_flutter=True)
+        socketio.emit('nuevo_mensaje_pedido', mensaje_flutter, room=f"pedido_{pedido.id}")
+
+        texto_push = f"📷 Foto de referencia: {caption}" if caption else "📷 Envió una foto de referencia de su ubicación"
+        _notificar_mensaje_chat_fcm(pedido.id, remitente_tipo, texto_push, nuevo_mensaje.id)
+
+        return jsonify({
+            'status': 'success',
+            'exito': True,
+            'mensaje': mensaje_flutter,
+        }), 201
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR ENVIANDO FOTO EN CHAT:\n", traceback.format_exc(), flush=True)
+        return jsonify({'status': 'error', 'exito': False, 'mensaje': str(e)}), 500
+
+
+@app.route('/api/admin/pedido_chat/<int:pedido_id>', methods=['GET'])
+def admin_ver_chat_pedido(pedido_id):
+    """Permite al panel admin auditar el chat completo (incluyendo fotos de referencia S3) de cualquier pedido."""
+    try:
+        pedido = _get_by_id(Pedido, pedido_id)
+        if not pedido:
+            return jsonify({"status": "error", "mensaje": "Pedido no encontrado"}), 404
+
+        mensajes = Mensaje.query.filter_by(pedido_id=pedido.id).order_by(Mensaje.fecha.asc()).all()
+        cli = _get_by_id(Usuario, pedido.id_usuario)
+        cond = _get_by_id(Usuario, pedido.repartidor_id) if pedido.repartidor_id else None
+
+        return jsonify({
+            "status": "success",
+            "pedido_id": pedido.id,
+            "estado": pedido.estado,
+            "destino": pedido.direccion_entrega,
+            "total_usd": round(float(pedido.total or 0.0), 2),
+            "cliente_nombre": f"{cli.nombre} {cli.apellido or ''}".strip() if cli else "Cliente",
+            "conductor_nombre": f"{cond.nombre} {cond.apellido or ''}".strip() if cond else "Sin asignar",
+            "mensajes": [_serializar_mensaje_chat(m, formato_flutter=False) for m in mensajes],
+        }), 200
+    except Exception as e:
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+# ==============================================================================
+# --- MÓDULO PAGO MÓVIL DEL CLIENTE (REEMBOLSOS), BLOQUEOS Y APELACIONES ---
+# ==============================================================================
+
+@app.route('/api/usuario/pago_movil/<int:user_id>', methods=['GET'])
+def obtener_pago_movil_cliente(user_id):
+    usuario = _get_by_id(Usuario, user_id)
+    if not usuario:
+        return jsonify({"status": "error", "exito": False, "mensaje": "Usuario no encontrado"}), 404
+
+    banco = (usuario.banco_pago_cliente or "").strip()
+    cedula = (usuario.cedula_pago_cliente or "").strip()
+    telefono = (usuario.telefono_pago_cliente or "").strip()
+    return jsonify({
+        "status": "success",
+        "exito": True,
+        "banco": banco,
+        "cedula": cedula,
+        "telefono": telefono,
+        "completo": bool(banco and cedula and telefono),
+    }), 200
+
+
+@app.route('/api/usuario/pago_movil', methods=['POST'])
+def guardar_pago_movil_cliente_endpoint():
+    try:
+        datos = request.get_json() or {}
+        raw_uid = datos.get('user_id')
+        banco = str(datos.get('banco') or '').strip()
+        cedula = str(datos.get('cedula') or '').strip()
+        telefono = str(datos.get('telefono') or '').strip()
+
+        if not raw_uid or not banco or not cedula or not telefono:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "Debes completar Banco, Cédula/RIF y Teléfono de Pago Móvil."
+            }), 400
+
+        usuario = _get_by_id(Usuario, raw_uid)
+        if not usuario:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Usuario no encontrado"}), 404
+
+        _guardar_pago_movil_cliente(usuario, banco, cedula, telefono)
+        db.session.commit()
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "mensaje": "Pago Móvil guardado en tu perfil para futuros reembolsos."
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR GUARDANDO PAGO MOVIL CLIENTE:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+
+@app.route('/api/usuarios/bloquear', methods=['POST'])
+def bloquear_usuario():
+    try:
+        datos = request.get_json() or {}
+        bloqueador_id = datos.get('bloqueador_id')
+        bloqueado_id = datos.get('bloqueado_id')
+        rol_bloqueador = str(datos.get('rol_bloqueador') or 'cliente').strip().lower()
+        motivo = str(datos.get('motivo') or '').strip()
+        pedido_id = datos.get('pedido_id')
+
+        if not bloqueador_id or not bloqueado_id:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Faltan los IDs de usuario"}), 400
+        if int(bloqueador_id) == int(bloqueado_id):
+            return jsonify({"status": "error", "exito": False, "mensaje": "No puedes bloquearte a ti mismo"}), 400
+        if len(motivo) < 3:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Debes escribir el motivo del bloqueo"}), 400
+
+        u1 = _get_by_id(Usuario, bloqueador_id)
+        u2 = _get_by_id(Usuario, bloqueado_id)
+        if not u1 or not u2:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Usuario no encontrado"}), 404
+
+        existente = BloqueoUsuario.query.filter_by(
+            bloqueador_id=int(bloqueador_id),
+            bloqueado_id=int(bloqueado_id),
+            activo=True
+        ).first()
+
+        if existente:
+            existente.motivo = motivo
+            if pedido_id:
+                existente.pedido_id = int(pedido_id)
+            existente.created_at = datetime.utcnow()
+        else:
+            nuevo = BloqueoUsuario(
+                bloqueador_id=int(bloqueador_id),
+                bloqueado_id=int(bloqueado_id),
+                rol_bloqueador='conductor' if rol_bloqueador in ('conductor', 'repartidor') else 'cliente',
+                pedido_id=int(pedido_id) if pedido_id else None,
+                motivo=motivo,
+                activo=True,
+                created_at=datetime.utcnow(),
+            )
+            db.session.add(nuevo)
+
+        db.session.commit()
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "mensaje": f"Usuario {u2.nombre} bloqueado y reportado al panel de administración."
+        }), 201
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR BLOQUEANDO USUARIO:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+
+@app.route('/api/usuarios/desbloquear', methods=['POST'])
+def desbloquear_usuario():
+    try:
+        datos = request.get_json() or {}
+        bloqueador_id = datos.get('bloqueador_id')
+        bloqueado_id = datos.get('bloqueado_id')
+
+        if not bloqueador_id or not bloqueado_id:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Faltan IDs de usuario"}), 400
+
+        bloqueos = BloqueoUsuario.query.filter_by(
+            bloqueador_id=int(bloqueador_id),
+            bloqueado_id=int(bloqueado_id),
+            activo=True
+        ).all()
+
+        if not bloqueos:
+            return jsonify({"status": "success", "exito": True, "mensaje": "El usuario ya estaba desbloqueado"}), 200
+
+        ahora = datetime.utcnow()
+        for b in bloqueos:
+            b.activo = False
+            b.desbloqueado_at = ahora
+
+        db.session.commit()
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "mensaje": "Usuario desbloqueado correctamente."
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+
+@app.route('/api/usuarios/bloqueados/<int:user_id>', methods=['GET'])
+def listar_bloqueados_usuario(user_id):
+    try:
+        filas = BloqueoUsuario.query.filter_by(
+            bloqueador_id=user_id,
+            activo=True
+        ).order_by(BloqueoUsuario.created_at.desc()).all()
+
+        resultado = []
+        for b in filas:
+            u = _get_by_id(Usuario, b.bloqueado_id)
+            resultado.append({
+                "id": b.id,
+                "bloqueado_id": b.bloqueado_id,
+                "nombre": f"{u.nombre} {u.apellido or ''}".strip() if u else f"Usuario #{b.bloqueado_id}",
+                "email": u.email if u else "",
+                "rol_bloqueador": b.rol_bloqueador,
+                "pedido_id": b.pedido_id,
+                "motivo": b.motivo,
+                "fecha_ve": utc_a_venezuela_str(b.created_at),
+            })
+        return jsonify({"status": "success", "exito": True, "bloqueados": resultado}), 200
+    except Exception as e:
+        return jsonify({"status": "error", "exito": False, "bloqueados": [], "mensaje": str(e)}), 500
+
+
+@app.route('/api/usuarios/estado_bloqueo', methods=['GET'])
+def consultar_estado_bloqueo():
+    try:
+        u1 = request.args.get('user_id')
+        u2 = request.args.get('otro_id')
+        if not u1 or not u2:
+            return jsonify({"exito": False, "yo_lo_bloquee": False, "bloqueo_mutuo": False}), 200
+        a, b = int(u1), int(u2)
+        mio = BloqueoUsuario.query.filter_by(bloqueador_id=a, bloqueado_id=b, activo=True).first()
+        mutuo = _usuarios_bloqueados_mutuamente(a, b)
+        return jsonify({
+            "exito": True,
+            "yo_lo_bloquee": mio is not None,
+            "bloqueo_mutuo": mutuo,
+        }), 200
+    except Exception:
+        return jsonify({"exito": False, "yo_lo_bloquee": False, "bloqueo_mutuo": False}), 200
+
+
+@app.route('/api/admin/bloqueos', methods=['GET'])
+def admin_listar_bloqueos():
+    try:
+        solo_activos = request.args.get('activo', '').strip().lower()
+        q = BloqueoUsuario.query
+        if solo_activos == 'true':
+            q = q.filter(BloqueoUsuario.activo.is_(True))
+        elif solo_activos == 'false':
+            q = q.filter(BloqueoUsuario.activo.is_(False))
+        filas = q.order_by(BloqueoUsuario.created_at.desc()).limit(150).all()
+
+        out = []
+        for b in filas:
+            u_blqr = _get_by_id(Usuario, b.bloqueador_id)
+            u_blqd = _get_by_id(Usuario, b.bloqueado_id)
+            c_blqd = Conductor.query.filter_by(user_id=b.bloqueado_id).first()
+            c_blqr = Conductor.query.filter_by(user_id=b.bloqueador_id).first()
+            out.append({
+                "id": b.id,
+                "activo": bool(b.activo),
+                "pedido_id": b.pedido_id,
+                "rol_bloqueador": b.rol_bloqueador,
+                "motivo": b.motivo,
+                "fecha_ve": utc_a_venezuela_str(b.created_at),
+                "desbloqueado_ve": utc_a_venezuela_str(b.desbloqueado_at) if b.desbloqueado_at else "",
+                "bloqueador_id": b.bloqueador_id,
+                "bloqueador_nombre": f"{u_blqr.nombre} {u_blqr.apellido or ''}".strip() if u_blqr else f"Usuario #{b.bloqueador_id}",
+                "bloqueador_email": u_blqr.email if u_blqr else "",
+                "bloqueador_suspendido": bool(getattr(u_blqr, 'cuenta_suspendida', False)) if u_blqr else False,
+                "bloqueador_conductor_id": c_blqr.id if c_blqr else None,
+                "bloqueado_id": b.bloqueado_id,
+                "bloqueado_nombre": f"{u_blqd.nombre} {u_blqd.apellido or ''}".strip() if u_blqd else f"Usuario #{b.bloqueado_id}",
+                "bloqueado_email": u_blqd.email if u_blqd else "",
+                "bloqueado_suspendido": bool(getattr(u_blqd, 'cuenta_suspendida', False)) if u_blqd else False,
+                "bloqueado_motivo_suspension": (u_blqd.motivo_suspension or "") if u_blqd else "",
+                "bloqueado_conductor_id": c_blqd.id if c_blqd else None,
+                "bloqueado_conductor_estado": c_blqd.estado if c_blqd else None,
+            })
+        return jsonify(out), 200
+    except Exception as e:
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/usuarios', methods=['GET'])
+def admin_listar_usuarios():
+    """Lista cuentas (clientes y conductores) con filtro por suspendidos o búsqueda para gestión desde admin."""
+    try:
+        solo_susp = request.args.get('suspendidos', '').strip().lower()
+        q_txt = request.args.get('q', '').strip().lower()
+
+        query = Usuario.query
+        if solo_susp == 'true':
+            query = query.filter(Usuario.cuenta_suspendida.is_(True))
+        elif solo_susp == 'false':
+            query = query.filter(or_(Usuario.cuenta_suspendida.is_(False), Usuario.cuenta_suspendida.is_(None)))
+
+        if q_txt:
+            like = f"%{q_txt}%"
+            query = query.filter(or_(
+                Usuario.nombre.ilike(like),
+                Usuario.apellido.ilike(like),
+                Usuario.email.ilike(like),
+                Usuario.telefono.ilike(like),
+            ))
+
+        usuarios = query.order_by(Usuario.id.desc()).limit(120).all()
+        out = []
+        for u in usuarios:
+            cond = Conductor.query.filter_by(user_id=u.id).first()
+            out.append({
+                "id": u.id,
+                "nombre": f"{u.nombre} {u.apellido or ''}".strip(),
+                "email": u.email,
+                "telefono": u.telefono or "",
+                "rol": "conductor" if cond else (u.rol or "cliente"),
+                "verificado_conductor": bool(u.verificado),
+                "cuenta_suspendida": bool(getattr(u, 'cuenta_suspendida', False)),
+                "motivo_suspension": u.motivo_suspension or "",
+                "pago_movil_cliente": {
+                    "banco": u.banco_pago_cliente or "",
+                    "cedula": u.cedula_pago_cliente or "",
+                    "telefono": u.telefono_pago_cliente or "",
+                    "completo": bool(u.banco_pago_cliente and u.cedula_pago_cliente and u.telefono_pago_cliente),
+                },
+                "saldo_contable_usd": _calcular_saldo_contable_conductor(u.id) if cond else 0.0,
+            })
+        return jsonify(out), 200
+    except Exception as e:
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/usuario/<int:user_id>/suspender', methods=['POST'])
+def admin_suspender_cuenta_usuario(user_id):
+    try:
+        datos = request.get_json(silent=True) or {}
+        motivo = str(datos.get('motivo') or 'Incumplimiento de normas de convivencia y seguridad de Jaydi.').strip()
+
+        usuario = _get_by_id(Usuario, user_id)
+        if not usuario:
+            return jsonify({"status": "error", "mensaje": "Usuario no encontrado"}), 404
+
+        usuario.cuenta_suspendida = True
+        usuario.motivo_suspension = motivo
+        usuario.verificado = False
+
+        cond = Conductor.query.filter_by(user_id=user_id).first()
+        if cond:
+            cond.estado = 'suspended'
+
+        db.session.commit()
+
+        _enviar_push_a_usuario(
+            usuario,
+            titulo="🚫 Cuenta suspendida por administración",
+            cuerpo=f"Motivo: {motivo}",
+            tipo="cuenta_suspendida",
+        )
+        return jsonify({
+            "status": "success",
+            "mensaje": f"Cuenta de {usuario.nombre} (#{usuario.id}) suspendida correctamente."
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/usuario/<int:user_id>/reactivar', methods=['POST'])
+def admin_reactivar_cuenta_usuario(user_id):
+    try:
+        usuario = _get_by_id(Usuario, user_id)
+        if not usuario:
+            return jsonify({"status": "error", "mensaje": "Usuario no encontrado"}), 404
+
+        usuario.cuenta_suspendida = False
+        usuario.motivo_suspension = None
+
+        cond = Conductor.query.filter_by(user_id=user_id).first()
+        if cond and (cond.moto_aprobada or cond.carro_aprobado):
+            cond.estado = 'approved'
+            usuario.verificado = True
+
+        db.session.commit()
+
+        _enviar_push_a_usuario(
+            usuario,
+            titulo="✅ Cuenta reactivada en Jaydi",
+            cuerpo="Tu cuenta fue reactivada por el equipo de administración. Ya puedes usar la app normalmente.",
+            tipo="cuenta_reactivada",
+        )
+        return jsonify({
+            "status": "success",
+            "mensaje": f"Cuenta de {usuario.nombre} (#{usuario.id}) reactivada correctamente."
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/rides/apelar', methods=['POST'])
+def crear_apelacion_post_viaje():
+    """Permite al cliente apelar un viaje (ej: quedó a mitad de camino o no llegó al destino)."""
+    try:
+        datos = request.get_json() or {}
+        pedido_id = datos.get('pedido_id')
+        usuario_id = datos.get('usuario_id')
+        motivo = str(datos.get('motivo') or '').strip()
+        banco_pago = str(datos.get('banco_pago') or '').strip()
+        cedula_pago = str(datos.get('cedula_pago') or '').strip()
+        telefono_pago = str(datos.get('telefono_pago') or '').strip()
+        guardar_pago_movil = datos.get('guardar_pago_movil', True)
+
+        if not pedido_id or not usuario_id:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Falta pedido_id o usuario_id"}), 400
+        if len(motivo) < 5:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Explica brevemente qué ocurrió en el viaje (mínimo 5 caracteres)."}), 400
+
+        pedido = _get_by_id(Pedido, pedido_id)
+        if not pedido:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Viaje no encontrado"}), 404
+        if int(pedido.id_usuario) != int(usuario_id):
+            return jsonify({"status": "error", "exito": False, "mensaje": "No autorizado para apelar este viaje"}), 403
+
+        ya_abierta = Apelacion.query.filter(
+            Apelacion.pedido_id == pedido.id,
+            Apelacion.cliente_id == int(usuario_id),
+            Apelacion.estado.in_(['pendiente', 'aprobada_por_pagar'])
+        ).first()
+        if ya_abierta:
+            if guardar_pago_movil and banco_pago and cedula_pago and telefono_pago:
+                cli = _get_by_id(Usuario, usuario_id)
+                _guardar_pago_movil_cliente(cli, banco_pago, cedula_pago, telefono_pago)
+                db.session.commit()
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": f"Ya existe una apelación abierta (#{ya_abierta.id}) para el viaje #{pedido.id}."
+            }), 409
+
+        ap = _crear_apelacion_desde_pedido(
+            pedido=pedido,
+            iniciado_por_id=int(usuario_id),
+            rol_iniciador='cliente',
+            tipo_evento='reclamo_post_viaje',
+            motivo=motivo,
+            conductor_id_override=pedido.repartidor_id,
+            banco_pago=banco_pago,
+            cedula_pago=cedula_pago,
+            telefono_pago=telefono_pago,
+            guardar_pago_movil=bool(guardar_pago_movil),
+        )
+        db.session.commit()
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "apelacion_id": ap.id,
+            "mensaje": f"Apelación #{ap.id} enviada a soporte. Evaluaremos tu caso y te notificaremos."
+        }), 201
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN CREAR APELACION:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+
+@app.route('/api/usuario/apelaciones/<int:user_id>', methods=['GET'])
+def listar_apelaciones_usuario(user_id):
+    try:
+        usuario = _get_by_id(Usuario, user_id)
+        if not usuario:
+            return jsonify({"status": "error", "exito": False, "apelaciones": []}), 404
+
+        filas = Apelacion.query.filter_by(cliente_id=user_id).order_by(Apelacion.created_at.desc()).limit(50).all()
+        lista = []
+        for a in filas:
+            p = _get_by_id(Pedido, a.pedido_id)
+            meta = p.datos_pago if (p and isinstance(p.datos_pago, dict)) else {}
+            cond = _get_by_id(Usuario, a.conductor_id) if a.conductor_id else None
+            lista.append({
+                "id": a.id,
+                "pedido_id": a.pedido_id,
+                "tipo_evento": a.tipo_evento,
+                "rol_iniciador": a.rol_iniciador,
+                "motivo": a.motivo,
+                "estrellas_otorgadas": a.estrellas_otorgadas,
+                "destino": str(meta.get('destino') or (p.direccion_entrega if p else '')),
+                "conductor_nombre": f"{cond.nombre} {cond.apellido or ''}".strip() if cond else "Sin asignar",
+                "monto_viaje_usd": round(float(a.monto_viaje_usd or 0.0), 2),
+                "monto_reembolso_usd": round(float(a.monto_reembolso_usd or 0.0), 2),
+                "monto_reembolso_ves": round(float(a.monto_reembolso_ves or 0.0), 2),
+                "estado": a.estado,
+                "referencia_reembolso": a.referencia_reembolso or "",
+                "nota_admin": a.nota_admin or "",
+                "banco_reembolso": a.banco_reembolso or usuario.banco_pago_cliente or "",
+                "cedula_reembolso": a.cedula_reembolso or usuario.cedula_pago_cliente or "",
+                "telefono_reembolso": a.telefono_reembolso or usuario.telefono_pago_cliente or "",
+                "fecha_ve": utc_a_venezuela_str(a.created_at),
+                "resuelto_ve": utc_a_venezuela_str(a.resuelto_at) if a.resuelto_at else "",
+            })
+
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "pago_movil_guardado": {
+                "banco": usuario.banco_pago_cliente or "",
+                "cedula": usuario.cedula_pago_cliente or "",
+                "telefono": usuario.telefono_pago_cliente or "",
+                "completo": bool(usuario.banco_pago_cliente and usuario.cedula_pago_cliente and usuario.telefono_pago_cliente),
+            },
+            "apelaciones": lista,
+        }), 200
+    except Exception as e:
+        return jsonify({"status": "error", "exito": False, "apelaciones": [], "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/apelaciones', methods=['GET'])
+def admin_listar_apelaciones():
+    try:
+        estado = request.args.get('estado', '').strip().lower()
+        q = Apelacion.query
+        if estado in ('pendiente', 'aprobada_por_pagar', 'reembolso_pagado', 'rechazada'):
+            q = q.filter_by(estado=estado)
+        filas = q.order_by(Apelacion.created_at.desc()).limit(150).all()
+
+        out = []
+        for a in filas:
+            p = _get_by_id(Pedido, a.pedido_id)
+            meta = p.datos_pago if (p and isinstance(p.datos_pago, dict)) else {}
+            cli = _get_by_id(Usuario, a.cliente_id)
+            cond = _get_by_id(Usuario, a.conductor_id) if a.conductor_id else None
+            cond_perfil = Conductor.query.filter_by(user_id=a.conductor_id).first() if a.conductor_id else None
+            msgs = Mensaje.query.filter_by(pedido_id=a.pedido_id).all()
+            fotos_count = sum(1 for m in msgs if str(getattr(m, 'tipo_mensaje', 'texto') or 'texto') == 'imagen')
+
+            banco_pm = (a.banco_reembolso or (cli.banco_pago_cliente if cli else '') or '').strip()
+            cedula_pm = (a.cedula_reembolso or (cli.cedula_pago_cliente if cli else '') or '').strip()
+            tel_pm = (a.telefono_reembolso or (cli.telefono_pago_cliente if cli else '') or '').strip()
+
+            out.append({
+                "id": a.id,
+                "pedido_id": a.pedido_id,
+                "tipo_evento": a.tipo_evento,
+                "rol_iniciador": a.rol_iniciador,
+                "motivo": a.motivo,
+                "estrellas_otorgadas": a.estrellas_otorgadas,
+                "estado_pedido": p.estado if p else a.estado_pedido_al_apelar,
+                "origen": str(meta.get('origen') or 'Ubicación del cliente'),
+                "destino": str(meta.get('destino') or (p.direccion_entrega if p else '')),
+                "distancia_al_destino_m": a.distancia_al_destino_m,
+                "cliente_id": a.cliente_id,
+                "cliente_nombre": f"{cli.nombre} {cli.apellido or ''}".strip() if cli else f"Cliente #{a.cliente_id}",
+                "cliente_email": cli.email if cli else "",
+                "cliente_telefono": (cli.telefono or "") if cli else "",
+                "cliente_suspendido": bool(getattr(cli, 'cuenta_suspendida', False)) if cli else False,
+                "conductor_id": a.conductor_id,
+                "conductor_perfil_id": cond_perfil.id if cond_perfil else None,
+                "conductor_nombre": f"{cond.nombre} {cond.apellido or ''}".strip() if cond else "Sin conductor asignado",
+                "conductor_suspendido": bool(getattr(cond, 'cuenta_suspendida', False)) if cond else False,
+                "conductor_saldo_contable_usd": _calcular_saldo_contable_conductor(a.conductor_id) if a.conductor_id else 0.0,
+                "monto_viaje_usd": round(float(a.monto_viaje_usd or 0.0), 2),
+                "monto_reembolso_usd": round(float(a.monto_reembolso_usd or 0.0), 2),
+                "monto_descontado_conductor_usd": round(float(a.monto_descontado_conductor_usd or 0.0), 2),
+                "tasa_bcv": round(float(a.tasa_bcv or 0.0), 4),
+                "monto_reembolso_ves": round(float(a.monto_reembolso_ves or 0.0), 2),
+                "pago_movil_cliente": {
+                    "banco": banco_pm,
+                    "cedula": cedula_pm,
+                    "telefono": tel_pm,
+                    "completo": bool(banco_pm and cedula_pm and tel_pm),
+                },
+                "estado": a.estado,
+                "referencia_reembolso": a.referencia_reembolso or "",
+                "nota_admin": a.nota_admin or "",
+                "cantidad_mensajes_chat": len(msgs),
+                "cantidad_fotos_chat": fotos_count,
+                "fecha_ve": utc_a_venezuela_str(a.created_at),
+                "resuelto_ve": utc_a_venezuela_str(a.resuelto_at) if a.resuelto_at else "",
+                "pagado_ve": utc_a_venezuela_str(a.pagado_at) if a.pagado_at else "",
+            })
+        return jsonify(out), 200
+    except Exception as e:
+        print("ERROR LISTANDO APELACIONES ADMIN:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/apelaciones/<int:apelacion_id>/resolver', methods=['POST'])
+def admin_resolver_apelacion(apelacion_id):
+    """Resuelve una apelación (SÍ = devolver dinero y descontar 100% al chofer; NO = rechazar)."""
+    try:
+        datos = request.get_json(silent=True) or {}
+        decision = str(datos.get('decision') or '').strip().lower()
+        nota_admin = str(datos.get('nota_admin') or '').strip()
+        descontar_conductor = bool(datos.get('descontar_conductor', True))
+
+        if decision not in ('aprobar', 'rechazar', 'si', 'no'):
+            return jsonify({"status": "error", "mensaje": "Decisión inválida (usa 'aprobar' o 'rechazar')"}), 400
+
+        ap = _get_by_id(Apelacion, apelacion_id)
+        if not ap:
+            return jsonify({"status": "error", "mensaje": "Apelación no encontrada"}), 404
+        if ap.estado != 'pendiente':
+            return jsonify({"status": "error", "mensaje": f"Esta apelación ya fue resuelta (estado: {ap.estado})"}), 400
+
+        cli = _get_by_id(Usuario, ap.cliente_id)
+        cond = _get_by_id(Usuario, ap.conductor_id) if ap.conductor_id else None
+        ahora_utc = datetime.utcnow()
+
+        if decision in ('aprobar', 'si'):
+            # REGLA CONFIRMADA: se descuenta el 100% total del viaje al chofer y se aprueba reembolso al cliente
+            monto_total = round(float(ap.monto_viaje_usd or 0.0), 2)
+            tasa = float(ap.tasa_bcv or 0.0)
+            if tasa <= 0:
+                tasa, _ = obtener_tasa_bcv_actual()
+            tasa = round(float(tasa or 0.0), 4)
+            monto_ves = round(monto_total * tasa, 2) if tasa > 0 else round(float(ap.monto_reembolso_ves or 0.0), 2)
+
+            ap.estado = 'aprobada_por_pagar'
+            ap.monto_reembolso_usd = monto_total
+            ap.tasa_bcv = tasa
+            ap.monto_reembolso_ves = monto_ves
+            ap.nota_admin = nota_admin or 'Apelación aprobada: procede devolución total al cliente.'
+            ap.resuelto_at = ahora_utc
+
+            # Actualizar Pago Móvil del cliente desde su perfil si se guardó después
+            if cli:
+                if not ap.banco_reembolso and cli.banco_pago_cliente:
+                    ap.banco_reembolso = cli.banco_pago_cliente
+                if not ap.cedula_reembolso and cli.cedula_pago_cliente:
+                    ap.cedula_reembolso = cli.cedula_pago_cliente
+                if not ap.telefono_reembolso and cli.telefono_pago_cliente:
+                    ap.telefono_reembolso = cli.telefono_pago_cliente
+
+            descontado_usd = 0.0
+            nuevo_saldo_contable = 0.0
+            if ap.conductor_id and descontar_conductor and monto_total > 0:
+                tx_existente = WalletTransaccion.query.filter_by(
+                    user_id=ap.conductor_id,
+                    pedido_id=ap.pedido_id,
+                    tipo='descuento_apelacion'
+                ).first()
+
+                if not tx_existente:
+                    num_recibo = f"JAYDI-APL-{ap.id}-{uuid.uuid4().hex[:5].upper()}"
+                    fecha_ve = utc_a_venezuela_str(ahora_utc)
+                    conductor_snap = _obtener_snapshot_conductor(ap.conductor_id)
+                    cli_nombre = f"{cli.nombre} {cli.apellido or ''}".strip() if cli else f"Cliente #{ap.cliente_id}"
+
+                    recibo_desc = {
+                        "tipo_documento": "NOTA DE DÉBITO POR APELACIÓN APROBADA",
+                        "numero_recibo": num_recibo,
+                        "empresa": EMPRESA_RAZON_SOCIAL,
+                        "rif_empresa": EMPRESA_RIF,
+                        "pedido_id": ap.pedido_id,
+                        "apelacion_id": ap.id,
+                        "fecha_hora_ve": fecha_ve,
+                        "tasa_bcv": tasa,
+                        "cliente_nombre": cli_nombre,
+                        "conductor": conductor_snap,
+                        "monto_bruto_usd": monto_total,
+                        "comision_porcentaje": 0.0,
+                        "comision_usd": 0.0,
+                        "monto_neto_usd": -monto_total,
+                        "monto_bruto_ves": monto_ves,
+                        "monto_neto_ves": -monto_ves,
+                        "nota_contable": f"Descuento total (-100%) por apelación #{ap.id} aprobada: {ap.nota_admin}",
+                    }
+                    tx_desc = WalletTransaccion(
+                        user_id=ap.conductor_id,
+                        rol_cuenta='conductor',
+                        pedido_id=ap.pedido_id,
+                        contraparte_nombre=cli_nombre,
+                        tipo='descuento_apelacion',
+                        es_efectivo=False,
+                        afecta_saldo=True,
+                        monto_bruto_usd=monto_total,
+                        comision_porcentaje=0.0,
+                        comision_usd=0.0,
+                        monto_neto_usd=-monto_total,
+                        tasa_bcv=tasa,
+                        monto_bruto_ves=monto_ves,
+                        comision_ves=0.0,
+                        monto_neto_ves=-monto_ves,
+                        metodo_pago='Ajuste por Apelación',
+                        numero_recibo=num_recibo,
+                        descripcion=f"Descuento total por apelación #{ap.id} (Viaje #{ap.pedido_id}): {ap.motivo[:120]}",
+                        estado='confirmado',
+                        datos_recibo=recibo_desc,
+                        created_at=ahora_utc,
+                    )
+                    db.session.add(tx_desc)
+                    db.session.flush()
+
+                descontado_usd = monto_total
+                ap.monto_descontado_conductor_usd = descontado_usd
+                _recalcular_saldo_conductor(ap.conductor_id)
+                nuevo_saldo_contable = _calcular_saldo_contable_conductor(ap.conductor_id)
+
+            db.session.commit()
+
+            if cli:
+                tiene_pm = bool(ap.banco_reembolso and ap.cedula_reembolso and ap.telefono_reembolso)
+                cuerpo_cli = (
+                    f"Tu devolución de ${monto_total:.2f} (Bs. {monto_ves:,.2f}) por el viaje #{ap.pedido_id} fue APROBADA. Se enviará a tu Pago Móvil registrado."
+                    if tiene_pm
+                    else f"Tu devolución de ${monto_total:.2f} por el viaje #{ap.pedido_id} fue APROBADA. Registra tu Pago Móvil en Cuenta > Mi Pago Móvil para enviarte el reembolso."
+                )
+                _enviar_push_a_usuario(
+                    cli,
+                    titulo="✅ ¡Apelación Aprobada • Reembolso!",
+                    cuerpo=cuerpo_cli,
+                    tipo="apelacion_aprobada",
+                    data_extra={'pedido_id': ap.pedido_id, 'apelacion_id': ap.id},
+                )
+
+            if cond and descontado_usd > 0:
+                _enviar_push_a_usuario(
+                    cond,
+                    titulo="⚠️ Descuento por apelación aprobada",
+                    cuerpo=f"Se descontó -${descontado_usd:.2f} de tu monedero por la apelación del viaje #{ap.pedido_id}. ({ap.nota_admin})",
+                    tipo="descuento_apelacion",
+                    data_extra={'pedido_id': ap.pedido_id, 'apelacion_id': ap.id},
+                )
+
+            return jsonify({
+                "status": "success",
+                "mensaje": f"Apelación #{ap.id} APROBADA. Reembolso: ${monto_total:.2f} (Bs. {monto_ves:,.2f}). Descontado al conductor: -${descontado_usd:.2f}.",
+                "nuevo_saldo_contable_conductor": nuevo_saldo_contable,
+            }), 200
+        else:
+            ap.estado = 'rechazada'
+            ap.monto_reembolso_usd = 0.0
+            ap.monto_descontado_conductor_usd = 0.0
+            ap.nota_admin = nota_admin or 'Apelación rechazada: el servicio cumplió con su destino o no procede devolución.'
+            ap.resuelto_at = ahora_utc
+            db.session.commit()
+
+            if cli:
+                _enviar_push_a_usuario(
+                    cli,
+                    titulo="ℹ️ Resolución de tu apelación",
+                    cuerpo=f"Tu solicitud por el viaje #{ap.pedido_id} no fue aprobada: {ap.nota_admin}",
+                    tipo="apelacion_rechazada",
+                    data_extra={'pedido_id': ap.pedido_id, 'apelacion_id': ap.id},
+                )
+
+            return jsonify({
+                "status": "success",
+                "mensaje": f"Apelación #{ap.id} RECHAZADA. No se realizó devolución ni descuento al conductor."
+            }), 200
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR RESOLVIENDO APELACION:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/apelaciones/<int:apelacion_id>/marcar_pagado', methods=['POST'])
+def admin_marcar_reembolso_pagado(apelacion_id):
+    try:
+        datos = request.get_json(silent=True) or {}
+        ref = str(datos.get('referencia_reembolso') or '').strip()
+        nota = str(datos.get('nota_admin') or '').strip()
+
+        ap = _get_by_id(Apelacion, apelacion_id)
+        if not ap:
+            return jsonify({"status": "error", "mensaje": "Apelación no encontrada"}), 404
+        if ap.estado != 'aprobada_por_pagar':
+            return jsonify({"status": "error", "mensaje": f"La apelación debe estar en estado aprobada_por_pagar (actual: {ap.estado})"}), 400
+
+        ap.estado = 'reembolso_pagado'
+        ap.referencia_reembolso = ref or f"PM-{random.randint(100000, 999999)}"
+        if nota:
+            ap.nota_admin = f"{ap.nota_admin or ''} | Pago: {nota}".strip(' |')
+        ap.pagado_at = datetime.utcnow()
+        db.session.commit()
+
+        cli = _get_by_id(Usuario, ap.cliente_id)
+        if cli:
+            _enviar_push_a_usuario(
+                cli,
+                titulo="💸 ¡Reembolso enviado por Pago Móvil!",
+                cuerpo=f"Se envió Bs. {ap.monto_reembolso_ves:,.2f} (${ap.monto_reembolso_usd:.2f}) a tu Pago Móvil. Ref: {ap.referencia_reembolso}",
+                tipo="reembolso_pagado",
+                data_extra={'pedido_id': ap.pedido_id, 'apelacion_id': ap.id},
+            )
+
+        return jsonify({
+            "status": "success",
+            "mensaje": f"Reembolso marcado como PAGADO (Ref: {ap.referencia_reembolso})."
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
 
 
 # --- RUTAS DE SEGURIDAD OTP Y RECUPERACIÓN ---
