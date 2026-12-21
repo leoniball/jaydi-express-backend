@@ -1812,31 +1812,49 @@ def handle_leave_room(data):
 
 @socketio.on('enviar_mensaje_pedido')
 def handle_send_message(data):
+    if not isinstance(data, dict):
+        return
     pedido_id = data.get('pedido_id')
-    remitente_tipo = data.get('remitente_tipo')
-    texto = data.get('texto')
+    remitente_tipo = str(data.get('remitente_tipo') or '').strip().lower()
+    texto = str(data.get('texto') or '').strip()
 
-    if pedido_id and remitente_tipo and texto:
-        try:
-            nuevo_mensaje = Mensaje(pedido_id=pedido_id, remitente_tipo=remitente_tipo, texto=texto)
-            db.session.add(nuevo_mensaje)
-            db.session.commit()
+    if remitente_tipo == 'conductor':
+        remitente_tipo = 'repartidor'
 
-            mensaje_formateado = {
-                'id': nuevo_mensaje.id,
-                'pedido_id': nuevo_mensaje.pedido_id,
-                'remitente_tipo': nuevo_mensaje.remitente_tipo,
-                'texto': nuevo_mensaje.texto,
-                'fecha': nuevo_mensaje.fecha.strftime('%Y-%m-%d %H:%M:%S')
-            }
+    if not pedido_id or remitente_tipo not in ('cliente', 'repartidor') or not texto:
+        return
 
-            room = f"pedido_{pedido_id}"
-            emit('nuevo_mensaje_pedido', mensaje_formateado, room=room)
-            _notificar_mensaje_chat_fcm(pedido_id, remitente_tipo, texto, nuevo_mensaje.id)
-            print(f"Mensaje enviado a la sala {room}: {texto}", flush=True)
-        except Exception as e:
-            db.session.rollback()
-            print(f"Error al guardar o emitir mensaje vía socket: {e}", flush=True)
+    try:
+        pedido = _get_by_id(Pedido, pedido_id)
+        if not pedido or not pedido.repartidor_id or pedido.estado in ('pendiente', 'entregado', 'cancelado'):
+            emit('chat_error', {'mensaje': 'Este chat ya finalizó o fue cancelado. No se admiten nuevos mensajes.'})
+            return
+
+        remitente_uid = pedido.id_usuario if remitente_tipo == 'cliente' else pedido.repartidor_id
+        remitente_u = _get_by_id(Usuario, remitente_uid)
+        if remitente_u and getattr(remitente_u, 'cuenta_suspendida', False):
+            emit('chat_error', {'mensaje': 'Tu cuenta está suspendida. No puedes enviar mensajes.'})
+            return
+
+        nuevo_mensaje = Mensaje(pedido_id=pedido.id, remitente_tipo=remitente_tipo, texto=texto)
+        db.session.add(nuevo_mensaje)
+        db.session.commit()
+
+        mensaje_formateado = {
+            'id': nuevo_mensaje.id,
+            'pedido_id': nuevo_mensaje.pedido_id,
+            'remitente_tipo': nuevo_mensaje.remitente_tipo,
+            'texto': nuevo_mensaje.texto,
+            'fecha': nuevo_mensaje.fecha.strftime('%Y-%m-%d %H:%M:%S')
+        }
+
+        room = f"pedido_{pedido.id}"
+        emit('nuevo_mensaje_pedido', mensaje_formateado, room=room)
+        _notificar_mensaje_chat_fcm(pedido.id, remitente_tipo, texto, nuevo_mensaje.id)
+        print(f"Mensaje enviado a la sala {room}: {texto}", flush=True)
+    except Exception as e:
+        db.session.rollback()
+        print(f"Error al guardar o emitir mensaje vía socket: {e}", flush=True)
 
 
 # --- ENDPOINT DE SINCRONIZACIÓN DE TOKEN PUSH FCM ---
@@ -3904,6 +3922,19 @@ def cancelar_viaje():
         if not pedido:
             return jsonify({"status": "error", "exito": False, "mensaje": "Viaje no encontrado"}), 404
 
+        if pedido.estado == 'entregado':
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "Este viaje ya fue culminado. Si hubo un problema, usa la opción Apelar desde tu Historial de Pagos."
+            }), 400
+        if pedido.estado == 'cancelado':
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "Este viaje ya fue cancelado y enviado a revisión previamente."
+            }), 409
+
         repartidor_previo_id = pedido.repartidor_id
 
         if rol == 'cliente':
@@ -3912,9 +3943,8 @@ def cancelar_viaje():
             iniciado_por_id = pedido.id_usuario
             tipo_evento = 'cancelacion_cliente'
         elif rol == 'conductor':
-            meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
-            es_agendado = (pedido.estado == 'agendado') or bool(meta.get("fecha_programada"))
-            pedido.estado = 'agendado' if es_agendado else 'pendiente'
+            # Cancelación definitiva para evitar conflicto de doble chofer / doble reembolso
+            pedido.estado = 'cancelado'
             pedido.repartidor_id = None
             pedido.razon_cancelacion = f"Conductor canceló: {razon}"
             iniciado_por_id = repartidor_previo_id or pedido.id_usuario
@@ -4749,11 +4779,19 @@ def enviar_mensaje():
             return jsonify({'error': 'Pedido no encontrado'}), 404
         if pedido.estado == 'pendiente' or not pedido.repartidor_id:
             return jsonify({'error': 'El chat se activará cuando un conductor acepte el viaje.'}), 403
-        if pedido.estado == 'entregado':
-            return jsonify({'error': 'El viaje ya fue culminado. Chat archivado.'}), 403
+        if pedido.estado in ('entregado', 'cancelado'):
+            return jsonify({'error': 'El viaje ya finalizó o fue cancelado. Chat archivado.'}), 403
 
-        remitente_tipo = datos.get('remitente_tipo')
-        texto = datos.get('texto')
+        remitente_tipo = str(datos.get('remitente_tipo') or '').strip().lower()
+        if remitente_tipo == 'conductor':
+            remitente_tipo = 'repartidor'
+        remitente_uid = pedido.id_usuario if remitente_tipo == 'cliente' else pedido.repartidor_id
+        remitente_u = _get_by_id(Usuario, remitente_uid)
+        if remitente_u and getattr(remitente_u, 'cuenta_suspendida', False):
+            return jsonify({'error': 'Cuenta suspendida. No puedes enviar mensajes.'}), 403
+        texto = str(datos.get('texto') or '').strip()
+        if not texto:
+            return jsonify({'error': 'Mensaje vacío'}), 400
         nuevo_mensaje = Mensaje(pedido_id=pedido_id, remitente_tipo=remitente_tipo, texto=texto)
         db.session.add(nuevo_mensaje)
         db.session.commit()
@@ -4796,6 +4834,11 @@ def enviar_foto_chat():
             return jsonify({'status': 'error', 'exito': False, 'mensaje': 'El chat se activará cuando un conductor acepte el viaje.'}), 403
         if pedido.estado in ('entregado', 'cancelado'):
             return jsonify({'status': 'error', 'exito': False, 'mensaje': 'El viaje ya finalizó. Chat archivado.'}), 403
+
+        remitente_uid = pedido.id_usuario if remitente_tipo == 'cliente' else pedido.repartidor_id
+        remitente_u = _get_by_id(Usuario, remitente_uid)
+        if remitente_u and getattr(remitente_u, 'cuenta_suspendida', False):
+            return jsonify({'status': 'error', 'exito': False, 'mensaje': 'Tu cuenta está suspendida.'}), 403
 
         foto = request.files.get('foto') or request.files.get('imagen') or request.files.get('file')
         if not foto or not foto.filename:
