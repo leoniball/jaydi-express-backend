@@ -282,15 +282,18 @@ def _estado_vehiculos_conductor(conductor, usuario=None):
 
 # --- MOTOR DE ENVÍO PUSH FCM (ANDROID DATA-ONLY CON ACCIÓN + IOS APNS CON SONIDO) ---
 
-def _enviar_push_a_usuario_detallado(usuario, titulo, cuerpo, tipo='aviso', data_extra=None):
+def _enviar_push_a_usuario_detallado(usuario, titulo, cuerpo, tipo='aviso', data_extra=None, rol_destino='conductor'):
     """Envía notificación push FCM al teléfono del usuario (Android o iOS) y retorna (ok, detalle)."""
     if not FCM_ACTIVO or fb_messaging is None:
         return False, "FCM no está activo en Render (revisa FIREBASE_CREDENTIALS_JSON)"
     if not usuario:
         return False, "Usuario no encontrado"
 
-    if getattr(usuario, 'en_linea', True) is False and str(tipo) not in ('cuenta_suspendida', 'cuenta_reactivada', 'viaje_aceptado'):
-        return False, f"El usuario #{usuario.id} está Fuera de línea (notificaciones silenciadas)"
+    rol_norm = str(rol_destino or 'conductor').strip().lower()
+    # Si el conductor está Fuera de línea, silencia SOLO notificaciones del rol conductor.
+    # Si usa la app como cliente (o es un aviso crítico de cuenta), sí las recibe.
+    if rol_norm == 'conductor' and getattr(usuario, 'en_linea', True) is False:
+        return False, f"El conductor #{usuario.id} está Fuera de línea (notificaciones de conductor silenciadas)"
 
     token = str(getattr(usuario, 'fcm_token', '') or '').strip()
     if not token:
@@ -299,6 +302,7 @@ def _enviar_push_a_usuario_detallado(usuario, titulo, cuerpo, tipo='aviso', data
     plataforma = str(getattr(usuario, 'fcm_plataforma', 'android') or 'android').strip().lower()
     payload_data = {
         'tipo': str(tipo),
+        'rol_destino': rol_norm,
         'titulo': str(titulo),
         'cuerpo': str(cuerpo),
     }
@@ -382,7 +386,7 @@ def _enviar_push_a_usuario_detallado(usuario, titulo, cuerpo, tipo='aviso', data
         return False, err_str
 
 
-def _enviar_push_a_usuario(usuario, titulo, cuerpo, tipo='aviso', data_extra=None):
+def _enviar_push_a_usuario(usuario, titulo, cuerpo, tipo='aviso', data_extra=None, rol_destino='conductor'):
     """Envía notificación push FCM al teléfono del usuario (Android o iOS)."""
     ok, _ = _enviar_push_a_usuario_detallado(
         usuario,
@@ -390,6 +394,7 @@ def _enviar_push_a_usuario(usuario, titulo, cuerpo, tipo='aviso', data_extra=Non
         cuerpo=cuerpo,
         tipo=tipo,
         data_extra=data_extra,
+        rol_destino=rol_destino,
     )
     return ok
 
@@ -492,6 +497,7 @@ def _notificar_mensaje_chat_fcm(pedido_id, remitente_tipo, texto, mensaje_id):
                 'mensaje_id': mensaje_id,
                 'remitente_tipo': remitente_tipo,
             },
+            rol_destino='conductor' if es_cliente_envia else 'cliente',
         )
     except Exception as e:
         print(f"⚠️ Error notificando mensaje de chat por FCM: {e}", flush=True)
@@ -1921,6 +1927,7 @@ def probar_push_usuario():
             cuerpo=cuerpo,
             tipo=tipo,
             data_extra={'pedido_id': datos.get('pedido_id') or 9999, 'ruta': 'Prueba de notificación Jaydi'},
+            rol_destino='sistema',
         )
         return jsonify({
             "status": "success" if ok else "error",
@@ -3965,6 +3972,7 @@ def cancelar_viaje():
                     cuerpo=f"Motivo: {razon}. Tu caso #{apelacion.id} fue enviado a soporte para evaluar devolución.",
                     tipo="viaje_cancelado",
                     data_extra={'pedido_id': pedido.id, 'apelacion_id': apelacion.id},
+                    rol_destino="cliente",
                 )
 
         return jsonify({
@@ -4449,6 +4457,7 @@ def aceptar_pedido(pedido_id=None):
                     cuerpo=f"{nombre_cond_formal} aceptó tu viaje #{pedido.id} y ya va en camino.",
                     tipo="viaje_aceptado",
                     data_extra={'pedido_id': pedido.id},
+                    rol_destino="cliente",
                 )
 
             return jsonify({"status": "success", "mensaje": "Pedido aceptado con éxito", "message": "¡Pedido aceptado!"}), 200
@@ -5158,6 +5167,7 @@ def admin_suspender_cuenta_usuario(user_id):
             titulo="🚫 Cuenta suspendida por administración",
             cuerpo=f"Motivo: {motivo}",
             tipo="cuenta_suspendida",
+            rol_destino="sistema",
         )
         return jsonify({
             "status": "success",
@@ -5190,6 +5200,7 @@ def admin_reactivar_cuenta_usuario(user_id):
             titulo="✅ Cuenta reactivada en Jaydi",
             cuerpo="Tu cuenta fue reactivada por el equipo de administración. Ya puedes usar la app normalmente.",
             tipo="cuenta_reactivada",
+            rol_destino="sistema",
         )
         return jsonify({
             "status": "success",
@@ -5512,6 +5523,7 @@ def admin_resolver_apelacion(apelacion_id):
                     cuerpo=cuerpo_cli,
                     tipo="apelacion_aprobada",
                     data_extra={'pedido_id': ap.pedido_id, 'apelacion_id': ap.id},
+                    rol_destino="cliente",
                 )
 
             if cond and descontado_usd > 0:
@@ -5543,6 +5555,7 @@ def admin_resolver_apelacion(apelacion_id):
                     cuerpo=f"Tu solicitud por el viaje #{ap.pedido_id} no fue aprobada: {ap.nota_admin}",
                     tipo="apelacion_rechazada",
                     data_extra={'pedido_id': ap.pedido_id, 'apelacion_id': ap.id},
+                    rol_destino="cliente",
                 )
 
             return jsonify({
@@ -5583,6 +5596,7 @@ def admin_marcar_reembolso_pagado(apelacion_id):
                 cuerpo=f"Se envió Bs. {ap.monto_reembolso_ves:,.2f} (${ap.monto_reembolso_usd:.2f}) a tu Pago Móvil. Ref: {ap.referencia_reembolso}",
                 tipo="reembolso_pagado",
                 data_extra={'pedido_id': ap.pedido_id, 'apelacion_id': ap.id},
+                rol_destino="cliente",
             )
 
         return jsonify({
