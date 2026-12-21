@@ -76,12 +76,19 @@ inicializar_firebase_admin()
 # --- REGLAS FINANCIERAS Y OPERATIVAS GLOBALES ---
 COMISION_PLATAFORMA_PCT = float(os.environ.get('JAYDI_COMISION_PCT', '15.0'))
 MONTO_MINIMO_RETIRO_USD = float(os.environ.get('JAYDI_MIN_RETIRO_USD', '1.0'))
+TOPE_DEUDA_EFECTIVO_USD = float(os.environ.get('JAYDI_TOPE_DEUDA_EFECTIVO_USD', '10.0'))
+MINUTOS_EXPIRACION_PAGO_BNC = int(os.environ.get('JAYDI_PAGO_EXPIRACION_MIN', '10'))
+BNC_TOLERANCIA_VES = float(os.environ.get('BNC_TOLERANCIA_VES', '0.50'))
+BNC_API_C2P_ENABLED = os.environ.get('BNC_API_C2P_ENABLED', 'false').strip().lower() == 'true'
+BNC_API_POS_ENABLED = os.environ.get('BNC_API_POS_ENABLED', 'false').strip().lower() == 'true'
+ALLOW_DEV_SNP_CONCILIATION = os.environ.get('ALLOW_DEV_SNP_CONCILIATION', 'false').strip().lower() == 'true'
 TARIFA_MOTO_KM_USD = 0.65
 TARIFA_CARRO_KM_USD = 0.95
 KM_MINIMO_MOTO = 1.0
 KM_MINIMO_CARRO = 4.0
 EMPRESA_RAZON_SOCIAL = "THE JAYDI'S C.A."
 EMPRESA_RIF = os.environ.get('BNC_RIF_COMERCIO', 'J-50836065-6')
+EMPRESA_TELEFONO_BNC = os.environ.get('BNC_TELEFONO_COMERCIO', '0422-3344991')
 
 _BCV_CACHE = {
     "tasa": 0.0,
@@ -211,14 +218,86 @@ def _extraer_distancia_km_pedido(pedido):
     return _calcular_distancia_vial_aprox_km(lat_o, lng_o, lat_d, lng_d)
 
 
+def _segundos_restantes_pago(meta):
+    if not isinstance(meta, dict):
+        return 0
+    exp_ts = meta.get('pago_expira_ts')
+    if not exp_ts:
+        return 0
+    try:
+        return max(0, int(float(exp_ts) - datetime.utcnow().timestamp()))
+    except (ValueError, TypeError):
+        return 0
+
+
+def _expirar_pagos_bnc_vencidos():
+    """Libera automáticamente carreras en esperando_pago cuyo límite de 10 minutos venció."""
+    try:
+        ahora_ts = datetime.utcnow().timestamp()
+        pendientes = Pedido.query.filter_by(estado='esperando_pago').all()
+        expirados = []
+        for p in pendientes:
+            meta = dict(p.datos_pago) if isinstance(p.datos_pago, dict) else {}
+            exp_ts = meta.get('pago_expira_ts')
+            if not exp_ts:
+                continue
+            try:
+                if ahora_ts >= float(exp_ts):
+                    rep_prev = p.repartidor_id
+                    p.estado = 'cancelado'
+                    p.repartidor_id = None
+                    p.razon_cancelacion = f"Tiempo límite de Pago Móvil BNC ({MINUTOS_EXPIRACION_PAGO_BNC} min) vencido."
+                    meta['pago_estado'] = 'expirado'
+                    p.datos_pago = dict(meta)
+                    expirados.append((p.id, p.id_usuario, rep_prev))
+            except (ValueError, TypeError):
+                continue
+
+        if expirados:
+            db.session.commit()
+            for pid, cli_id, rep_id in expirados:
+                socketio.emit('viaje_cancelado', {
+                    'pedido_id': pid,
+                    'rol': 'sistema',
+                    'razon': f"Tiempo límite de Pago Móvil BNC ({MINUTOS_EXPIRACION_PAGO_BNC} min) vencido.",
+                    'repartidor_id': rep_id,
+                    'cliente_id': cli_id,
+                    'estado': 'cancelado',
+                })
+                if rep_id:
+                    cond_u = _get_by_id(Usuario, rep_id)
+                    if cond_u:
+                        _enviar_push_a_usuario(
+                            cond_u,
+                            titulo="⏱️ Pago BNC expirado • Radar liberado",
+                            cuerpo=f"El cliente no completó el pago del viaje #{pid} a tiempo. Ya puedes aceptar otra carrera.",
+                            tipo="viaje_cancelado",
+                            data_extra={'pedido_id': pid},
+                        )
+                cli_u = _get_by_id(Usuario, cli_id)
+                if cli_u:
+                    _enviar_push_a_usuario(
+                        cli_u,
+                        titulo="⏱️ Tiempo de pago vencido",
+                        cuerpo=f"Tu viaje #{pid} fue cancelado tras {MINUTOS_EXPIRACION_PAGO_BNC} minutos sin confirmación de Pago Móvil BNC.",
+                        tipo="viaje_cancelado",
+                        data_extra={'pedido_id': pid},
+                        rol_destino="cliente",
+                    )
+    except Exception as e:
+        db.session.rollback()
+        print(f"⚠️ Aviso expirando pagos BNC vencidos: {e}", flush=True)
+
+
 def _obtener_carrera_activa_conductor(conductor_user_id):
-    """Devuelve el pedido en curso ('aceptado' o 'en camino') del conductor, o None si está libre."""
+    """Devuelve el pedido en curso ('aceptado', 'esperando_pago' o 'en camino') del conductor, o None si está libre."""
     if not conductor_user_id:
         return None
+    _expirar_pagos_bnc_vencidos()
     try:
         return Pedido.query.filter(
             Pedido.repartidor_id == int(conductor_user_id),
-            Pedido.estado.in_(['aceptado', 'en camino'])
+            Pedido.estado.in_(['aceptado', 'esperando_pago', 'en camino'])
         ).order_by(Pedido.fecha_creacion.desc()).first()
     except (ValueError, TypeError):
         return None
@@ -413,8 +492,11 @@ def _notificar_conductores_nueva_carrera(pedido, tipo_vehiculo, distancia_km, or
             Usuario.fcm_token != ''
         ).all()
 
+        meta_p = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
+        es_efectivo_viaje = es_metodo_efectivo(meta_p.get('metodo') or meta_p.get('metodo_pago'))
         etiqueta = 'CARRO' if tipo_vehiculo == 'carro' else 'MOTO'
-        titulo = f"¡Nueva carrera {etiqueta} • ${float(total_usd):.2f}!"
+        metodo_tag = 'EFECTIVO' if es_efectivo_viaje else 'PAGO MÓVIL BNC'
+        titulo = f"¡Nueva carrera {etiqueta} • ${float(total_usd):.2f} ({metodo_tag})!"
         cuerpo = f"Ruta: {origen} -> {destino}"
 
         enviados = 0
@@ -427,8 +509,9 @@ def _notificar_conductores_nueva_carrera(pedido, tipo_vehiculo, distancia_km, or
                 continue
             if _usuarios_bloqueados_mutuamente(pedido.id_usuario, u.id):
                 continue
-            # Bloqueo: no molestar ni ofrecer carreras a conductores que ya tienen una carrera en curso
             if _obtener_carrera_activa_conductor(u.id) is not None:
+                continue
+            if es_efectivo_viaje and _calcular_saldo_contable_conductor(u.id) <= -TOPE_DEUDA_EFECTIVO_USD:
                 continue
 
             cond = Conductor.query.filter_by(user_id=u.id).first()
@@ -630,6 +713,29 @@ def obtener_tasa_bcv_actual(forzar=False):
 def es_metodo_efectivo(metodo_texto):
     m = str(metodo_texto or '').strip().lower()
     return any(k in m for k in ('efectivo', 'cash', 'mano', 'divisa fisica', 'divisa física'))
+
+
+def es_metodo_c2p(metodo_texto):
+    return 'c2p' in str(metodo_texto or '').strip().lower()
+
+
+def es_metodo_pos(metodo_texto):
+    m = str(metodo_texto or '').strip().lower()
+    return any(k in m for k in ('tarjeta', 'pos', 'punto de venta', 'crédito', 'credito'))
+
+
+def normalizar_telefono_ve(valor):
+    """Normaliza teléfonos VE (00584221233696, +584221233696, 0422-123-3696) a los últimos 10 dígitos (4221233696)."""
+    digitos = ''.join(filter(str.isdigit, str(valor or '')))
+    if len(digitos) >= 10:
+        return digitos[-10:]
+    return digitos
+
+
+def normalizar_cedula_ve(valor):
+    """Normaliza cédulas/RIF quitando letras y ceros a la izquierda (V020123456 -> 20123456)."""
+    digitos = ''.join(filter(str.isdigit, str(valor or '')))
+    return digitos.lstrip('0') or digitos
 
 
 def calcular_nivel_conductor(viajes_completados, promedio_estrellas):
@@ -1377,6 +1483,11 @@ def _registrar_asientos_de_viaje_entregado(pedido, tasa_override=0.0):
 
         if not tx_existente_cond:
             num_recibo_cond = f"JAYDI-DRV-{pedido.id}-{uuid.uuid4().hex[:6].upper()}"
+            # En efectivo: el conductor cobró el 100% en mano y se debita -15% de comisión de su monedero.
+            # En digital (BNC): THE JAYDI'S C.A. cobró 100% y acredita +85% al monedero del conductor.
+            impacto_wallet_usd = -comision_usd if efectivo else neto_conductor_usd
+            impacto_wallet_ves = -comision_ves if efectivo else neto_conductor_ves
+
             recibo_conductor = {
                 "tipo_documento": "RECIBO DE LIQUIDACIÓN DE CARRERA (CONDUCTOR)",
                 "numero_recibo": num_recibo_cond,
@@ -1392,20 +1503,21 @@ def _registrar_asientos_de_viaje_entregado(pedido, tasa_override=0.0):
                 "distancia_km": distancia_km,
                 "metodo_pago": metodo_pago,
                 "es_efectivo": efectivo,
+                "referencia_bnc": meta.get('referencia') or '',
                 "cliente_nombre": cliente_nombre,
                 "conductor": conductor_snap,
                 "monto_bruto_usd": monto_bruto,
                 "comision_porcentaje": comision_pct,
                 "comision_usd": comision_usd,
                 "monto_neto_usd": neto_conductor_usd,
-                "acreditado_a_monedero_usd": 0.0 if efectivo else neto_conductor_usd,
+                "acreditado_a_monedero_usd": impacto_wallet_usd,
                 "monto_bruto_ves": monto_bruto_ves,
                 "comision_ves": comision_ves,
                 "monto_neto_ves": neto_conductor_ves,
                 "nota_contable": (
-                    "Cobrado en efectivo directamente al cliente (no suma al monedero retirable)."
+                    f"Cobrado en efectivo (${monto_bruto:.2f} en mano). Se descuenta -{comision_pct:.0f}% (-${comision_usd:.2f}) de comisión de plataforma de tu monedero."
                     if efectivo
-                    else f"Pago digital acreditado al monedero con deducción de -{comision_pct:.0f}% por uso de plataforma."
+                    else f"Pago digital BNC verificado. Acreditado +${neto_conductor_usd:.2f} al monedero tras -{comision_pct:.0f}% por uso de plataforma."
                 )
             }
 
@@ -1416,18 +1528,22 @@ def _registrar_asientos_de_viaje_entregado(pedido, tasa_override=0.0):
                 contraparte_nombre=cliente_nombre,
                 tipo=tipo_tx_cond,
                 es_efectivo=efectivo,
-                afecta_saldo=(not efectivo),
+                afecta_saldo=True,
                 monto_bruto_usd=monto_bruto,
                 comision_porcentaje=comision_pct,
                 comision_usd=comision_usd,
-                monto_neto_usd=0.0 if efectivo else neto_conductor_usd,
+                monto_neto_usd=impacto_wallet_usd,
                 tasa_bcv=tasa,
                 monto_bruto_ves=monto_bruto_ves,
                 comision_ves=comision_ves,
-                monto_neto_ves=0.0 if efectivo else neto_conductor_ves,
+                monto_neto_ves=impacto_wallet_ves,
                 metodo_pago=metodo_pago,
                 numero_recibo=num_recibo_cond,
-                descripcion=f"{cliente_nombre} pagó ${monto_bruto:.2f} por {tipo_servicio} ({destino})",
+                descripcion=(
+                    f"Efectivo en mano ${monto_bruto:.2f} ({cliente_nombre}) • Comisión -{comision_pct:.0f}% (-${comision_usd:.2f})"
+                    if efectivo
+                    else f"{cliente_nombre} pagó ${monto_bruto:.2f} por {tipo_servicio} ({destino})"
+                ),
                 estado='confirmado',
                 datos_recibo=recibo_conductor,
                 created_at=pedido.fecha_culminacion or pedido.fecha_creacion or datetime.utcnow()
@@ -1499,7 +1615,8 @@ def _registrar_asientos_de_viaje_entregado(pedido, tasa_override=0.0):
     return tx_conductor
 
 
-def _registrar_propina_en_ledger(pedido, propina_usd, metodo_pago_propina="Pago Móvil", tasa_override=0.0):
+def _registrar_propina_en_ledger(pedido, propina_usd, metodo_pago_propina="Efectivo", tasa_override=0.0, tx_bnc_verificada=None):
+    """ANTI-FRAUDE: solo acredita saldo retirable si existe un pago BNC real verificado; de lo contrario registra propina directa en efectivo."""
     monto_propina = round(float(propina_usd or 0.0), 2)
     if monto_propina <= 0:
         return False, "El monto de la propina debe ser mayor a $0.00", None
@@ -1514,6 +1631,10 @@ def _registrar_propina_en_ledger(pedido, propina_usd, metodo_pago_propina="Pago 
     ).first()
     if ya_existe:
         return False, "Esta carrera ya tiene una propina registrada", ya_existe
+
+    acreditable_wallet = tx_bnc_verificada is not None
+    es_efectivo_tip = not acreditable_wallet
+    metodo_final = metodo_pago_propina if acreditable_wallet else "Efectivo (directo al conductor)"
 
     tasa = float(tasa_override or 0.0)
     if tasa <= 0:
@@ -1550,19 +1671,23 @@ def _registrar_propina_en_ledger(pedido, propina_usd, metodo_pago_propina="Pago 
         "tipo_servicio": "Propina de Cliente",
         "origen": origen,
         "destino": destino,
-        "metodo_pago": metodo_pago_propina,
-        "es_efectivo": False,
+        "metodo_pago": metodo_final,
+        "es_efectivo": es_efectivo_tip,
         "cliente_nombre": cliente_nombre,
         "conductor": conductor_snap,
         "monto_bruto_usd": monto_propina,
         "comision_porcentaje": 0.0,
         "comision_usd": 0.0,
         "monto_neto_usd": monto_propina,
-        "acreditado_a_monedero_usd": monto_propina,
+        "acreditado_a_monedero_usd": monto_propina if acreditable_wallet else 0.0,
         "monto_bruto_ves": monto_ves,
         "comision_ves": 0.0,
         "monto_neto_ves": monto_ves,
-        "nota_contable": "Propina acreditada al 100% en tu monedero (0% de comisión)."
+        "nota_contable": (
+            "Propina BNC verificada y acreditada al 100% en tu monedero (0% comisión)."
+            if acreditable_wallet
+            else "Propina directa en efectivo al conductor (100% en mano; no modifica el saldo retirable)."
+        )
     }
 
     tx_drv = WalletTransaccion(
@@ -1571,19 +1696,19 @@ def _registrar_propina_en_ledger(pedido, propina_usd, metodo_pago_propina="Pago 
         pedido_id=pedido.id,
         contraparte_nombre=cliente_nombre,
         tipo='propina_recibida',
-        es_efectivo=False,
-        afecta_saldo=True,
+        es_efectivo=es_efectivo_tip,
+        afecta_saldo=acreditable_wallet,
         monto_bruto_usd=monto_propina,
         comision_porcentaje=0.0,
         comision_usd=0.0,
-        monto_neto_usd=monto_propina,
+        monto_neto_usd=monto_propina if acreditable_wallet else 0.0,
         tasa_bcv=tasa,
         monto_bruto_ves=monto_ves,
         comision_ves=0.0,
-        monto_neto_ves=monto_ves,
-        metodo_pago=metodo_pago_propina,
+        monto_neto_ves=monto_ves if acreditable_wallet else 0.0,
+        metodo_pago=metodo_final,
         numero_recibo=num_recibo_drv,
-        descripcion=f"{cliente_nombre} te dejó una propina de ${monto_propina:.2f}",
+        descripcion=f"{cliente_nombre} te dejó una propina de ${monto_propina:.2f} ({metodo_final})",
         estado='confirmado',
         datos_recibo=recibo_tip_conductor,
         created_at=ahora_utc
@@ -1594,7 +1719,7 @@ def _registrar_propina_en_ledger(pedido, propina_usd, metodo_pago_propina="Pago 
     recibo_tip_cliente = dict(recibo_tip_conductor)
     recibo_tip_cliente["tipo_documento"] = "COMPROBANTE DE PROPINA ENVIADA (CLIENTE)"
     recibo_tip_cliente["numero_recibo"] = num_recibo_cli
-    recibo_tip_cliente["nota_contable"] = f"Propina entregada íntegramente al conductor {conductor_snap['nombre_completo']}."
+    recibo_tip_cliente["nota_contable"] = f"Propina entregada al conductor {conductor_snap['nombre_completo']} ({metodo_final})."
 
     tx_cli = WalletTransaccion(
         user_id=pedido.id_usuario,
@@ -1602,7 +1727,7 @@ def _registrar_propina_en_ledger(pedido, propina_usd, metodo_pago_propina="Pago 
         pedido_id=pedido.id,
         contraparte_nombre=conductor_snap["nombre_completo"],
         tipo='propina_enviada_cliente',
-        es_efectivo=False,
+        es_efectivo=es_efectivo_tip,
         afecta_saldo=False,
         monto_bruto_usd=monto_propina,
         comision_porcentaje=0.0,
@@ -1612,16 +1737,16 @@ def _registrar_propina_en_ledger(pedido, propina_usd, metodo_pago_propina="Pago 
         monto_bruto_ves=monto_ves,
         comision_ves=0.0,
         monto_neto_ves=monto_ves,
-        metodo_pago=metodo_pago_propina,
+        metodo_pago=metodo_final,
         numero_recibo=num_recibo_cli,
-        descripcion=f"Propina enviada a {conductor_snap['nombre_completo']} (Viaje #{pedido.id})",
+        descripcion=f"Propina para {conductor_snap['nombre_completo']} (Viaje #{pedido.id})",
         estado='confirmado',
         datos_recibo=recibo_tip_cliente,
         created_at=ahora_utc
     )
     db.session.add(tx_cli)
 
-    return True, "Propina acreditada al monedero del conductor", tx_drv
+    return True, "Propina registrada correctamente", tx_drv
 
 
 def _sincronizar_historial_previo_usuario(user_id, rol='conductor'):
@@ -2017,11 +2142,13 @@ def obtener_wallet_conductor(user_id):
 
         saldo_contable = _calcular_saldo_contable_conductor(user_id)
         deuda_apelaciones = round(abs(saldo_contable), 2) if saldo_contable < 0 else 0.0
+        bloqueado_efectivo = saldo_contable <= -TOPE_DEUDA_EFECTIVO_USD
 
         total_ganado_historico = 0.0
         total_ganado_semana = 0.0
         total_propinas = 0.0
         total_comisiones = 0.0
+        total_comisiones_efectivo = 0.0
         total_efectivo_cobrado = 0.0
         total_descuentos_apelacion = 0.0
 
@@ -2032,12 +2159,15 @@ def obtener_wallet_conductor(user_id):
                 if tx.created_at and tx.created_at >= inicio_semana_utc:
                     total_ganado_semana += float(tx.monto_neto_usd or 0.0)
             elif tx.tipo == 'propina_recibida':
-                total_ganado_historico += float(tx.monto_neto_usd or 0.0)
-                total_propinas += float(tx.monto_neto_usd or 0.0)
-                if tx.created_at and tx.created_at >= inicio_semana_utc:
-                    total_ganado_semana += float(tx.monto_neto_usd or 0.0)
+                total_propinas += float(tx.monto_bruto_usd or 0.0)
+                if tx.afecta_saldo:
+                    total_ganado_historico += float(tx.monto_neto_usd or 0.0)
+                    if tx.created_at and tx.created_at >= inicio_semana_utc:
+                        total_ganado_semana += float(tx.monto_neto_usd or 0.0)
             elif tx.tipo == 'carrera_efectivo':
                 total_efectivo_cobrado += float(tx.monto_bruto_usd or 0.0)
+                total_comisiones += float(tx.comision_usd or 0.0)
+                total_comisiones_efectivo += float(tx.comision_usd or 0.0)
             elif tx.tipo == 'descuento_apelacion':
                 total_descuentos_apelacion += abs(float(tx.monto_neto_usd or 0.0))
 
@@ -2145,6 +2275,9 @@ def obtener_wallet_conductor(user_id):
             "actividad_semanal": actividad_semanal,
             "rif_empresa": EMPRESA_RIF,
             "comision_porcentaje": COMISION_PLATAFORMA_PCT,
+            "tope_deuda_efectivo_usd": TOPE_DEUDA_EFECTIVO_USD,
+            "bloqueado_efectivo": bloqueado_efectivo,
+            "total_comisiones_efectivo_usd": round(total_comisiones_efectivo, 2),
             "tasa_bcv": tasa_bcv,
             "fuente_bcv": fuente_bcv,
             "fecha_tasa_bcv": ahora_ve.strftime("%d/%m/%Y"),
@@ -3736,16 +3869,34 @@ def solicitar_viaje_o_envio():
             else:
                 total_usd = round(max(KM_MINIMO_MOTO, distancia_km_num) * TARIFA_MOTO_KM_USD, 2)
 
-        tasa_bcv_req = float(datos.get('tasa_bcv', 0.0) or 0.0)
-        if tasa_bcv_req <= 0:
-            tasa_bcv_req, _ = obtener_tasa_bcv_actual()
+        metodo_pago_req = str(datos.get('metodo_pago') or 'Pago Móvil BNC').strip()
+        if es_metodo_c2p(metodo_pago_req) and not BNC_API_C2P_ENABLED:
+            return jsonify({
+                "status": "error",
+                "codigo": "METODO_EN_ACTIVACION",
+                "mensaje": "Débito Inmediato C2P está en activación oficial con BNC. Usa Pago Móvil BNC o Efectivo."
+            }), 503
+        if es_metodo_pos(metodo_pago_req) and not BNC_API_POS_ENABLED:
+            return jsonify({
+                "status": "error",
+                "codigo": "METODO_EN_ACTIVACION",
+                "mensaje": "Tarjetas (POS Virtual) está en activación oficial con BNC. Usa Pago Móvil BNC o Efectivo."
+            }), 503
 
-        monto_ves_req = float(datos.get('monto_ves', 0.0) or 0.0)
-        if monto_ves_req <= 0 and tasa_bcv_req > 0:
-            monto_ves_req = round(total_usd * tasa_bcv_req, 2)
+        # Siempre calcular tasa BCV y monto en Bs desde el servidor para evitar manipulación
+        tasa_bcv_srv, _ = obtener_tasa_bcv_actual()
+        tasa_bcv_req = tasa_bcv_srv if tasa_bcv_srv > 0 else float(datos.get('tasa_bcv', 0.0) or 0.0)
+        monto_ves_req = round(total_usd * tasa_bcv_req, 2) if tasa_bcv_req > 0 else round(float(datos.get('monto_ves', 0.0) or 0.0), 2)
 
         fecha_programada = datos.get('fecha_programada')
         hora_programada = datos.get('hora_programada')
+        es_efec = es_metodo_efectivo(metodo_pago_req)
+        tel_pagador_inicial = str(
+            datos.get('telefono_pagador')
+            or usuario.telefono_pago_cliente
+            or usuario.telefono
+            or ''
+        ).strip()
 
         info_extra = {
             "tipo_servicio": tipo_servicio,
@@ -3756,7 +3907,10 @@ def solicitar_viaje_o_envio():
             "longitud_origen": lon_origen,
             "latitud_destino": lat_destino,
             "longitud_destino": lon_destino,
-            "metodo": datos.get('metodo_pago', 'Pago Móvil'),
+            "metodo": metodo_pago_req,
+            "es_efectivo": es_efec,
+            "pago_estado": "efectivo_al_finalizar" if es_efec else "pendiente_conductor",
+            "telefono_pagador": tel_pagador_inicial,
             "tasa_bcv": tasa_bcv_req,
             "monto_ves": monto_ves_req,
             "distancia_km": f"{distancia_km_num:.2f}",
@@ -3832,20 +3986,22 @@ def obtener_mis_viajes_cliente(usuario_id):
 
         rol = request.args.get('rol', '').strip().lower()
 
+        _expirar_pagos_bnc_vencidos()
+
         if rol == 'conductor':
             viajes = Pedido.query.filter(
                 Pedido.repartidor_id == usuario_id,
-                Pedido.estado.in_(['aceptado', 'en camino', 'agendado'])
+                Pedido.estado.in_(['aceptado', 'esperando_pago', 'en camino', 'agendado'])
             ).order_by(Pedido.fecha_creacion.desc()).all()
         elif rol == 'cliente':
             viajes = Pedido.query.filter(
                 Pedido.id_usuario == usuario_id,
-                Pedido.estado.in_(['pendiente', 'aceptado', 'en camino', 'agendado'])
+                Pedido.estado.in_(['pendiente', 'aceptado', 'esperando_pago', 'en camino', 'agendado'])
             ).order_by(Pedido.fecha_creacion.desc()).all()
         else:
             viajes = Pedido.query.filter(
                 or_(Pedido.id_usuario == usuario_id, Pedido.repartidor_id == usuario_id),
-                Pedido.estado.in_(['pendiente', 'aceptado', 'en camino', 'agendado'])
+                Pedido.estado.in_(['pendiente', 'aceptado', 'esperando_pago', 'en camino', 'agendado'])
             ).order_by(Pedido.fecha_creacion.desc()).all()
 
         resultado = []
@@ -3867,7 +4023,15 @@ def obtener_mis_viajes_cliente(usuario_id):
                 "destino": meta.get("destino", v.direccion_entrega),
                 "tipo_servicio": meta.get("tipo_servicio", "Viajes"),
                 "tipo_vehiculo": _extraer_tipo_vehiculo_pedido(v),
-                "metodo_pago": meta.get("metodo", "Pago Móvil"),
+                "metodo_pago": meta.get("metodo", "Pago Móvil BNC"),
+                "es_efectivo": es_metodo_efectivo(meta.get("metodo", "Pago Móvil BNC")),
+                "pago_estado": meta.get("pago_estado", "pagado" if v.estado == 'en camino' else v.estado),
+                "pago_confirmado": meta.get("pago_estado") == "pagado",
+                "pago_segundos_restantes": _segundos_restantes_pago(meta) if v.estado == 'esperando_pago' else 0,
+                "pago_referencia": str(meta.get("referencia") or ""),
+                "telefono_pagador": str(meta.get("telefono_pagador") or ""),
+                "tasa_bcv": float(v.tasa_bcv_cierre or meta.get("tasa_bcv") or 0.0),
+                "tiene_conductor": v.repartidor_id is not None,
                 "distancia_km": meta.get("distancia_km", "--"),
                 "duracion_min": meta.get("duracion_min", 5),
                 "total": float(v.total),
@@ -3911,13 +4075,6 @@ def cancelar_viaje():
         telefono_pago = str(datos.get('telefono_pago') or '').strip()
         guardar_pago_movil = datos.get('guardar_pago_movil', True)
 
-        if not razon or len(razon) < 3:
-            return jsonify({
-                "status": "error",
-                "exito": False,
-                "mensaje": "Debes explicar el motivo de la cancelación para enviarlo a revisión/apelación."
-            }), 400
-
         pedido = _get_by_id(Pedido, pedido_id)
         if not pedido:
             return jsonify({"status": "error", "exito": False, "mensaje": "Viaje no encontrado"}), 404
@@ -3932,10 +4089,75 @@ def cancelar_viaje():
             return jsonify({
                 "status": "error",
                 "exito": False,
-                "mensaje": "Este viaje ya fue cancelado y enviado a revisión previamente."
+                "mensaje": "Este viaje ya fue cancelado previamente."
             }), 409
 
         repartidor_previo_id = pedido.repartidor_id
+        sin_compromiso_pago = (
+            pedido.estado == 'pendiente'
+            or pedido.repartidor_id is None
+            or pedido.estado == 'esperando_pago'
+        )
+
+        # Cancelación limpia sin apelación cuando nadie ha aceptado o aún no se ha pagado
+        if sin_compromiso_pago:
+            razon_limpia = razon if len(razon) >= 3 else (
+                'Cancelado antes de asignar conductor' if pedido.repartidor_id is None else 'Cancelado antes de completar el pago BNC'
+            )
+            pedido.estado = 'cancelado'
+            pedido.repartidor_id = None
+            pedido.razon_cancelacion = f"{rol.capitalize() or 'Usuario'}: {razon_limpia}"
+            meta_c = dict(pedido.datos_pago) if isinstance(pedido.datos_pago, dict) else {}
+            meta_c['pago_estado'] = 'cancelado'
+            pedido.datos_pago = dict(meta_c)
+            db.session.commit()
+
+            socketio.emit('viaje_cancelado', {
+                'pedido_id': pedido.id,
+                'rol': rol,
+                'razon': razon_limpia,
+                'repartidor_id': repartidor_previo_id,
+                'cliente_id': pedido.id_usuario,
+                'estado': 'cancelado',
+                'apelacion_id': None,
+            })
+
+            if rol == 'cliente' and repartidor_previo_id:
+                cond_u = _get_by_id(Usuario, repartidor_previo_id)
+                if cond_u:
+                    _enviar_push_a_usuario(
+                        cond_u,
+                        titulo="ℹ️ Solicitud cancelada antes del pago",
+                        cuerpo=f"El cliente canceló el viaje #{pedido.id} antes de pagar. Tu radar quedó libre.",
+                        tipo="viaje_cancelado",
+                        data_extra={'pedido_id': pedido.id},
+                    )
+            elif rol == 'conductor':
+                cli_u = _get_by_id(Usuario, pedido.id_usuario)
+                if cli_u:
+                    _enviar_push_a_usuario(
+                        cli_u,
+                        titulo="ℹ️ Conductor liberó la solicitud",
+                        cuerpo=f"El conductor canceló antes del pago del viaje #{pedido.id}. Puedes solicitar otro viaje sin cargos.",
+                        tipo="viaje_cancelado",
+                        data_extra={'pedido_id': pedido.id},
+                        rol_destino="cliente",
+                    )
+
+            return jsonify({
+                "status": "success",
+                "exito": True,
+                "apelacion_creada": False,
+                "apelacion_id": None,
+                "mensaje": "Solicitud cancelada correctamente (sin cargos ni apelación)."
+            }), 200
+
+        if not razon or len(razon) < 3:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "Debes explicar el motivo de la cancelación para enviarlo a revisión/apelación."
+            }), 400
 
         if rol == 'cliente':
             pedido.estado = 'cancelado'
@@ -4033,6 +4255,30 @@ def completar_viaje_driver():
         if not pedido:
             return jsonify({"status": "error", "mensaje": "Viaje no encontrado"}), 404
 
+        if pedido.estado == 'cancelado':
+            return jsonify({"status": "error", "mensaje": "Este viaje fue cancelado y no se puede culminar."}), 400
+
+        if not pedido.repartidor_id and not repartidor_id:
+            return jsonify({
+                "status": "error",
+                "codigo": "SIN_CONDUCTOR",
+                "mensaje": "Ningún conductor ha aceptado este viaje todavía. Si ya no lo necesitas, usa Cancelar búsqueda."
+            }), 400
+
+        if pedido.estado == 'pendiente':
+            return jsonify({
+                "status": "error",
+                "codigo": "SIN_CONDUCTOR",
+                "mensaje": "No puedes culminar una solicitud que sigue buscando conductor."
+            }), 400
+
+        if pedido.estado == 'esperando_pago':
+            return jsonify({
+                "status": "error",
+                "codigo": "PAGO_PENDIENTE",
+                "mensaje": "Este viaje todavía está esperando la confirmación de Pago Móvil BNC."
+            }), 400
+
         ya_estaba_entregado = (pedido.estado == 'entregado')
         pedido.estado = 'entregado'
         if not pedido.fecha_culminacion:
@@ -4067,7 +4313,7 @@ def completar_viaje_driver():
             except (ValueError, TypeError):
                 monto_prop = 0.0
             if 0 < monto_prop <= 500:
-                ok_tip, _, _ = _registrar_propina_en_ledger(pedido, monto_prop, metodo_pago_propina=metodo_propina)
+                ok_tip, _, _ = _registrar_propina_en_ledger(pedido, monto_prop, metodo_pago_propina=metodo_propina, tx_bnc_verificada=None)
                 if ok_tip:
                     propina_acreditada = monto_prop
 
@@ -4263,20 +4509,33 @@ def obtener_resenas_y_alertas_usuario(usuario_id):
 def obtener_pedido(pedido_id):
     try:
         pedido = _get_by_id(Pedido, pedido_id)
+        _expirar_pagos_bnc_vencidos()
+        pedido = _get_by_id(Pedido, pedido_id)
         if pedido:
             cliente = _get_by_id(Usuario, pedido.id_usuario)
             repartidor = _get_by_id(Usuario, pedido.repartidor_id) if pedido.repartidor_id else None
             meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
+            metodo_p = str(meta.get("metodo") or "Pago Móvil BNC")
 
             return jsonify({
                 "id": pedido.id,
                 "cliente_id": pedido.id_usuario,
                 "repartidor_id": pedido.repartidor_id,
+                "tiene_conductor": pedido.repartidor_id is not None,
                 "direccion": pedido.direccion_entrega,
                 "origen": meta.get("origen", "Ubicación del cliente"),
                 "destino": meta.get("destino", pedido.direccion_entrega),
                 "tipo_servicio": meta.get("tipo_servicio", "Viajes"),
                 "tipo_vehiculo": _extraer_tipo_vehiculo_pedido(pedido),
+                "metodo_pago": metodo_p,
+                "es_efectivo": es_metodo_efectivo(metodo_p),
+                "pago_estado": meta.get("pago_estado", "pagado" if pedido.estado == 'en camino' else pedido.estado),
+                "pago_confirmado": meta.get("pago_estado") == "pagado",
+                "pago_segundos_restantes": _segundos_restantes_pago(meta) if pedido.estado == 'esperando_pago' else 0,
+                "pago_referencia": str(meta.get("referencia") or ""),
+                "telefono_pagador": str(meta.get("telefono_pagador") or ""),
+                "tasa_bcv": float(pedido.tasa_bcv_cierre or meta.get("tasa_bcv") or 0.0),
+                "monto_ves": float(meta.get("monto_ves") or 0.0),
                 "distancia_km": meta.get("distancia_km", "--"),
                 "latitud_origen": float(meta.get("latitud_origen", pedido.latitud_actual or 10.3444)),
                 "longitud_origen": float(meta.get("longitud_origen", pedido.longitud_actual or -67.0433)),
@@ -4320,6 +4579,14 @@ def pedidos_disponibles():
         ).strip()
 
         # Si el conductor consultando ya tiene una carrera en curso, no le devolvemos carreras nuevas inmediatas
+        _expirar_pagos_bnc_vencidos()
+        bloqueado_efectivo_rep = False
+        if repartidor_id_q:
+            try:
+                bloqueado_efectivo_rep = _calcular_saldo_contable_conductor(int(repartidor_id_q)) <= -TOPE_DEUDA_EFECTIVO_USD
+            except (ValueError, TypeError):
+                bloqueado_efectivo_rep = False
+
         if repartidor_id_q and tipo != 'agendados':
             if _obtener_carrera_activa_conductor(repartidor_id_q) is not None:
                 return jsonify([]), 200
@@ -4368,6 +4635,11 @@ def pedidos_disponibles():
                 if vehiculo_pedido != 'moto':
                     continue
 
+            metodo_p = str(meta.get("metodo") or "Pago Móvil BNC")
+            es_efec_p = es_metodo_efectivo(metodo_p)
+            if bloqueado_efectivo_rep and es_efec_p:
+                continue
+
             cliente = _get_by_id(Usuario, p.id_usuario)
             resultado.append({
                 "id": p.id,
@@ -4377,6 +4649,9 @@ def pedidos_disponibles():
                 "destino": meta.get("destino", p.direccion_entrega),
                 "tipo_servicio": meta.get("tipo_servicio", "Viajes"),
                 "tipo_vehiculo": vehiculo_pedido,
+                "metodo_pago": metodo_p,
+                "es_efectivo": es_efec_p,
+                "monto_ves": float(meta.get("monto_ves") or 0.0),
                 "distancia_km": f"{dist_km:.2f}" if dist_km is not None else str(meta.get("distancia_km", "--")),
                 "total": p.total,
                 "estado": p.estado,
@@ -4470,27 +4745,95 @@ def aceptar_pedido(pedido_id=None):
                             "mensaje": "Esta carrera es para Moto. Debes tener Moto aprobada y activa en tu perfil."
                         }), 403
 
-            meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
+            meta = dict(pedido.datos_pago) if isinstance(pedido.datos_pago, dict) else {}
             es_agendado = (pedido.estado == 'agendado') or bool(meta.get("fecha_programada"))
+            metodo_p = str(meta.get("metodo") or meta.get("metodo_pago") or "Pago Móvil BNC").strip()
+            es_efec = es_metodo_efectivo(metodo_p)
+
+            if es_efec:
+                saldo_cond = _calcular_saldo_contable_conductor(repartidor.id)
+                if saldo_cond <= -TOPE_DEUDA_EFECTIVO_USD:
+                    return jsonify({
+                        "status": "error",
+                        "codigo": "DEUDA_EFECTIVO_EXCEDIDA",
+                        "mensaje": f"Tienes un saldo pendiente de ${saldo_cond:.2f} USD (tope -${TOPE_DEUDA_EFECTIVO_USD:.2f}). Acepta viajes con Pago Móvil BNC para cubrir tu saldo automáticamente."
+                    }), 403
+
+            requiere_pago_bnc = (not es_agendado) and (not es_efec) and (meta.get("pago_estado") != "pagado")
+            monto_ves_congelado = float(meta.get("monto_ves") or 0.0)
+            tasa_congelada = float(pedido.tasa_bcv_cierre or meta.get("tasa_bcv") or 0.0)
+
+            if requiere_pago_bnc:
+                tasa_actual, _ = obtener_tasa_bcv_actual()
+                if tasa_actual > 0:
+                    tasa_congelada = tasa_actual
+                if tasa_congelada > 0:
+                    monto_ves_congelado = round(float(pedido.total or 0.0) * tasa_congelada, 2)
+                expira_dt = datetime.utcnow() + timedelta(minutes=MINUTOS_EXPIRACION_PAGO_BNC)
+                meta["tasa_bcv"] = tasa_congelada
+                meta["monto_ves"] = monto_ves_congelado
+                meta["pago_estado"] = "esperando_pago"
+                meta["pago_expira_ts"] = expira_dt.timestamp()
+                meta["pago_expira_ve"] = utc_a_venezuela_str(expira_dt, "%I:%M %p")
+                pedido.tasa_bcv_cierre = tasa_congelada
+                pedido.datos_pago = dict(meta)
+                nuevo_estado = 'esperando_pago'
+            else:
+                meta["pago_estado"] = "efectivo_al_finalizar" if es_efec else meta.get("pago_estado", "pagado")
+                pedido.datos_pago = dict(meta)
+                nuevo_estado = 'agendado' if es_agendado else 'en camino'
 
             pedido.repartidor_id = int(repartidor_id)
-            pedido.estado = 'agendado' if es_agendado else 'en camino'
+            pedido.estado = nuevo_estado
             db.session.commit()
 
-            # Notificar al cliente por FCM cuando un conductor acepta su solicitud
             cliente = _get_by_id(Usuario, pedido.id_usuario)
-            if cliente:
-                nombre_cond_formal = _formatear_nombre_con_genero(repartidor.nombre, repartidor.sexo)
-                _enviar_push_a_usuario(
-                    cliente,
-                    titulo="🚗 ¡Conductor asignado en Jaydi!",
-                    cuerpo=f"{nombre_cond_formal} aceptó tu viaje #{pedido.id} y ya va en camino.",
-                    tipo="viaje_aceptado",
-                    data_extra={'pedido_id': pedido.id},
-                    rol_destino="cliente",
-                )
+            nombre_cond_formal = _formatear_nombre_con_genero(repartidor.nombre, repartidor.sexo)
 
-            return jsonify({"status": "success", "mensaje": "Pedido aceptado con éxito", "message": "¡Pedido aceptado!"}), 200
+            if requiere_pago_bnc:
+                socketio.emit('viaje_esperando_pago', {
+                    'pedido_id': pedido.id,
+                    'cliente_id': pedido.id_usuario,
+                    'repartidor_id': repartidor.id,
+                    'repartidor_nombre': repartidor.nombre,
+                    'monto_usd': float(pedido.total or 0.0),
+                    'monto_ves': monto_ves_congelado,
+                    'tasa_bcv': tasa_congelada,
+                    'segundos_restantes': MINUTOS_EXPIRACION_PAGO_BNC * 60,
+                })
+                if cliente:
+                    _enviar_push_a_usuario(
+                        cliente,
+                        titulo="💳 ¡Conductor asignado! Completa tu Pago Móvil BNC",
+                        cuerpo=f"{nombre_cond_formal} aceptó tu viaje #{pedido.id}. Transfiere Bs. {monto_ves_congelado:,.2f} al 0422-3344991 (BNC) en {MINUTOS_EXPIRACION_PAGO_BNC} min.",
+                        tipo="viaje_esperando_pago",
+                        data_extra={'pedido_id': pedido.id, 'monto_ves': f"{monto_ves_congelado:.2f}"},
+                        rol_destino="cliente",
+                    )
+            else:
+                if cliente:
+                    _enviar_push_a_usuario(
+                        cliente,
+                        titulo="🚗 ¡Conductor asignado en Jaydi!",
+                        cuerpo=f"{nombre_cond_formal} aceptó tu viaje #{pedido.id} y ya va en camino.",
+                        tipo="viaje_aceptado",
+                        data_extra={'pedido_id': pedido.id},
+                        rol_destino="cliente",
+                    )
+
+            return jsonify({
+                "status": "success",
+                "estado_nuevo": nuevo_estado,
+                "requiere_pago": requiere_pago_bnc,
+                "monto_ves": monto_ves_congelado,
+                "segundos_restantes": MINUTOS_EXPIRACION_PAGO_BNC * 60 if requiere_pago_bnc else 0,
+                "mensaje": (
+                    f"Carrera aceptada. Esperando confirmación de Pago Móvil BNC (Bs. {monto_ves_congelado:,.2f}) antes de iniciar."
+                    if requiere_pago_bnc
+                    else "Pedido aceptado con éxito"
+                ),
+                "message": "¡Pedido aceptado!"
+            }), 200
         return jsonify({"status": "error", "mensaje": "Pedido no encontrado o ya no disponible", "error": "Pedido ya no disponible"}), 404
     except Exception as e:
         db.session.rollback()
@@ -4501,15 +4844,27 @@ def aceptar_pedido(pedido_id=None):
 @app.route('/estado_pedido/<int:id_pedido>', methods=['GET'])
 def estado_pedido(id_pedido):
     try:
+        _expirar_pagos_bnc_vencidos()
         pedido = _get_by_id(Pedido, id_pedido)
         if pedido:
             cliente = _get_by_id(Usuario, pedido.id_usuario)
             repartidor = _get_by_id(Usuario, pedido.repartidor_id) if pedido.repartidor_id else None
             meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
+            metodo_p = str(meta.get("metodo") or "Pago Móvil BNC")
 
             return jsonify({
                 "id": pedido.id,
                 "estado": pedido.estado,
+                "tiene_conductor": pedido.repartidor_id is not None,
+                "metodo_pago": metodo_p,
+                "es_efectivo": es_metodo_efectivo(metodo_p),
+                "pago_estado": meta.get("pago_estado", "pagado" if pedido.estado == 'en camino' else pedido.estado),
+                "pago_confirmado": meta.get("pago_estado") == "pagado",
+                "pago_segundos_restantes": _segundos_restantes_pago(meta) if pedido.estado == 'esperando_pago' else 0,
+                "pago_referencia": str(meta.get("referencia") or ""),
+                "telefono_pagador": str(meta.get("telefono_pagador") or ""),
+                "tasa_bcv": float(pedido.tasa_bcv_cierre or meta.get("tasa_bcv") or 0.0),
+                "monto_ves": float(meta.get("monto_ves") or 0.0),
                 "origen": meta.get("origen", "Ubicación del cliente"),
                 "destino": meta.get("destino", pedido.direccion_entrega),
                 "tipo_servicio": meta.get("tipo_servicio", "Viajes"),
@@ -5897,6 +6252,260 @@ def extraer_campo_bnc(datos, nombres_exactos, subcadenas=None):
     return None
 
 
+def _extraer_datos_snp_bnc_real(item):
+    """
+    Parser exacto basado en el payload real de BNC SNP (certificado el 02/12/2026):
+      PaymentType, OriginBankReference, DestinyBankReference, Amount, CurrencyCode ('0928'->'VES'),
+      OriginBankCode, DestinyBankCode, ClientPhone ('0058...'), ClientID, DebtorID, CommercePhone, Concept, Date, Hour.
+    NUNCA confunde CommercePhone con ClientPhone ni OriginBankReference con OriginBankCode.
+    """
+    if not isinstance(item, dict):
+        return None
+
+    # Mapa case-insensitive plano + 1 nivel anidado si el payload viene envuelto
+    plano = {}
+    def _collect(obj):
+        if not isinstance(obj, dict):
+            return
+        for k, v in obj.items():
+            if isinstance(v, dict):
+                _collect(v)
+            elif v is not None and not isinstance(v, list):
+                kn = str(k).lower().replace('_', '').replace('-', '')
+                if kn not in plano and str(v).strip() != '':
+                    plano[kn] = str(v).strip()
+    _collect(item)
+
+    def _pick(*claves):
+        for c in claves:
+            cn = c.lower().replace('_', '').replace('-', '')
+            if cn in plano:
+                return plano[cn]
+        return ''
+
+    ref_origen = _pick(
+        'OriginBankReference', 'referencia', 'reference', 'nroreferencia',
+        'numeroreferencia', 'referencenumber', 'referencea', 'controlnumber', 'ref'
+    )
+    ref_destino = _pick('DestinyBankReference', 'referenceb', 'referencec', 'codigoreferencia')
+    referencia_principal = ref_origen or ref_destino or _pick('transactionid', 'movementid', 'idtransaccion', 'idmovimiento', 'id')
+
+    payment_type = (_pick('PaymentType', 'tipopago', 'tipooperacion') or 'P2C').upper()[:20]
+    monto_raw = _pick('Amount', 'monto', 'valor', 'importe', 'total', 'montotransaccion', 'montoves')
+    monto = parsear_monto_bnc(monto_raw)
+
+    currency_raw = (_pick('CurrencyCode', 'moneda', 'currency', 'tipomoneda', 'divisa') or 'VES').upper()
+    if currency_raw in ('0928', '928', 'BS', 'BS.', 'BS.S', 'BS.D', 'VEF'):
+        moneda = 'VES'
+    else:
+        moneda = currency_raw[:10]
+
+    # NUNCA tomar CommercePhone como teléfono del cliente pagador
+    telefono_emisor = _pick(
+        'ClientPhone', 'telefonoemisor', 'telefonoorigen', 'debtorphone',
+        'telefono', 'phone', 'phonenumber', 'cellphone', 'celular', 'nrotelefono'
+    )
+    # NUNCA tomar DestinyBankCode ni OriginBankReference como banco emisor
+    banco_emisor = _pick(
+        'OriginBankCode', 'bancoemisor', 'bancoorigen', 'debtorbank',
+        'codigobanco', 'bankcode', 'banco', 'bank'
+    )
+    cedula_emisor = _pick('ClientID', 'DebtorID', 'cedula', 'cedulapagador', 'clientcedula')
+    concepto = _pick('Concept', 'concepto', 'descripcion')
+    fecha_bnc = _pick('Date', 'fecha')
+    hora_bnc = _pick('Hour', 'hora')
+
+    return {
+        "referencia": referencia_principal,
+        "ref_origen": ref_origen,
+        "ref_destino": ref_destino,
+        "payment_type": payment_type,
+        "monto": round(float(monto or 0.0), 2),
+        "moneda": moneda,
+        "telefono_emisor": telefono_emisor,
+        "telefono_norm": normalizar_telefono_ve(telefono_emisor),
+        "banco_emisor": banco_emisor,
+        "cedula_emisor": cedula_emisor,
+        "concepto": concepto,
+        "fecha_bnc": fecha_bnc,
+        "hora_bnc": hora_bnc,
+    }
+
+
+def _tx_coincide_referencia(tx, ref_digitos):
+    """Verifica coincidencia contra OriginBankReference o DestinyBankReference (mínimo 4 dígitos)."""
+    if not tx or len(ref_digitos) < 4:
+        return False
+    candidatas = [normalizar_digitos(tx.referencia or '')]
+    dc = tx.datos_completos if isinstance(tx.datos_completos, dict) else {}
+    for k in ('OriginBankReference', 'DestinyBankReference', 'referencia', 'reference'):
+        val = normalizar_digitos(dc.get(k, ''))
+        if val:
+            candidatas.append(val)
+    nc = tx.nota_consumo if isinstance(tx.nota_consumo, dict) else {}
+    for k in ('referencia_origen', 'referencia_destino', 'codigo_aprobacion'):
+        val = normalizar_digitos(nc.get(k, ''))
+        if val:
+            candidatas.append(val)
+
+    for cand in candidatas:
+        if len(cand) >= 4 and (
+            cand == ref_digitos
+            or cand.endswith(ref_digitos)
+            or ref_digitos.endswith(cand)
+        ):
+            return True
+    return False
+
+
+def _aprobar_pedido_con_transaccion_bnc(pedido, tx, origen_conciliacion="SNP_AUTO"):
+    """Concilia atómicamente una TransaccionBNC real con un Pedido y notifica en tiempo real a ambos roles."""
+    meta = dict(pedido.datos_pago) if isinstance(pedido.datos_pago, dict) else {}
+    ahora_ve_str = ahora_venezuela().strftime('%d/%m/%Y %H:%M:%S')
+
+    tx.pedido_id = pedido.id
+    nota = dict(tx.nota_consumo) if isinstance(tx.nota_consumo, dict) else {}
+    nota["pedido_id"] = pedido.id
+    nota["estado_transaccion"] = "APROBADA"
+    nota["conciliado_por"] = origen_conciliacion
+    nota["conciliado_en"] = ahora_ve_str
+    tx.nota_consumo = dict(nota)
+
+    meta["pago_estado"] = "pagado"
+    meta["referencia"] = tx.referencia
+    meta["referencia_bnc"] = tx.referencia
+    meta["monto_ves_pagado"] = round(float(tx.monto or 0.0), 2)
+    meta["telefono_emisor"] = tx.telefono_emisor or meta.get("telefono_pagador") or ""
+    meta["banco_emisor"] = tx.banco_emisor or ""
+    meta["pago_confirmado_en"] = ahora_ve_str
+    meta["conciliado_por"] = origen_conciliacion
+    pedido.datos_pago = dict(meta)
+
+    era_tienda = (pedido.estado == 'verificando_pago')
+    if era_tienda:
+        pedido.estado = 'pendiente'
+    elif pedido.estado == 'esperando_pago':
+        pedido.estado = 'en camino'
+
+    db.session.commit()
+
+    payload_evento = {
+        "ambiente": tx.ambiente,
+        "referencia": tx.referencia,
+        "monto": round(float(tx.monto or 0.0), 2),
+        "moneda": tx.moneda or "VES",
+        "pedido_id": pedido.id,
+        "cliente_id": pedido.id_usuario,
+        "repartidor_id": pedido.repartidor_id,
+        "estado_pedido": pedido.estado,
+        "conciliado_por": origen_conciliacion,
+        "nota_consumo": tx.nota_consumo,
+    }
+    socketio.emit('pago_bnc_aprobado', payload_evento)
+    socketio.emit('pago_bnc_aprobado', payload_evento, room=f"pedido_{pedido.id}")
+
+    # Notificar por FCM al conductor y al cliente
+    if era_tienda:
+        try:
+            _notificar_conductores_nueva_carrera(
+                pedido,
+                tipo_vehiculo=_extraer_tipo_vehiculo_pedido(pedido),
+                distancia_km=_extraer_distancia_km_pedido(pedido) or 2.0,
+                origen=str(meta.get('origen') or 'Comercio Jaydi'),
+                destino=str(meta.get('destino') or pedido.direccion_entrega or 'Los Teques'),
+                total_usd=float(pedido.total or 0.0),
+            )
+        except Exception as e_push:
+            print(f"⚠️ Aviso push pedido tienda #{pedido.id}: {e_push}", flush=True)
+    else:
+        if pedido.repartidor_id:
+            cond_u = _get_by_id(Usuario, pedido.repartidor_id)
+            if cond_u:
+                _enviar_push_a_usuario(
+                    cond_u,
+                    titulo="✅ ¡Pago BNC confirmado • Inicia el viaje!",
+                    cuerpo=f"Pago Móvil de Bs. {float(tx.monto or 0.0):,.2f} verificado para carrera #{pedido.id}. Ya puedes salir a buscar al cliente.",
+                    tipo="pago_bnc_aprobado",
+                    data_extra={'pedido_id': pedido.id, 'referencia': tx.referencia},
+                )
+        cli_u = _get_by_id(Usuario, pedido.id_usuario)
+        if cli_u:
+            _enviar_push_a_usuario(
+                cli_u,
+                titulo="✅ ¡Pago Móvil BNC aprobado!",
+                cuerpo=f"Recibimos Bs. {float(tx.monto or 0.0):,.2f} (Ref: {tx.referencia[-6:]}). Tu conductor ya va en camino.",
+                tipo="pago_bnc_aprobado",
+                data_extra={'pedido_id': pedido.id, 'referencia': tx.referencia},
+                rol_destino="cliente",
+            )
+
+
+def _intentar_auto_conciliar_tx_bnc(tx):
+    """
+    Intenta conciliar una TransaccionBNC libre contra pedidos en 'esperando_pago' o 'verificando_pago'.
+    Orden estricto (siempre validando monto >= monto_esperado - BNC_TOLERANCIA_VES):
+      1. Referencia ya reportada en datos_pago del pedido
+      2. Teléfono emisor (últimos 10 dígitos) + monto exacto
+      3. Monto exacto único (solo si existe exactamente 1 pedido esperando ese monto dentro de ±0.05 Bs)
+    """
+    if not tx or tx.pedido_id is not None:
+        return None
+    if tx.ambiente != 'PROD' and not ALLOW_DEV_SNP_CONCILIATION:
+        return None
+
+    _expirar_pagos_bnc_vencidos()
+    monto_tx = round(float(tx.monto or 0.0), 2)
+    tel_tx_norm = normalizar_telefono_ve(tx.telefono_emisor)
+
+    pedidos_espera = Pedido.query.filter(
+        Pedido.estado.in_(['esperando_pago', 'verificando_pago'])
+    ).order_by(Pedido.fecha_creacion.desc()).all()
+
+    if not pedidos_espera:
+        return None
+
+    # 1) Match por referencia ya reportada + monto suficiente
+    for p in pedidos_espera:
+        meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
+        monto_esp = round(float(meta.get('monto_ves') or 0.0), 2)
+        if monto_esp > 0 and monto_tx < (monto_esp - BNC_TOLERANCIA_VES):
+            continue
+        ref_ped = normalizar_digitos(meta.get('referencia', ''))
+        if len(ref_ped) >= 4 and _tx_coincide_referencia(tx, ref_ped):
+            return p, "SNP_AUTO_REFERENCIA"
+
+    # 2) Match por teléfono del cliente + monto exacto
+    if len(tel_tx_norm) == 10:
+        for p in pedidos_espera:
+            meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
+            monto_esp = round(float(meta.get('monto_ves') or 0.0), 2)
+            if monto_esp <= 0 or abs(monto_tx - monto_esp) > BNC_TOLERANCIA_VES:
+                continue
+            cli = _get_by_id(Usuario, p.id_usuario)
+            telefonos_candidatos = {
+                normalizar_telefono_ve(meta.get('telefono_pagador')),
+                normalizar_telefono_ve(meta.get('telefono_emisor')),
+                normalizar_telefono_ve(cli.telefono_pago_cliente if cli else ''),
+                normalizar_telefono_ve(cli.telefono if cli else ''),
+            }
+            telefonos_candidatos.discard('')
+            if tel_tx_norm in telefonos_candidatos:
+                return p, "SNP_AUTO_TELEFONO_MONTO"
+
+    # 3) Match por monto exacto único (cero ambigüedad: exactamente 1 pedido esperando ese monto ±0.05 Bs)
+    candidatos_monto_exacto = []
+    for p in pedidos_espera:
+        meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
+        monto_esp = round(float(meta.get('monto_ves') or 0.0), 2)
+        if monto_esp > 0 and abs(monto_tx - monto_esp) <= 0.05:
+            candidatos_monto_exacto.append(p)
+
+    if len(candidatos_monto_exacto) == 1:
+        return candidatos_monto_exacto[0], "SNP_AUTO_MONTO_UNICO"
+
+    return None
+
+
 def _procesar_webhook_snp(ambiente):
     try:
         api_key_recibida = (request.headers.get('x-api-key') or '').strip()
@@ -5906,7 +6515,13 @@ def _procesar_webhook_snp(ambiente):
         else:
             api_key_esperada = (os.environ.get('BNC_API_KEY') or 'jaydi_bnc_live_837492').strip()
 
-        if not api_key_recibida or not hmac.compare_digest(api_key_recibida, api_key_esperada):
+        # En el formulario enviado a BNC, ambos ambientes podían llevar la misma clave live; aceptamos ambas solo en DEV si coincide
+        clave_valida = bool(api_key_recibida) and hmac.compare_digest(api_key_recibida, api_key_esperada)
+        if not clave_valida and ambiente == 'DEV':
+            clave_live = (os.environ.get('BNC_API_KEY') or 'jaydi_bnc_live_837492').strip()
+            clave_valida = bool(api_key_recibida) and hmac.compare_digest(api_key_recibida, clave_live)
+
+        if not clave_valida:
             key_mascara = f"{api_key_recibida[:6]}***" if len(api_key_recibida) >= 6 else "***"
             print(f"⚠️ [{ambiente}] Intento no autorizado en Webhook BNC SNP. Header x-api-key: {key_mascara}", flush=True)
             return jsonify({
@@ -5942,19 +6557,8 @@ def _procesar_webhook_snp(ambiente):
             if not isinstance(item, dict):
                 continue
 
-            referencia_raw = extraer_campo_bnc(
-                item,
-                [
-                    'referencia', 'reference', 'nroreferencia', 'numeroreferencia',
-                    'referencenumber', 'referencea', 'referenceb', 'referencec',
-                    'controlnumber', 'ref', 'codigoreferencia', 'transactionid',
-                    'movementid', 'idtransaccion', 'idmovimiento', 'id'
-                ],
-                subcadenas=['ref']
-            )
-            referencia = str(referencia_raw or '').strip()
-
-            if not referencia:
+            parsed = _extraer_datos_snp_bnc_real(item)
+            if not parsed or not parsed["referencia"]:
                 return jsonify({
                     "status": "error",
                     "ok": False,
@@ -5962,33 +6566,12 @@ def _procesar_webhook_snp(ambiente):
                     "mensaje": "Falta el número de referencia en el cuerpo JSON"
                 }), 400
 
-            monto_raw = extraer_campo_bnc(
-                item,
-                ['monto', 'amount', 'valor', 'importe', 'total', 'montotransaccion', 'montoves'],
-                subcadenas=['mont', 'amount']
-            )
-            monto = parsear_monto_bnc(monto_raw)
-
-            telefono_emisor = str(extraer_campo_bnc(
-                item,
-                [
-                    'telefono', 'telefonoemisor', 'telefonoorigen', 'phone',
-                    'phonenumber', 'debtorphone', 'clientphone', 'cellphone',
-                    'celular', 'nrotelefono', 'telef'
-                ],
-                subcadenas=['telef', 'phone']
-            ) or '').strip()
-
-            banco_emisor = str(extraer_campo_bnc(
-                item,
-                ['banco', 'bancoemisor', 'bancoorigen', 'bank', 'bankcode', 'codigobanco', 'debtorbank'],
-                subcadenas=['banc', 'bank']
-            ) or '').strip()
-
-            moneda = str(extraer_campo_bnc(
-                item,
-                ['moneda', 'currency', 'tipomoneda', 'divisa']
-            ) or 'VES').strip().upper()[:10]
+            referencia = parsed["referencia"]
+            monto = parsed["monto"]
+            moneda = parsed["moneda"]
+            telefono_emisor = parsed["telefono_emisor"]
+            banco_emisor = parsed["banco_emisor"]
+            payment_type = parsed["payment_type"]
 
             referencia_almacenada = f"DEV-{referencia}" if ambiente == 'DEV' else referencia
 
@@ -5997,59 +6580,48 @@ def _procesar_webhook_snp(ambiente):
                 resultados.append({
                     "referencia": referencia,
                     "duplicada": True,
-                    "ambiente": ambiente
+                    "ambiente": ambiente,
+                    "pedido_conciliado_id": tx_existente.pedido_id
                 })
                 continue
 
-            telefono_receptor_comercio = os.environ.get('BNC_TELEFONO_COMERCIO', '584223344991')
             ahora_str = ahora_venezuela().strftime('%d/%m/%Y %H:%M:%S')
-
             nota_consumo = {
                 "ambiente": ambiente,
-                "tipo_servicio": "P2C Pago Móvil (Notificación Push SNP)",
+                "tipo_servicio": f"Pago Móvil BNC ({payment_type} - Notificación Push SNP)",
+                "payment_type": payment_type,
                 "comercio_afiliado": EMPRESA_RAZON_SOCIAL,
                 "rif_afiliado": EMPRESA_RIF,
-                "banco_receptor": "Banco Nacional de Crédito (BNC)",
-                "telefono_receptor_encriptado": enmascarar_telefono_bnc(telefono_receptor_comercio),
-                "telefono_emisor_encriptado": enmascarar_telefono_bnc(telefono_emisor),
+                "banco_receptor": "Banco Nacional de Crédito (BNC - 0191)",
+                "telefono_receptor_encriptado": enmascarar_telefono_bnc(EMPRESA_TELEFONO_BNC),
+                "telefono_emisor_encriptado": enmascarar_telefono_bnc(telefono_emisor) if telefono_emisor else "No indicado",
                 "banco_emisor": banco_emisor or "No indicado",
+                "cedula_emisor": parsed["cedula_emisor"] or "",
+                "concepto": parsed["concepto"] or "",
                 "fecha_hora": ahora_str,
+                "fecha_banco": parsed["fecha_bnc"] or "",
+                "hora_banco": parsed["hora_bnc"] or "",
                 "codigo_aprobacion": referencia,
+                "referencia_origen": parsed["ref_origen"] or referencia,
+                "referencia_destino": parsed["ref_destino"] or "",
                 "referencia_comercio": f"JAYDI-{ambiente}-{referencia[-6:]}",
                 "monto_ves": round(monto, 2),
-                "moneda": moneda
+                "moneda": moneda,
+                "estado_transaccion": "RECIBIDA"
             }
 
             nueva_tx = TransaccionBNC(
                 referencia=referencia_almacenada,
                 ambiente=ambiente,
-                tipo_operacion='SNP_P2C_DEV' if ambiente == 'DEV' else 'SNP_P2C',
+                tipo_operacion=f"SNP_{payment_type}" + ("_DEV" if ambiente == 'DEV' else ""),
                 monto=monto,
                 moneda=moneda,
-                telefono_emisor=telefono_emisor,
+                telefono_emisor=telefono_emisor or None,
                 banco_emisor=banco_emisor or None,
                 nota_consumo=nota_consumo,
                 datos_completos=item
             )
             db.session.add(nueva_tx)
-
-            pedido_conciliado_id = None
-            if ambiente == 'PROD':
-                ref_banco_digitos = normalizar_digitos(referencia)
-                if len(ref_banco_digitos) >= 4:
-                    pedidos_en_espera = Pedido.query.filter_by(estado='verificando_pago').all()
-                    for p in pedidos_en_espera:
-                        meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
-                        ref_pedido_digitos = normalizar_digitos(meta.get('referencia', ''))
-                        if len(ref_pedido_digitos) >= 4 and (
-                            ref_banco_digitos == ref_pedido_digitos or
-                            ref_banco_digitos.endswith(ref_pedido_digitos) or
-                            ref_pedido_digitos.endswith(ref_banco_digitos)
-                        ):
-                            p.estado = 'pendiente'
-                            nueva_tx.pedido_id = p.id
-                            pedido_conciliado_id = p.id
-                            break
 
             try:
                 db.session.commit()
@@ -6062,15 +6634,23 @@ def _procesar_webhook_snp(ambiente):
                 })
                 continue
 
-            evento_socket = 'pago_bnc_dev_recibido' if ambiente == 'DEV' else 'pago_bnc_aprobado'
-            socketio.emit(evento_socket, {
-                "ambiente": ambiente,
-                "referencia": referencia,
-                "monto": monto,
-                "moneda": moneda,
-                "pedido_id": pedido_conciliado_id,
-                "nota_consumo": nota_consumo
-            })
+            pedido_conciliado_id = None
+            match = _intentar_auto_conciliar_tx_bnc(nueva_tx)
+            if match:
+                pedido_match, motivo_match = match
+                _aprobar_pedido_con_transaccion_bnc(pedido_match, nueva_tx, origen_conciliacion=motivo_match)
+                pedido_conciliado_id = pedido_match.id
+                print(f"✅ [{ambiente}] AUTO-CONCILIADO Pedido #{pedido_conciliado_id} con Ref {referencia} ({motivo_match}) | Bs. {monto:.2f}", flush=True)
+            else:
+                evento_socket = 'pago_bnc_dev_recibido' if ambiente == 'DEV' else 'pago_bnc_recibido_sin_asignar'
+                socketio.emit(evento_socket, {
+                    "ambiente": ambiente,
+                    "referencia": referencia,
+                    "monto": monto,
+                    "moneda": moneda,
+                    "pedido_id": None,
+                    "nota_consumo": nota_consumo
+                })
 
             resultados.append({
                 "referencia": referencia,
@@ -6087,7 +6667,8 @@ def _procesar_webhook_snp(ambiente):
             "ambiente": ambiente,
             "mensaje": "Notificación recibida y procesada exitosamente",
             "referencia": ref_principal,
-            "procesadas": len(resultados)
+            "procesadas": len(resultados),
+            "resultados": resultados
         }), 200
 
     except Exception as e:
@@ -6118,9 +6699,98 @@ def webhook_pagos_banco_prod():
     return _procesar_webhook_snp('PROD')
 
 
+@app.route('/api/bnc/registrar_pagador', methods=['POST'])
+def registrar_telefono_pagador_bnc():
+    """
+    El cliente confirma el teléfono desde el cual hará el Pago Móvil BNC.
+    Si el pago ya cayó en los últimos 20 minutos en TransaccionBNC sin asignar, lo auto-aprueba al instante.
+    """
+    try:
+        datos = request.get_json(silent=True) or {}
+        pedido_id = datos.get('pedido_id')
+        telefono_pagador = str(datos.get('telefono_pagador') or '').strip()
+        tel_norm = normalizar_telefono_ve(telefono_pagador)
+
+        if not pedido_id or len(tel_norm) < 10:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "Debes indicar pedido_id y un número de teléfono válido de 11 dígitos (Ej: 04141234567)."
+            }), 400
+
+        _expirar_pagos_bnc_vencidos()
+        pedido = _get_by_id(Pedido, pedido_id)
+        if not pedido:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Pedido no encontrado"}), 404
+
+        if pedido.estado == 'en camino':
+            return jsonify({
+                "status": "success",
+                "exito": True,
+                "conciliado": True,
+                "mensaje": "Este viaje ya tiene su pago confirmado."
+            }), 200
+
+        if pedido.estado not in ('esperando_pago', 'verificando_pago'):
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": f"El viaje está en estado '{pedido.estado}' y no espera pago BNC."
+            }), 400
+
+        meta = dict(pedido.datos_pago) if isinstance(pedido.datos_pago, dict) else {}
+        meta['telefono_pagador'] = telefono_pagador
+        pedido.datos_pago = dict(meta)
+        db.session.commit()
+
+        # Verificar si ya llegó un pago libre reciente desde ese teléfono con el monto esperado
+        monto_esp = round(float(meta.get('monto_ves') or 0.0), 2)
+        hace_20_min = datetime.utcnow() - timedelta(minutes=20)
+        ambientes_validos = ['PROD', 'DEV'] if ALLOW_DEV_SNP_CONCILIATION else ['PROD']
+
+        txs_libres = TransaccionBNC.query.filter(
+            TransaccionBNC.ambiente.in_(ambientes_validos),
+            TransaccionBNC.pedido_id.is_(None),
+            TransaccionBNC.procesado_en >= hace_20_min
+        ).order_by(TransaccionBNC.procesado_en.desc()).all()
+
+        for tx in txs_libres:
+            if normalizar_telefono_ve(tx.telefono_emisor) == tel_norm:
+                if monto_esp <= 0 or float(tx.monto or 0.0) >= (monto_esp - BNC_TOLERANCIA_VES):
+                    _aprobar_pedido_con_transaccion_bnc(pedido, tx, origen_conciliacion="SNP_MATCH_TELEFONO_RETRO")
+                    return jsonify({
+                        "status": "success",
+                        "exito": True,
+                        "conciliado": True,
+                        "referencia": tx.referencia,
+                        "nota_consumo": tx.nota_consumo,
+                        "mensaje": "¡Pago Móvil BNC detectado y aprobado automáticamente!"
+                    }), 200
+
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "conciliado": False,
+            "mensaje": "Teléfono registrado. En cuanto hagas el Pago Móvil, se aprobará automáticamente."
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN /api/bnc/registrar_pagador:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+
 @app.route('/api/bnc/pago_c2p', methods=['POST'])
 @app.route('/api/bnc/c2p', methods=['POST'])
 def procesar_pago_c2p_bnc():
+    """Bloqueado por seguridad hasta conectar las credenciales cifradas oficiales de API BNC (ClientGUID/MasterKey)."""
+    if not BNC_API_C2P_ENABLED or not os.environ.get('BNC_API_C2P_URL', '').strip():
+        return jsonify({
+            "status": "error",
+            "exito": False,
+            "codigo": "METODO_EN_ACTIVACION",
+            "mensaje": "El cobro automático C2P está en proceso de activación con BNC. Por ahora utiliza Pago Móvil BNC (P2C) o Efectivo."
+        }), 503
+
     try:
         datos = request.get_json() or {}
         pedido_id = datos.get('pedido_id')
@@ -6131,45 +6801,42 @@ def procesar_pago_c2p_bnc():
         monto_ves = float(datos.get('monto_ves') or 0.0)
 
         if not all([cedula_pagador, telefono_pagador, banco_codigo, token_c2p]) or monto_ves <= 0:
-            return jsonify({"status": "error", "mensaje": "Faltan datos obligatorios para el cobro C2P"}), 400
-
-        fecha_hora_str = ahora_venezuela().strftime('%d/%m/%Y %H:%M:%S')
-        referencia_bnc = str(random.randint(100000000, 999999999))
-        codigo_autorizacion = f"AUTH-{referencia_bnc[-6:]}"
+            return jsonify({"status": "error", "exito": False, "mensaje": "Faltan datos obligatorios para el cobro C2P"}), 400
 
         url_api_bnc_c2p = os.environ.get('BNC_API_C2P_URL', '').strip()
-        if url_api_bnc_c2p:
-            try:
-                _, resp_bnc = ejecutar_peticion_bnc_con_ip_estatica(
-                    url_api_bnc_c2p,
-                    payload_dict={
-                        "CedulaPagador": cedula_pagador,
-                        "TelefonoPagador": telefono_pagador,
-                        "BancoPagador": banco_codigo,
-                        "Token": token_c2p,
-                        "Monto": round(monto_ves, 2)
-                    }
-                )
-                referencia_bnc = str(resp_bnc.get('Referencia') or resp_bnc.get('referencia') or referencia_bnc)
-                codigo_autorizacion = str(resp_bnc.get('Autorizacion') or resp_bnc.get('autorizacion') or codigo_autorizacion)
-            except Exception as e_bnc:
-                print(f"⚠️ Aviso llamada directa API BNC C2P vía QuotaGuard: {e_bnc}", flush=True)
+        status_http, resp_bnc = ejecutar_peticion_bnc_con_ip_estatica(
+            url_api_bnc_c2p,
+            payload_dict={
+                "CedulaPagador": cedula_pagador,
+                "TelefonoPagador": telefono_pagador,
+                "BancoPagador": banco_codigo,
+                "Token": token_c2p,
+                "Monto": round(monto_ves, 2)
+            }
+        )
+        referencia_bnc = str(resp_bnc.get('Referencia') or resp_bnc.get('referencia') or '').strip()
+        codigo_autorizacion = str(resp_bnc.get('Autorizacion') or resp_bnc.get('autorizacion') or '').strip()
 
-        referencia_comercio = f"JAYDI-C2P-{pedido_id or random.randint(1000, 9999)}"
-        telefono_receptor_comercio = os.environ.get('BNC_TELEFONO_COMERCIO', '04223344991')
+        if status_http != 200 or not referencia_bnc:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": resp_bnc.get('Message') or resp_bnc.get('mensaje') or "Transacción C2P rechazada por el banco."
+            }), 400
 
+        fecha_hora_str = ahora_venezuela().strftime('%d/%m/%Y %H:%M:%S')
         nota_consumo_c2p = {
             "modalidad": "C2P Pago Móvil",
             "comercio_afiliado": EMPRESA_RAZON_SOCIAL,
             "rif_afiliado": EMPRESA_RIF,
             "banco_receptor": "Banco Nacional de Crédito (BNC)",
-            "telefono_receptor_encriptado": enmascarar_telefono_bnc(telefono_receptor_comercio),
+            "telefono_receptor_encriptado": enmascarar_telefono_bnc(EMPRESA_TELEFONO_BNC),
             "telefono_emisor_encriptado": enmascarar_telefono_bnc(telefono_pagador),
             "banco_emisor_codigo": banco_codigo,
             "fecha_hora": fecha_hora_str,
-            "codigo_aprobacion": codigo_autorizacion,
+            "codigo_aprobacion": codigo_autorizacion or referencia_bnc,
             "referencia_bancaria": referencia_bnc,
-            "referencia_comercio": referencia_comercio,
+            "referencia_comercio": f"JAYDI-C2P-{pedido_id or referencia_bnc[-6:]}",
             "monto_ves": round(monto_ves, 2),
             "moneda": "Bs. (VES)",
             "estado_transaccion": "APROBADA"
@@ -6183,18 +6850,17 @@ def procesar_pago_c2p_bnc():
             moneda='VES',
             telefono_emisor=telefono_pagador,
             banco_emisor=banco_codigo,
-            pedido_id=pedido_id,
+            pedido_id=None,
             nota_consumo=nota_consumo_c2p,
-            datos_completos=datos
+            datos_completos=resp_bnc
         )
         db.session.add(nueva_tx)
+        db.session.commit()
 
         if pedido_id:
             pedido = _get_by_id(Pedido, pedido_id)
-            if pedido and pedido.estado == 'verificando_pago':
-                pedido.estado = 'pendiente'
-
-        db.session.commit()
+            if pedido and pedido.estado in ('esperando_pago', 'verificando_pago'):
+                _aprobar_pedido_con_transaccion_bnc(pedido, nueva_tx, origen_conciliacion="C2P_BNC")
 
         return jsonify({
             "status": "success",
@@ -6209,136 +6875,229 @@ def procesar_pago_c2p_bnc():
     except Exception as e:
         db.session.rollback()
         print("ERROR EN PAGO C2P BNC:\n", traceback.format_exc(), flush=True)
-        return jsonify({"status": "error", "mensaje": str(e)}), 500
+        return jsonify({"status": "error", "exito": False, "mensaje": f"Error comunicando con BNC C2P: {str(e)}"}), 502
 
 
 @app.route('/api/bnc/pos_virtual', methods=['POST'])
 def procesar_pos_virtual_bnc():
-    try:
-        datos = request.get_json() or {}
-        pedido_id = datos.get('pedido_id')
-        nombre_tarjetahabiente = str(datos.get('nombre_titular') or '').strip()
-        cedula_tarjetahabiente = str(datos.get('cedula') or datos.get('cedula_titular') or '').strip()
-        numero_tarjeta = str(datos.get('numero_tarjeta') or '').strip()
-        tipo_instrumento = str(datos.get('tipo_transaccion') or 'Débito').strip()
-        monto_ves = float(datos.get('monto_ves') or 0.0)
-
-        if not all([nombre_tarjetahabiente, cedula_tarjetahabiente, numero_tarjeta]) or monto_ves <= 0:
-            return jsonify({"status": "error", "mensaje": "Faltan datos de la tarjeta para procesar el pago"}), 400
-
-        fecha_hora_str = ahora_venezuela().strftime('%d/%m/%Y %H:%M:%S')
-        referencia_bnc = str(random.randint(100000000, 999999999))
-        codigo_autorizacion = str(random.randint(100000, 999999))
-
-        url_api_bnc_pos = os.environ.get('BNC_API_POS_URL', '').strip()
-        if url_api_bnc_pos:
-            try:
-                _, resp_bnc = ejecutar_peticion_bnc_con_ip_estatica(
-                    url_api_bnc_pos,
-                    payload_dict={
-                        "NombreTitular": nombre_tarjetahabiente,
-                        "CedulaTitular": cedula_tarjetahabiente,
-                        "NumeroTarjeta": numero_tarjeta,
-                        "TipoTransaccion": tipo_instrumento,
-                        "Monto": round(monto_ves, 2)
-                    }
-                )
-                referencia_bnc = str(resp_bnc.get('Referencia') or resp_bnc.get('referencia') or referencia_bnc)
-                codigo_autorizacion = str(resp_bnc.get('Autorizacion') or resp_bnc.get('autorizacion') or codigo_autorizacion)
-            except Exception as e_bnc:
-                print(f"⚠️ Aviso llamada directa API BNC POS vía QuotaGuard: {e_bnc}", flush=True)
-
-        nota_consumo_pos = {
-            "modalidad": "Punto de Venta Virtual",
-            "identificacion_afiliado": f"{EMPRESA_RAZON_SOCIAL} - RIF: {EMPRESA_RIF}",
-            "banco_adquiriente": "Banco Nacional de Crédito (BNC)",
-            "tarjetahabiente": nombre_tarjetahabiente.upper(),
-            "tarjeta_enmascarada": enmascarar_tarjeta_bnc(numero_tarjeta),
-            "tipo_transaccion": tipo_instrumento,
-            "fecha_hora": fecha_hora_str,
-            "codigo_aprobacion": codigo_autorizacion,
-            "referencia_bancaria": referencia_bnc,
-            "referencia_comercio": f"JAYDI-POS-{pedido_id or random.randint(1000, 9999)}",
-            "monto_ves": round(monto_ves, 2),
-            "moneda": "Bs. (VES)",
-            "estado_transaccion": "APROBADA"
-        }
-
-        nueva_tx = TransaccionBNC(
-            referencia=referencia_bnc,
-            ambiente='PROD',
-            tipo_operacion='POS_VIRTUAL',
-            monto=monto_ves,
-            moneda='VES',
-            pedido_id=pedido_id,
-            nota_consumo=nota_consumo_pos,
-            datos_completos={"titular": nombre_tarjetahabiente, "tipo": tipo_instrumento}
-        )
-        db.session.add(nueva_tx)
-
-        if pedido_id:
-            pedido = _get_by_id(Pedido, pedido_id)
-            if pedido and pedido.estado == 'verificando_pago':
-                pedido.estado = 'pendiente'
-
-        db.session.commit()
-
+    """Bloqueado por seguridad hasta conectar las credenciales cifradas oficiales de API BNC POS Virtual."""
+    if not BNC_API_POS_ENABLED or not os.environ.get('BNC_API_POS_URL', '').strip():
         return jsonify({
-            "status": "success",
-            "exito": True,
-            "mensaje": "Pago por Punto de Venta Virtual Aprobado",
-            "referencia": referencia_bnc,
-            "autorizacion": codigo_autorizacion,
-            "fecha_hora": fecha_hora_str,
-            "nota_consumo": nota_consumo_pos
-        }), 200
+            "status": "error",
+            "exito": False,
+            "codigo": "METODO_EN_ACTIVACION",
+            "mensaje": "El Punto de Venta Virtual (Tarjetas) está en proceso de activación con BNC. Por ahora utiliza Pago Móvil BNC (P2C) o Efectivo."
+        }), 503
 
-    except Exception as e:
-        db.session.rollback()
-        print("ERROR EN POS VIRTUAL BNC:\n", traceback.format_exc(), flush=True)
-        return jsonify({"status": "error", "mensaje": str(e)}), 500
+    return jsonify({
+        "status": "error",
+        "exito": False,
+        "codigo": "METODO_EN_ACTIVACION",
+        "mensaje": "POS Virtual requiere certificación de cifrado WorkingKey de BNC antes de habilitarse."
+    }), 503
 
 
 @app.route('/api/bnc/verificar_referencia/<string:referencia>', methods=['GET'])
 @app.route('/api/bnc/verificar_push', methods=['POST'])
 def verificar_pago_push_por_referencia(referencia=None):
+    """
+    Conciliación real anti-fraude contra TransaccionBNC:
+    - Busca coincidencias en OriginBankReference o DestinyBankReference.
+    - Impide reutilizar una referencia ya usada en otro pedido (tx.pedido_id IS NOT NULL -> HTTP 409).
+    - Valida que el monto recibido cubra el monto exacto en Bolívares del pedido.
+    - Aprueba atómicamente el viaje y notifica por Socket.IO + Push FCM.
+    """
     try:
+        pedido_id = None
         if request.method == 'POST':
             datos = request.get_json(silent=True) or {}
             ref_limpia = normalizar_digitos(datos.get('referencia') or '')
+            pedido_id = datos.get('pedido_id')
         else:
             ref_limpia = normalizar_digitos(referencia or '')
+            pedido_id = request.args.get('pedido_id')
 
         if len(ref_limpia) < 4:
             return jsonify({
                 "status": "error",
                 "exito": False,
-                "mensaje": "Debes ingresar al menos los últimos 4 dígitos de la referencia"
+                "mensaje": "Debes ingresar al menos los últimos 4 dígitos de la referencia bancaria."
             }), 400
 
-        tx = TransaccionBNC.query.filter(
-            TransaccionBNC.ambiente == 'PROD',
-            or_(
-                TransaccionBNC.referencia == ref_limpia,
-                TransaccionBNC.referencia.ilike(f"%{ref_limpia}")
-            )
-        ).order_by(TransaccionBNC.procesado_en.desc()).first()
+        _expirar_pagos_bnc_vencidos()
+        ambientes_validos = ['PROD', 'DEV'] if ALLOW_DEV_SNP_CONCILIATION else ['PROD']
 
-        if tx:
+        query = TransaccionBNC.query.filter(
+            TransaccionBNC.ambiente.in_(ambientes_validos)
+        ).order_by(TransaccionBNC.procesado_en.desc()).limit(250)
+
+        tx_encontrada = None
+        for cand in query.all():
+            if _tx_coincide_referencia(cand, ref_limpia):
+                tx_encontrada = cand
+                break
+
+        if not tx_encontrada:
+            return jsonify({
+                "status": "pending",
+                "exito": False,
+                "conciliado": False,
+                "mensaje": "Aún no hemos recibido la notificación del banco para esta referencia. Espera unos segundos e intenta de nuevo."
+            }), 404
+
+        # Bloqueo anti-reutilización (si se vincula a un pedido específico)
+        if pedido_id is not None and str(pedido_id).strip() != '':
+            try:
+                pid_int = int(pedido_id)
+            except (ValueError, TypeError):
+                return jsonify({"status": "error", "exito": False, "mensaje": "pedido_id inválido"}), 400
+
+            pedido = _get_by_id(Pedido, pid_int)
+            if not pedido:
+                return jsonify({"status": "error", "exito": False, "mensaje": "Viaje/pedido no encontrado"}), 404
+
+            # Si ya fue conciliado con ESTE mismo pedido, devolver éxito idempotente
+            if tx_encontrada.pedido_id == pedido.id:
+                return jsonify({
+                    "status": "success",
+                    "exito": True,
+                    "conciliado": True,
+                    "referencia": tx_encontrada.referencia,
+                    "nota_consumo": tx_encontrada.nota_consumo,
+                    "mensaje": "Pago BNC ya confirmado para este viaje."
+                }), 200
+
+            # Si la referencia ya se usó en OTRO pedido -> BLOQUEO DE FRAUDE
+            if tx_encontrada.pedido_id is not None:
+                return jsonify({
+                    "status": "error",
+                    "exito": False,
+                    "conciliado": False,
+                    "codigo": "REFERENCIA_YA_USADA",
+                    "mensaje": f"Esta referencia bancaria ya fue utilizada en otro servicio (#{tx_encontrada.pedido_id}). No se puede reutilizar."
+                }), 409
+
+            if pedido.estado not in ('esperando_pago', 'verificando_pago'):
+                return jsonify({
+                    "status": "error",
+                    "exito": False,
+                    "conciliado": False,
+                    "mensaje": f"El pedido #{pedido.id} está en estado '{pedido.estado}' y no admite conciliación."
+                }), 400
+
+            meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
+            monto_esperado = round(float(meta.get('monto_ves') or 0.0), 2)
+            monto_recibido = round(float(tx_encontrada.monto or 0.0), 2)
+
+            if monto_esperado > 0 and monto_recibido < (monto_esperado - BNC_TOLERANCIA_VES):
+                return jsonify({
+                    "status": "error",
+                    "exito": False,
+                    "conciliado": False,
+                    "codigo": "MONTO_INSUFICIENTE",
+                    "monto_recibido_ves": monto_recibido,
+                    "monto_esperado_ves": monto_esperado,
+                    "mensaje": f"El pago recibido fue de Bs. {monto_recibido:,.2f}, pero el viaje requiere Bs. {monto_esperado:,.2f}."
+                }), 400
+
+            # Lock a nivel de fila en PostgreSQL para evitar doble aprobación concurrente
+            if DATABASE_URL.startswith("postgresql://"):
+                tx_locked = TransaccionBNC.query.filter_by(id=tx_encontrada.id).with_for_update().first()
+                if not tx_locked or tx_locked.pedido_id is not None:
+                    db.session.rollback()
+                    return jsonify({
+                        "status": "error",
+                        "exito": False,
+                        "codigo": "REFERENCIA_YA_USADA",
+                        "mensaje": "Esta referencia acaba de ser utilizada en otra operación."
+                    }), 409
+                tx_encontrada = tx_locked
+
+            _aprobar_pedido_con_transaccion_bnc(pedido, tx_encontrada, origen_conciliacion="SNP_VERIFICACION_REFERENCIA")
             return jsonify({
                 "status": "success",
                 "exito": True,
                 "conciliado": True,
-                "nota_consumo": tx.nota_consumo
+                "pedido_id": pedido.id,
+                "referencia": tx_encontrada.referencia,
+                "nota_consumo": tx_encontrada.nota_consumo,
+                "mensaje": "¡Pago Móvil BNC verificado y aprobado! El conductor ya puede iniciar el traslado."
             }), 200
+
+        # Consulta general sin pedido_id (solo informativa; indica si ya está usada)
         return jsonify({
-            "status": "pending",
-            "exito": False,
-            "conciliado": False,
-            "mensaje": "Aún no hemos recibido la notificación del banco para esta referencia."
-        }), 404
+            "status": "success",
+            "exito": True,
+            "conciliado": tx_encontrada.pedido_id is not None,
+            "pedido_id": tx_encontrada.pedido_id,
+            "referencia": tx_encontrada.referencia,
+            "monto_ves": round(float(tx_encontrada.monto or 0.0), 2),
+            "nota_consumo": tx_encontrada.nota_consumo
+        }), 200
     except Exception as e:
+        db.session.rollback()
+        print("ERROR VERIFICANDO PUSH BNC:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/bnc/transacciones', methods=['GET'])
+def admin_listar_transacciones_bnc():
+    """Auditoría de pagos entrantes reales recibidos por BNC SNP."""
+    try:
+        ambiente = request.args.get('ambiente', '').strip().upper()
+        conciliado = request.args.get('conciliado', '').strip().lower()
+        q = TransaccionBNC.query
+        if ambiente in ('PROD', 'DEV'):
+            q = q.filter_by(ambiente=ambiente)
+        if conciliado == 'true':
+            q = q.filter(TransaccionBNC.pedido_id.isnot(None))
+        elif conciliado == 'false':
+            q = q.filter(TransaccionBNC.pedido_id.is_(None))
+
+        txs = q.order_by(TransaccionBNC.procesado_en.desc()).limit(120).all()
+        return jsonify([{
+            "id": t.id,
+            "ambiente": t.ambiente,
+            "tipo_operacion": t.tipo_operacion,
+            "referencia": t.referencia,
+            "monto_ves": round(float(t.monto or 0.0), 2),
+            "moneda": t.moneda,
+            "telefono_emisor": t.telefono_emisor or "",
+            "banco_emisor": t.banco_emisor or "",
+            "pedido_id": t.pedido_id,
+            "conciliado": t.pedido_id is not None,
+            "fecha_ve": utc_a_venezuela_str(t.procesado_en),
+            "nota_consumo": t.nota_consumo or {},
+        } for t in txs]), 200
+    except Exception as e:
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/bnc/conciliar_manual', methods=['POST'])
+def admin_conciliar_bnc_manual():
+    """Permite al administrador vincular manualmente una TransaccionBNC libre a un pedido en espera."""
+    try:
+        datos = request.get_json(silent=True) or {}
+        tx_id = datos.get('transaccion_id')
+        pedido_id = datos.get('pedido_id')
+        if not tx_id or not pedido_id:
+            return jsonify({"status": "error", "mensaje": "Falta transaccion_id o pedido_id"}), 400
+
+        tx = _get_by_id(TransaccionBNC, tx_id)
+        pedido = _get_by_id(Pedido, pedido_id)
+        if not tx or not pedido:
+            return jsonify({"status": "error", "mensaje": "Transacción o pedido no encontrado"}), 404
+        if tx.pedido_id is not None:
+            return jsonify({"status": "error", "mensaje": f"La transacción ya está vinculada al pedido #{tx.pedido_id}"}), 409
+
+        _aprobar_pedido_con_transaccion_bnc(pedido, tx, origen_conciliacion="ADMIN_MANUAL")
+        return jsonify({
+            "status": "success",
+            "mensaje": f"Transacción #{tx.id} (Ref {tx.referencia}) conciliada manualmente con el pedido #{pedido.id}."
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
 
 
 @app.route('/api/usuario/recibos/<int:usuario_id>', methods=['GET'])
