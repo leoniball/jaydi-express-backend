@@ -1,3 +1,4 @@
+<!-- Jaydi Panel Administrativo Maestro — Paso 1 (Envíos S3 + Auditoría Legal T&C v1.1) -->
 <!DOCTYPE html>
 <html lang="es">
 <head>
@@ -429,6 +430,140 @@
       font-weight: 600;
     }
 
+
+    .envio-box {
+      background: #FFF7ED;
+      border: 1px solid #FDBA74;
+      border-radius: 12px;
+      padding: 12px 14px;
+      margin-top: 8px;
+      display: flex;
+      gap: 14px;
+      align-items: flex-start;
+      flex-wrap: wrap;
+    }
+
+    .envio-thumb {
+      width: 96px;
+      height: 96px;
+      border-radius: 10px;
+      object-fit: cover;
+      border: 2px solid var(--naranja);
+      cursor: zoom-in;
+      background: #FFF;
+      flex-shrink: 0;
+    }
+
+    .envio-thumb:hover {
+      transform: scale(1.04);
+      transition: 0.15s;
+    }
+
+    .grid-envios {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
+      gap: 16px;
+    }
+
+    .envio-card {
+      border: 1px solid #E5E7EB;
+      border-radius: 16px;
+      padding: 16px;
+      background: #FAFAFC;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .legal-summary-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .legal-stat {
+      background: #F8FAFC;
+      border: 1px solid #E2E8F0;
+      border-radius: 14px;
+      padding: 14px 16px;
+    }
+
+    .legal-stat .label {
+      font-size: 11px;
+      color: #64748B;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+
+    .legal-stat .val {
+      font-size: 20px;
+      font-weight: 800;
+      color: var(--azul);
+      margin-top: 4px;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid #E5E7EB;
+      border-radius: 12px;
+    }
+
+    table.legal-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      background: #FFF;
+    }
+
+    table.legal-table th {
+      background: var(--azul);
+      color: #FFF;
+      text-align: left;
+      padding: 10px 12px;
+      font-size: 11px;
+      text-transform: uppercase;
+    }
+
+    table.legal-table td {
+      padding: 10px 12px;
+      border-bottom: 1px solid #F1F5F9;
+      vertical-align: top;
+    }
+
+    .lightbox-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.85);
+      display: none;
+      justify-content: center;
+      align-items: center;
+      flex-direction: column;
+      gap: 14px;
+      padding: 20px;
+      z-index: 10050;
+    }
+
+    .lightbox-overlay.open {
+      display: flex;
+    }
+
+    .lightbox-overlay img {
+      max-width: 92vw;
+      max-height: 78vh;
+      border-radius: 12px;
+      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+      background: #FFF;
+    }
+
+    .lightbox-caption {
+      color: #FFF;
+      font-size: 13px;
+      font-weight: 600;
+      text-align: center;
+      max-width: 720px;
+    }
+
     @media (max-width: 520px) {
       .grid-conductores {
         grid-template-columns: 1fr;
@@ -444,7 +579,7 @@
   <header>
     <div>
       <h1>Panel Administrativo Maestro • Jaydi</h1>
-      <p style="font-size: 12px; opacity: 0.9;">Control de Conductores (Moto/Carro + Cascos S3), Retiros, Reseñas y Chats</p>
+      <p style="font-size: 12px; opacity: 0.9;">Control de Conductores (Moto/Carro + Cascos S3), Envíos (Fotos S3), Auditoría Legal (T&amp;C), Retiros y Chats</p>
     </div>
     <div class="header-actions">
       <button class="btn btn-blanco" onclick="sincronizarYLimpiarBD()">🔄 Sincronizar y Limpiar BD Neon</button>
@@ -455,6 +590,8 @@
   <div class="container">
     <div class="tabs">
       <button class="tab-btn active" onclick="cambiarTab('conductores', this)">🏍️🚗 Conductores, Cascos y Chats</button>
+      <button class="tab-btn" onclick="cambiarTab('envios', this)">📦 Auditoría de Envíos (Fotos S3)</button>
+      <button class="tab-btn" onclick="cambiarTab('legal', this)">⚖️ Auditoría Legal (T&amp;C)</button>
       <button class="tab-btn" onclick="cambiarTab('retiros', this)">🏦 Retiros de Conductores</button>
       <button class="tab-btn" onclick="cambiarTab('pagos', this)">💳 Pagos por Verificar</button>
       <button class="tab-btn" onclick="cambiarTab('productos', this)">🛍️ Subir Productos (Express)</button>
@@ -474,6 +611,53 @@
         </div>
         <div id="lista-conductores" class="grid-conductores">
           <p class="empty-msg">Cargando conductores desde Neon...</p>
+        </div>
+      </div>
+    </div>
+
+
+    <!-- SECCIÓN 1B: AUDITORÍA DE ENVÍOS (DESCRIPCIÓN + FOTO AWS S3 + VERIFICACIÓN CONDUCTOR) -->
+    <div id="sec-envios" class="section">
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Auditoría de Envíos • Descripción de Objeto y Fotos (AWS S3)</span>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button class="btn btn-azul" onclick="cargarEnvios('')">Todos</button>
+            <button class="btn btn-naranja" onclick="cargarEnvios('pendiente')">Pendientes</button>
+            <button class="btn btn-teal" onclick="cargarEnvios('en camino')">En camino</button>
+            <button class="btn btn-verde" onclick="cargarEnvios('entregado')">Entregados</button>
+            <button class="btn btn-rojo" onclick="cargarEnvios('cancelado')">Cancelados</button>
+          </div>
+        </div>
+        <div id="lista-envios" class="grid-envios">
+          <p class="empty-msg">Cargando envíos registrados...</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- SECCIÓN 1C: AUDITORÍA LEGAL (TÉRMINOS Y CONDICIONES CLIENTES Y CONDUCTORES) -->
+    <div id="sec-legal" class="section">
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Auditoría Legal • Términos y Condiciones (THE JAYDI'S C.A.)</span>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <a class="btn btn-azul" href="/terminos/cliente" target="_blank">📄 Ver / Imprimir T&amp;C Clientes</a>
+            <a class="btn btn-naranja" href="/terminos/conductor" target="_blank">📄 Ver / Imprimir T&amp;C Conductores</a>
+            <button class="btn btn-teal" onclick="cargarAuditoriaLegal(filtroLegalActual)">🔃 Actualizar</button>
+          </div>
+        </div>
+
+        <div id="resumen-legal-stats" class="legal-summary-grid"></div>
+
+        <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px;">
+          <button class="btn btn-azul" onclick="cargarAuditoriaLegal('')">Todos</button>
+          <button class="btn btn-teal" onclick="cargarAuditoriaLegal('clientes')">Solo Clientes</button>
+          <button class="btn btn-naranja" onclick="cargarAuditoriaLegal('conductores')">Solo Conductores</button>
+          <button class="btn btn-rojo" onclick="cargarAuditoriaLegal('pendientes')">Pendientes de Aceptar</button>
+        </div>
+
+        <div id="tabla-legal-contenedor">
+          <p class="empty-msg">Consultando auditoría legal en Neon...</p>
         </div>
       </div>
     </div>
@@ -557,9 +741,22 @@
     </div>
   </div>
 
+
+  <!-- LIGHTBOX DE ZOOM PARA FOTOS DE ENVÍOS Y CHAT (AWS S3) -->
+  <div id="modal-foto-zoom" class="lightbox-overlay" onclick="cerrarFotoZoom(event)">
+    <img id="zoom-img" src="" alt="Foto del paquete" />
+    <div id="zoom-caption" class="lightbox-caption"></div>
+    <div style="display:flex; gap:10px; flex-wrap:wrap;">
+      <a id="zoom-link" class="btn btn-naranja" href="#" target="_blank">🔗 Abrir original en nueva pestaña</a>
+      <button class="btn btn-rojo" onclick="cerrarFotoZoom()">✕ Cerrar</button>
+    </div>
+  </div>
+
   <script>
     let filtroConductoresActual = '';
     let filtroRetirosActual = 'pendiente';
+    let filtroEnviosActual = '';
+    let filtroLegalActual = '';
 
     function escapeHtml(texto) {
       return String(texto ?? '')
@@ -576,6 +773,8 @@
       document.getElementById('sec-' + tabId).classList.add('active');
       btn.classList.add('active');
 
+      if (tabId === 'envios') cargarEnvios(filtroEnviosActual);
+      if (tabId === 'legal') cargarAuditoriaLegal(filtroLegalActual);
       if (tabId === 'retiros') cargarRetiros(filtroRetirosActual);
       if (tabId === 'pagos') cargarPagosPendientes();
     }
@@ -680,6 +879,13 @@
                 ${c.anio_vehiculo ? `<p><strong>Año del Vehículo:</strong> ${escapeHtml(c.anio_vehiculo)}</p>` : ''}
                 <p><strong>Viajes Culminados:</strong> ${c.viajes_completados || 0} • <strong>Monedero:</strong> $${Number(c.saldo_wallet_usd || 0).toFixed(2)}</p>
                 <p><strong>Pago Móvil:</strong> ${escapeHtml(c.banco_pago)} | CI: ${escapeHtml(c.cedula_pago)} | Tel: ${escapeHtml(c.telefono_pago)}</p>
+                <p>
+                  <strong>T&amp;C Conductor:</strong>
+                  ${c.acepto_terminos_conductor
+                    ? `<span class="badge badge-approved">✓ Aceptado v${escapeHtml(c.terminos_conductor_version || '1.1')} (${escapeHtml(c.terminos_conductor_aceptados_at || '')})</span>`
+                    : `<span class="badge badge-pending">⏳ Pendiente de aceptación</span>`
+                  }
+                </p>
 
                 <!-- CONTROL DE VEHÍCULOS MOTO Y CARRO -->
                 <div class="vehiculos-panel">
@@ -790,12 +996,33 @@
           const nombreCli = escapeHtml(v.cliente_nombre || `Cliente #${v.cliente_id}`);
           const tieneResenaConductor = v.calificacion_conductor || (v.resena_conductor && v.resena_conductor.trim() !== '');
           const tieneResenaCliente = v.calificacion_cliente || (v.resena_cliente && v.resena_cliente.trim() !== '');
+          const capEnvioHist = escapeHtml(`Envío #${v.pedido_id} — ${v.objeto_descripcion || 'Paquete'}`);
+          const envioHtml = (v.es_envio || v.objeto_descripcion || v.foto_paquete_url)
+            ? `<div class="envio-box">
+                ${v.foto_paquete_url
+                  ? `<img class="envio-thumb" src="${escapeHtml(v.foto_paquete_url)}" data-url="${escapeHtml(v.foto_paquete_url)}" data-caption="${capEnvioHist}" alt="Foto del paquete" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" />`
+                  : `<div class="envio-thumb" style="display:flex;align-items:center;justify-content:center;font-size:11px;color:#999;text-align:center;padding:6px;cursor:default;">Sin foto S3</div>`
+                }
+                <div style="flex:1; min-width:200px;">
+                  <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:6px;">
+                    <span class="badge badge-pending">📦 MODO ENVÍO</span>
+                    ${v.paquete_verificado_conductor
+                      ? `<span class="badge badge-approved">✓ Verificado por conductor (${escapeHtml(v.paquete_verificado_at || '')})</span>`
+                      : `<span class="badge badge-suspended">⏳ Sin verificación visual del conductor</span>`
+                    }
+                  </div>
+                  <p style="font-size:12.5px; color:#1E293B;"><strong>Objeto declarado:</strong> ${escapeHtml(v.objeto_descripcion || 'No especificado')}</p>
+                </div>
+               </div>`
+            : '';
+
           const mensajesHtml = (v.mensajes && v.mensajes.length > 0)
             ? `<div class="chat-box">
                 <strong style="font-size:11px; color:#555; display:block; margin-bottom:6px;">💬 Historial de Mensajes (${v.mensajes.length}):</strong>
                 ${v.mensajes.map(m => `
                   <div class="chat-msg ${escapeHtml(m.remitente)}">
                     <strong>[${escapeHtml(m.hora)}] ${escapeHtml((m.remitente || '').toUpperCase())}:</strong> ${escapeHtml(m.texto)}
+                    ${m.imagen_url ? `<div style="margin-top:6px;"><img src="${escapeHtml(m.imagen_url)}" data-url="${escapeHtml(m.imagen_url)}" data-caption="${escapeHtml('Foto en chat — Orden #' + v.pedido_id)}" style="max-width:160px; max-height:120px; border-radius:8px; cursor:zoom-in;" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" /></div>` : ''}
                   </div>
                 `).join('')}
                </div>`
@@ -818,6 +1045,7 @@
                 ${Number(v.propina_usd || 0) > 0 ? ` • <strong style="color:#0F766E;">Propina (100%): +$${propinaUsd}</strong>` : ''}
               </p>
               ${v.razon_cancelacion ? `<p style="font-size:12px; color:#D32F2F;"><strong>Motivo cancelación:</strong> ${escapeHtml(v.razon_cancelacion)}</p>` : ''}
+              ${envioHtml}
 
               ${tieneResenaConductor ? `
                 <div class="review-box cliente-review">
@@ -965,8 +1193,221 @@
       }
     }
 
+
+    // LIGHTBOX ZOOM FOTOS S3
+    function abrirFotoZoom(url, caption) {
+      if (!url) return;
+      document.getElementById('zoom-img').src = url;
+      document.getElementById('zoom-caption').textContent = caption || '';
+      document.getElementById('zoom-link').href = url;
+      document.getElementById('modal-foto-zoom').classList.add('open');
+    }
+
+    function cerrarFotoZoom(ev) {
+      if (ev && ev.target && ev.target.id !== 'modal-foto-zoom') return;
+      document.getElementById('modal-foto-zoom').classList.remove('open');
+      document.getElementById('zoom-img').src = '';
+    }
+
+    // 1B. AUDITORÍA DE ENVÍOS (DESCRIPCIÓN + FOTOS AWS S3)
+    async function cargarEnvios(estado = '') {
+      filtroEnviosActual = estado;
+      const cont = document.getElementById('lista-envios');
+      cont.innerHTML = '<p class="empty-msg">Consultando envíos y fotos firmadas en AWS S3...</p>';
+      try {
+        const url = estado ? `/api/admin/envios?estado=${encodeURIComponent(estado)}` : '/api/admin/envios';
+        const res = await fetch(url);
+        const lista = await res.json();
+
+        if (!Array.isArray(lista) || lista.length === 0) {
+          cont.innerHTML = '<p class="empty-msg">No hay envíos registrados en este filtro.</p>';
+          return;
+        }
+
+        cont.innerHTML = lista.map(e => {
+          const estadoSlug = (e.estado || '').replace(/\s+/g, '-');
+          const capAttr = escapeHtml(`Envío #${e.pedido_id} — ${e.objeto_descripcion || 'Sin descripción'}`);
+          const fotoUrlAttr = escapeHtml(e.foto_paquete_url || '');
+          return `
+            <div class="envio-card">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                <strong style="color:var(--azul); font-size:14px;">📦 Envío #${e.pedido_id} (${e.tipo_vehiculo === 'carro' ? '🚗 Carro' : '🏍️ Moto'})</strong>
+                <span class="badge badge-${escapeHtml(estadoSlug)}">${escapeHtml(e.estado)} • $${Number(e.total_usd || 0).toFixed(2)}</span>
+              </div>
+
+              <div class="envio-box" style="margin-top:0;">
+                ${e.foto_paquete_url
+                  ? `<img class="envio-thumb" src="${fotoUrlAttr}" data-url="${fotoUrlAttr}" data-caption="${capAttr}" alt="Foto del paquete" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" />`
+                  : `<div class="envio-thumb" style="display:flex;align-items:center;justify-content:center;font-size:11px;color:#999;text-align:center;padding:6px;cursor:default;">Sin foto adjunta</div>`
+                }
+                <div style="flex:1; min-width:190px;">
+                  <p style="font-size:12.5px; margin-bottom:6px;"><strong>Objeto declarado:</strong><br/>${escapeHtml(e.objeto_descripcion || 'Sin descripción registrada')}</p>
+                  ${e.paquete_verificado_conductor
+                    ? `<span class="badge badge-approved">✓ Verificado por conductor (${escapeHtml(e.paquete_verificado_at || '')})</span>`
+                    : `<span class="badge badge-pending">⏳ Verificación en sitio pendiente</span>`
+                  }
+                </div>
+              </div>
+
+              <div style="font-size:12px; color:#444; display:flex; flex-direction:column; gap:4px;">
+                <p><strong>Fecha:</strong> ${escapeHtml(e.fecha_ve)} • <strong>Pago:</strong> ${escapeHtml(e.metodo_pago)}</p>
+                <p><strong>Cliente:</strong> ${escapeHtml(e.cliente_nombre)} ${e.cliente_telefono ? `(${escapeHtml(e.cliente_telefono)})` : ''}</p>
+                <p><strong>Conductor:</strong> ${escapeHtml(e.repartidor_nombre)}</p>
+                <p><strong>Ruta:</strong> ${escapeHtml(e.origen)} → ${escapeHtml(e.destino)}</p>
+                ${e.razon_cancelacion ? `<p style="color:var(--rojo);"><strong>Cancelación:</strong> ${escapeHtml(e.razon_cancelacion)}</p>` : ''}
+              </div>
+
+              <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:4px;">
+                ${e.foto_paquete_url
+                  ? `<button class="btn btn-naranja" data-url="${fotoUrlAttr}" data-caption="${capAttr}" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)">🔍 Ampliar Foto S3</button>`
+                  : ''
+                }
+                <button class="btn btn-azul" onclick="verChatPedidoAdmin(${e.pedido_id})">💬 Ver Chat (${e.cantidad_mensajes || 0})</button>
+              </div>
+            </div>
+          `;
+        }).join('');
+      } catch (err) {
+        cont.innerHTML = '<p class="empty-msg">Error consultando auditoría de envíos.</p>';
+      }
+    }
+
+    async function verChatPedidoAdmin(pedidoId) {
+      const modal = document.getElementById('modal-historial');
+      const titulo = document.getElementById('modal-titulo');
+      const cuerpo = document.getElementById('modal-cuerpo');
+      titulo.textContent = `Auditoría de Chat • Orden #${pedidoId}`;
+      cuerpo.innerHTML = '<p class="empty-msg">Cargando mensajes...</p>';
+      modal.classList.add('open');
+
+      try {
+        const res = await fetch(`/api/admin/pedido_chat/${pedidoId}`);
+        const data = await res.json();
+        if (!res.ok) {
+          cuerpo.innerHTML = `<p class="empty-msg">${escapeHtml(data.mensaje || 'No se pudo cargar el chat.')}</p>`;
+          return;
+        }
+        const msgs = data.mensajes || [];
+        cuerpo.innerHTML = `
+          <div class="trip-item">
+            <p style="font-size:13px; margin-bottom:6px;">
+              <strong>Cliente:</strong> ${escapeHtml(data.cliente_nombre)} • <strong>Conductor:</strong> ${escapeHtml(data.conductor_nombre)} • <strong>Estado:</strong> ${escapeHtml(data.estado)}
+            </p>
+            <p style="font-size:12.5px; color:#555; margin-bottom:10px;"><strong>Ruta:</strong> ${escapeHtml(data.destino)}</p>
+            ${msgs.length > 0
+              ? `<div class="chat-box" style="max-height:420px;">
+                  ${msgs.map(m => `
+                    <div class="chat-msg ${escapeHtml(m.remitente)}">
+                      <strong>[${escapeHtml(m.hora)}] ${escapeHtml((m.remitente || '').toUpperCase())}:</strong> ${escapeHtml(m.texto)}
+                      ${m.imagen_url ? `<div style="margin-top:6px;"><img src="${escapeHtml(m.imagen_url)}" data-url="${escapeHtml(m.imagen_url)}" data-caption="${escapeHtml('Foto chat — Orden #' + pedidoId)}" style="max-width:180px; max-height:140px; border-radius:8px; cursor:zoom-in;" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" /></div>` : ''}
+                    </div>
+                  `).join('')}
+                 </div>`
+              : '<p class="empty-msg">Sin mensajes de chat registrados en esta orden.</p>'
+            }
+          </div>
+        `;
+      } catch (e) {
+        cuerpo.innerHTML = '<p class="empty-msg">Error cargando chat de la orden.</p>';
+      }
+    }
+
+    // 1C. AUDITORÍA LEGAL (TÉRMINOS Y CONDICIONES)
+    async function cargarAuditoriaLegal(filtro = '') {
+      filtroLegalActual = filtro;
+      const statsDiv = document.getElementById('resumen-legal-stats');
+      const tablaDiv = document.getElementById('tabla-legal-contenedor');
+      tablaDiv.innerHTML = '<p class="empty-msg">Cargando registros legales desde Neon...</p>';
+
+      try {
+        const url = filtro ? `/api/admin/legal/resumen?filtro=${encodeURIComponent(filtro)}` : '/api/admin/legal/resumen';
+        const res = await fetch(url);
+        const data = await res.json();
+
+        statsDiv.innerHTML = `
+          <div class="legal-stat">
+            <div class="label">Versión Vigente</div>
+            <div class="val">v${escapeHtml(data.version_vigente || '1.1')}</div>
+          </div>
+          <div class="legal-stat">
+            <div class="label">Clientes con T&amp;C Aceptados</div>
+            <div class="val">${data.total_clientes_aceptados || 0} / ${data.total_usuarios || 0}</div>
+          </div>
+          <div class="legal-stat">
+            <div class="label">Conductores con T&amp;C Aceptados</div>
+            <div class="val">${data.total_conductores_aceptados || 0} / ${data.total_conductores || 0}</div>
+          </div>
+          <div class="legal-stat">
+            <div class="label">Modo Estricto (Render)</div>
+            <div class="val" style="font-size:15px; color:${data.strict_compliance_activo ? 'var(--verde)' : 'var(--naranja)'};">
+              ${data.strict_compliance_activo ? '🔒 ESTRICTO ACTIVO' : '🟡 TRANSICIÓN COMPATIBLE'}
+            </div>
+          </div>
+        `;
+
+        const filas = data.registros || [];
+        if (filas.length === 0) {
+          tablaDiv.innerHTML = '<p class="empty-msg">No hay usuarios para mostrar en este filtro.</p>';
+          return;
+        }
+
+        tablaDiv.innerHTML = `
+          <div class="table-wrap">
+            <table class="legal-table">
+              <thead>
+                <tr>
+                  <th>Usuario</th>
+                  <th>Rol</th>
+                  <th>T&amp;C Cliente (Jaydi Express)</th>
+                  <th>T&amp;C Conductor (Jaydi Drivers)</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${filas.map(r => `
+                  <tr>
+                    <td>
+                      <strong>${escapeHtml(r.nombre)} (#${r.user_id})</strong><br/>
+                      <span style="color:#64748B;">${escapeHtml(r.email)}</span><br/>
+                      <span style="color:#64748B;">${escapeHtml(r.telefono || 'Sin tel.')}</span>
+                    </td>
+                    <td>
+                      ${r.es_conductor
+                        ? `<span class="badge badge-activo">Conductor (${escapeHtml(r.estado_conductor || '')})</span>`
+                        : `<span class="badge badge-approved">Cliente</span>`
+                      }
+                    </td>
+                    <td>
+                      ${r.acepto_terminos_cliente
+                        ? `<span class="badge badge-approved">✓ Aceptado v${escapeHtml(r.terminos_cliente_version || '1.1')}</span><br/><small style="color:#475569;">${escapeHtml(r.terminos_cliente_aceptados_at || '')}</small>`
+                        : `<span class="badge badge-pending">⏳ Pendiente</span>`
+                      }
+                    </td>
+                    <td>
+                      ${r.es_conductor
+                        ? (r.acepto_terminos_conductor
+                            ? `<span class="badge badge-approved">✓ Aceptado v${escapeHtml(r.terminos_conductor_version || '1.1')}</span><br/><small style="color:#475569;">${escapeHtml(r.terminos_conductor_aceptados_at || '')}</small>`
+                            : `<span class="badge badge-pending">⏳ Pendiente</span>`)
+                        : `<span style="color:#94A3B8;">No aplica</span>`
+                      }
+                    </td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+          <p style="font-size:11.5px; color:#64748B; margin-top:12px;">
+            <strong>${escapeHtml(data.empresa || "THE JAYDI'S C.A.")}</strong> • RIF ${escapeHtml(data.rif || 'J-50836065-6')} • Teléfonos: ${escapeHtml((data.telefonos || []).join(' / '))}
+          </p>
+        `;
+      } catch (err) {
+        tablaDiv.innerHTML = '<p class="empty-msg">Error cargando auditoría legal.</p>';
+      }
+    }
+
     function cargarTodo() {
       cargarConductores(filtroConductoresActual);
+      cargarEnvios(filtroEnviosActual);
+      cargarAuditoriaLegal(filtroLegalActual);
       cargarRetiros(filtroRetirosActual);
       cargarPagosPendientes();
     }

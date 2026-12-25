@@ -1,3 +1,4 @@
+# Jaydi Express Backend — Paso 1 (T&C v1.1 + Envíos AWS S3 + Auditoría Admin)
 import os
 import re
 import math
@@ -89,6 +90,11 @@ KM_MINIMO_CARRO = 4.0
 EMPRESA_RAZON_SOCIAL = "THE JAYDI'S C.A."
 EMPRESA_RIF = os.environ.get('BNC_RIF_COMERCIO', 'J-50836065-6')
 EMPRESA_TELEFONO_BNC = os.environ.get('BNC_TELEFONO_COMERCIO', '0422-3344991')
+EMPRESA_TELEFONO_SOPORTE = os.environ.get('JAYDI_TELEFONO_SOPORTE', '0412-5776056')
+EMPRESA_CORREO_SOPORTE = os.environ.get('JAYDI_CORREO_SOPORTE', 'thejaydis2026@gmail.com')
+EMPRESA_DOMICILIO = "Los Teques, Estado Miranda, República Bolivariana de Venezuela"
+TERMINOS_VERSION_ACTUAL = "1.1"
+JAYDI_STRICT_COMPLIANCE = os.environ.get('JAYDI_STRICT_COMPLIANCE', 'false').strip().lower() == 'true'
 
 _BCV_CACHE = {
     "tasa": 0.0,
@@ -199,6 +205,46 @@ def _extraer_tipo_vehiculo_pedido(pedido):
     if 'carro' in ts or '[carro]' in dir_txt or ' - carro' in dir_txt:
         return 'carro'
     return 'moto'
+
+
+def _es_servicio_envio(tipo_servicio, direccion=''):
+    ts = str(tipo_servicio or '').strip().lower()
+    dir_txt = str(direccion or '').strip().lower()
+    claves = ('envio', 'envío', 'paquete', 'encomienda', 'delivery')
+    return any(k in ts for k in claves) or '[envío]' in dir_txt or '[envio]' in dir_txt
+
+
+def _extraer_datos_envio_pedido(pedido):
+    meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
+    tipo_srv = str(meta.get('tipo_servicio') or 'Viajes')
+    obj_desc = str(getattr(pedido, 'objeto_descripcion', None) or meta.get('objeto_descripcion') or '').strip()
+    foto_key = str(getattr(pedido, 'foto_paquete_key', None) or meta.get('foto_paquete_key') or '').strip()
+    es_envio = _es_servicio_envio(tipo_srv, pedido.direccion_entrega) or bool(obj_desc) or bool(foto_key)
+    foto_url = get_presigned_url(foto_key, expiration=3600) if foto_key else ''
+    verif = bool(getattr(pedido, 'paquete_verificado_conductor', False) or meta.get('paquete_verificado_conductor', False))
+    verif_dt = getattr(pedido, 'paquete_verificado_at', None)
+    verif_str = utc_a_venezuela_str(verif_dt) if verif_dt else str(meta.get('paquete_verificado_at') or '')
+    return {
+        "es_envio": es_envio,
+        "objeto_descripcion": obj_desc,
+        "foto_paquete_key": foto_key,
+        "foto_paquete_url": foto_url or "",
+        "paquete_verificado_conductor": verif,
+        "paquete_verificado_at": verif_str,
+    }
+
+
+def _parsear_bool_estricto(valor):
+    if isinstance(valor, bool):
+        return valor
+    if valor is None:
+        return None
+    s = str(valor).strip().lower()
+    if s in ('true', '1', 'si', 'sí', 'yes', 'on'):
+        return True
+    if s in ('false', '0', 'no', 'off'):
+        return False
+    return None
 
 
 def _extraer_distancia_km_pedido(pedido):
@@ -496,8 +542,14 @@ def _notificar_conductores_nueva_carrera(pedido, tipo_vehiculo, distancia_km, or
         es_efectivo_viaje = es_metodo_efectivo(meta_p.get('metodo') or meta_p.get('metodo_pago'))
         etiqueta = 'CARRO' if tipo_vehiculo == 'carro' else 'MOTO'
         metodo_tag = 'EFECTIVO' if es_efectivo_viaje else 'PAGO MÓVIL BNC'
-        titulo = f"¡Nueva carrera {etiqueta} • ${float(total_usd):.2f} ({metodo_tag})!"
-        cuerpo = f"Ruta: {origen} -> {destino}"
+        envio_info = _extraer_datos_envio_pedido(pedido)
+        if envio_info["es_envio"]:
+            titulo = f"📦 ¡Nuevo Envío {etiqueta} • ${float(total_usd):.2f} ({metodo_tag})!"
+            desc_corta = (envio_info["objeto_descripcion"] or "Paquete con foto")[:60]
+            cuerpo = f"Objeto: {desc_corta} | Ruta: {origen} -> {destino}"
+        else:
+            titulo = f"¡Nueva carrera {etiqueta} • ${float(total_usd):.2f} ({metodo_tag})!"
+            cuerpo = f"Ruta: {origen} -> {destino}"
 
         enviados = 0
         for u in conductores_usuarios:
@@ -853,6 +905,9 @@ class Usuario(db.Model):
     banco_pago_cliente = db.Column(db.String(100), nullable=True)
     cedula_pago_cliente = db.Column(db.String(50), nullable=True)
     telefono_pago_cliente = db.Column(db.String(50), nullable=True)
+    acepto_terminos_cliente = db.Column(db.Boolean, default=False)
+    terminos_cliente_version = db.Column(db.String(20), nullable=True)
+    terminos_cliente_aceptados_at = db.Column(db.DateTime, nullable=True)
     perfil_conductor = db.relationship('Conductor', backref='usuario_relacion', uselist=False, lazy=True)
 
 
@@ -891,6 +946,9 @@ class Conductor(db.Model):
     banco_pago = db.Column(db.String(100), nullable=True)
     cedula_pago = db.Column(db.String(50), nullable=True)
     telefono_pago = db.Column(db.String(50), nullable=True)
+    acepto_terminos_conductor = db.Column(db.Boolean, default=False)
+    terminos_conductor_version = db.Column(db.String(20), nullable=True)
+    terminos_conductor_aceptados_at = db.Column(db.DateTime, nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
 
@@ -941,6 +999,10 @@ class Pedido(db.Model):
     neto_conductor_usd = db.Column(db.Float, default=0.0)
     tasa_bcv_cierre = db.Column(db.Float, default=0.0)
     fecha_culminacion = db.Column(db.DateTime, nullable=True)
+    objeto_descripcion = db.Column(db.Text, nullable=True)
+    foto_paquete_key = db.Column(db.String(255), nullable=True)
+    paquete_verificado_conductor = db.Column(db.Boolean, default=False)
+    paquete_verificado_at = db.Column(db.DateTime, nullable=True)
 
 
 class Mensaje(db.Model):
@@ -1142,6 +1204,9 @@ def sincronizar_columnas_bd():
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS banco_pago_cliente VARCHAR(100);",
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS cedula_pago_cliente VARCHAR(50);",
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS telefono_pago_cliente VARCHAR(50);",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS acepto_terminos_cliente BOOLEAN DEFAULT FALSE;",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS terminos_cliente_version VARCHAR(20);",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS terminos_cliente_aceptados_at TIMESTAMP;",
         "ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS tipo_mensaje VARCHAR(20) DEFAULT 'texto';",
         "ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS imagen_key VARCHAR(255);",
         "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS latitud_actual FLOAT;",
@@ -1161,7 +1226,14 @@ def sincronizar_columnas_bd():
         "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS neto_conductor_usd FLOAT DEFAULT 0.0;",
         "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS tasa_bcv_cierre FLOAT DEFAULT 0.0;",
         "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS fecha_culminacion TIMESTAMP;",
+        "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS objeto_descripcion TEXT;",
+        "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS foto_paquete_key VARCHAR(255);",
+        "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS paquete_verificado_conductor BOOLEAN DEFAULT FALSE;",
+        "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS paquete_verificado_at TIMESTAMP;",
         "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS banco_pago VARCHAR(100);",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS acepto_terminos_conductor BOOLEAN DEFAULT FALSE;",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS terminos_conductor_version VARCHAR(20);",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS terminos_conductor_aceptados_at TIMESTAMP;",
         "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS cedula_pago VARCHAR(50);",
         "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS telefono_pago VARCHAR(50);",
         "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS video_vehiculo_key VARCHAR(255);",
@@ -2740,6 +2812,19 @@ def registrar_conductor_s3():
         if not usuario:
             return jsonify({"status": "error", "mensaje": "Usuario principal no encontrado"}), 404
 
+        acepto_tc_cond = _parsear_bool_estricto(
+            request.form.get('acepto_terminos_conductor')
+            if 'acepto_terminos_conductor' in request.form
+            else request.form.get('acepto_terminos')
+        )
+        tc_cond_version = str(request.form.get('terminos_version') or TERMINOS_VERSION_ACTUAL).strip()[:20]
+        if acepto_tc_cond is False or (JAYDI_STRICT_COMPLIANCE and acepto_tc_cond is not True):
+            return jsonify({
+                "status": "error",
+                "codigo": "TERMINOS_CONDUCTOR_NO_ACEPTADOS",
+                "mensaje": "Debes leer hasta el final y aceptar los Términos y Condiciones para Conductores Independientes antes de continuar."
+            }), 400
+
         archivos_requeridos = ['cert_medico', 'licencia', 'cedula_img', 'seguro', 'carnet_circulacion']
         for doc in archivos_requeridos:
             if doc not in request.files or request.files[doc].filename == '':
@@ -2831,6 +2916,11 @@ def registrar_conductor_s3():
                     conductor_existente.placa_carro = placa_vehiculo
                 conductor_existente.carro_pendiente = True
 
+            if acepto_tc_cond is True:
+                conductor_existente.acepto_terminos_conductor = True
+                conductor_existente.terminos_conductor_version = tc_cond_version
+                conductor_existente.terminos_conductor_aceptados_at = datetime.utcnow()
+
             if not (conductor_existente.moto_aprobada or conductor_existente.carro_aprobado):
                 conductor_existente.estado = 'pending'
         else:
@@ -2860,6 +2950,9 @@ def registrar_conductor_s3():
                 cascos_buen_estado=cascos_buen_estado if tipo_vehiculo == 'moto' else False,
                 casco_conductor_key=casco_conductor_s3_key,
                 casco_pasajero_key=casco_pasajero_s3_key,
+                acepto_terminos_conductor=bool(acepto_tc_cond is True),
+                terminos_conductor_version=tc_cond_version if acepto_tc_cond is True else None,
+                terminos_conductor_aceptados_at=datetime.utcnow() if acepto_tc_cond is True else None,
                 estado='pending'
             )
             db.session.add(nuevo_conductor)
@@ -3100,6 +3193,10 @@ def obtener_todos_conductores():
                 "banco_pago": c.banco_pago or "No registrado",
                 "cedula_pago": c.cedula_pago or "No registrado",
                 "telefono_pago": c.telefono_pago or "No registrado",
+                "acepto_terminos_conductor": bool(getattr(c, 'acepto_terminos_conductor', False)),
+                "terminos_conductor_version": getattr(c, 'terminos_conductor_version', None) or "",
+                "terminos_conductor_aceptados_at": utc_a_venezuela_str(c.terminos_conductor_aceptados_at) if getattr(c, 'terminos_conductor_aceptados_at', None) else "",
+                "acepto_terminos_cliente": bool(getattr(u, 'acepto_terminos_cliente', False)) if u else False,
                 "documentos": {
                     "cert_medico": get_presigned_url(c.cert_medico_key),
                     "licencia": get_presigned_url(c.licencia_key),
@@ -3274,8 +3371,14 @@ def obtener_chats_conductor(user_id):
         for p in pedidos:
             mensajes = Mensaje.query.filter_by(pedido_id=p.id).order_by(Mensaje.fecha.asc()).all()
             cli = _get_by_id(Usuario, p.id_usuario)
+            envio_info = _extraer_datos_envio_pedido(p)
 
             historial_completo.append({
+                "es_envio": envio_info["es_envio"],
+                "objeto_descripcion": envio_info["objeto_descripcion"],
+                "foto_paquete_url": envio_info["foto_paquete_url"],
+                "paquete_verificado_conductor": envio_info["paquete_verificado_conductor"],
+                "paquete_verificado_at": envio_info["paquete_verificado_at"],
                 "pedido_id": p.id,
                 "fecha": p.fecha_creacion.strftime('%Y-%m-%d %H:%M') if p.fecha_creacion else "Desconocida",
                 "cliente_id": p.id_usuario,
@@ -3307,7 +3410,9 @@ def index():
     return jsonify({
         "status": "online",
         "fcm_push_activo": FCM_ACTIVO,
-        "mensaje": "Servidor Único Jaydi (Express + Delivery + Rides Moto/Carro + FCM Push + BNC SNP + Wallet Ledger) funcionando 24/7"
+        "terminos_version_vigente": TERMINOS_VERSION_ACTUAL,
+        "strict_compliance_activo": JAYDI_STRICT_COMPLIANCE,
+        "mensaje": "Servidor Único Jaydi (Express + Delivery + Rides Moto/Carro + Envíos S3 + Legal v1.1 + FCM Push + BNC SNP + Wallet Ledger) funcionando 24/7"
     })
 
 
@@ -3333,8 +3438,10 @@ def actualizar_bd_perfil():
         db.create_all()
         sincronizar_columnas_bd()
         return jsonify({
-            "mensaje": "¡Éxito! Base de Datos Neon actualizada y sincronizada.",
-            "fcm_push_activo": FCM_ACTIVO
+            "mensaje": "¡Éxito! Base de Datos Neon actualizada y sincronizada (T&C v1.1 + Envíos S3).",
+            "fcm_push_activo": FCM_ACTIVO,
+            "terminos_version_vigente": TERMINOS_VERSION_ACTUAL,
+            "strict_compliance_activo": JAYDI_STRICT_COMPLIANCE
         }), 200
     except Exception as e:
         db.session.rollback()
@@ -3360,6 +3467,19 @@ def registrar():
 
         nuevo_rol = datos.get('rol', 'cliente')
         sexo_ingresado = datos.get('sexo', 'Prefiero no decir')
+        acepto_tc_cli = _parsear_bool_estricto(
+            datos.get('acepto_terminos_cliente')
+            if 'acepto_terminos_cliente' in datos
+            else datos.get('acepto_terminos')
+        )
+        tc_cli_version = str(datos.get('terminos_version') or TERMINOS_VERSION_ACTUAL).strip()[:20]
+
+        if acepto_tc_cli is False or (JAYDI_STRICT_COMPLIANCE and acepto_tc_cli is not True):
+            return jsonify({
+                "status": "error",
+                "codigo": "TERMINOS_NO_ACEPTADOS",
+                "mensaje": "Debes leer hasta el final y aceptar los Términos y Condiciones de Jaydi Express para registrarte."
+            }), 400
 
         nuevo_usuario = Usuario(
             nombre=datos.get('nombre'),
@@ -3369,7 +3489,10 @@ def registrar():
             password=generate_password_hash(datos.get('password')),
             sexo=sexo_ingresado,
             rol=nuevo_rol,
-            verificado=False
+            verificado=False,
+            acepto_terminos_cliente=bool(acepto_tc_cli is True),
+            terminos_cliente_version=tc_cli_version if acepto_tc_cli is True else None,
+            terminos_cliente_aceptados_at=datetime.utcnow() if acepto_tc_cli is True else None,
         )
         db.session.add(nuevo_usuario)
         db.session.commit()
@@ -3381,7 +3504,9 @@ def registrar():
             "email": nuevo_usuario.email,
             "sexo": nuevo_usuario.sexo,
             "status": "pendiente",
-            "rol": nuevo_rol
+            "rol": nuevo_rol,
+            "acepto_terminos_cliente": bool(nuevo_usuario.acepto_terminos_cliente),
+            "terminos_cliente_version": nuevo_usuario.terminos_cliente_version or "",
         }
         print(f"✅ USUARIO REGISTRADO EN NEON: {email} (ID: {nuevo_usuario.id})", flush=True)
         return jsonify({"status": "success", "mensaje": "Usuario creado con éxito", "rol": nuevo_rol, "usuario": user_data, "userData": user_data}), 201
@@ -3424,7 +3549,10 @@ def login():
                 "sexo": usuario.sexo or "Prefiero no decir",
                 "rol": usuario.rol,
                 "status": "aprobado" if usuario.verificado else "pendiente",
-                "es_verificado": usuario.verificado
+                "es_verificado": usuario.verificado,
+                "acepto_terminos_cliente": bool(getattr(usuario, 'acepto_terminos_cliente', False)),
+                "terminos_cliente_version": getattr(usuario, 'terminos_cliente_version', None) or "",
+                "terminos_version_vigente": TERMINOS_VERSION_ACTUAL
             }
             return jsonify({
                 "status": "success",
@@ -3513,6 +3641,9 @@ def _eliminar_cuenta_usuario(user_id):
                 p.razon_cancelacion = 'Conductor eliminó su cuenta'
 
         pedidos_cliente = Pedido.query.filter_by(id_usuario=user_id).all()
+        for p_del in pedidos_cliente:
+            if getattr(p_del, 'foto_paquete_key', None):
+                delete_document_from_s3(p_del.foto_paquete_key)
         ids_pedidos_cliente = [p.id for p in pedidos_cliente]
         if ids_pedidos_cliente:
             TransaccionBNC.query.filter(
@@ -3602,7 +3733,14 @@ def gestionar_perfil(user_id):
                 "motivo_suspension": usuario.motivo_suspension or "",
                 "banco_pago_cliente": usuario.banco_pago_cliente or "",
                 "cedula_pago_cliente": usuario.cedula_pago_cliente or "",
-                "telefono_pago_cliente": usuario.telefono_pago_cliente or ""
+                "telefono_pago_cliente": usuario.telefono_pago_cliente or "",
+                "acepto_terminos_cliente": bool(getattr(usuario, 'acepto_terminos_cliente', False)),
+                "terminos_cliente_version": getattr(usuario, 'terminos_cliente_version', None) or "",
+                "terminos_cliente_aceptados_at": utc_a_venezuela_str(usuario.terminos_cliente_aceptados_at) if getattr(usuario, 'terminos_cliente_aceptados_at', None) else "",
+                "acepto_terminos_conductor": bool(getattr(conductor, 'acepto_terminos_conductor', False)) if conductor else False,
+                "terminos_conductor_version": (getattr(conductor, 'terminos_conductor_version', None) or "") if conductor else "",
+                "terminos_conductor_aceptados_at": utc_a_venezuela_str(conductor.terminos_conductor_aceptados_at) if (conductor and getattr(conductor, 'terminos_conductor_aceptados_at', None)) else "",
+                "terminos_version_vigente": TERMINOS_VERSION_ACTUAL
             }), 200
 
         if request.method == 'PUT':
@@ -3811,10 +3949,121 @@ def finalizar_pedido():
 
 # --- RUTAS REALES PARA JAYDI RIDES (SEPARACIÓN ESTRICTA MOTO VS CARRO > 4 KM + BLOQUEO ACTIVA + PUSH FCM) ---
 
+@app.route('/api/rides/subir_foto_paquete', methods=['POST'])
+def subir_foto_paquete_s3():
+    """Sube a AWS S3 la fotografía obligatoria del objeto/paquete en modo Envíos."""
+    try:
+        foto = (
+            request.files.get('foto_paquete')
+            or request.files.get('foto')
+            or request.files.get('imagen')
+            or request.files.get('file')
+        )
+        if not foto or not foto.filename:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "Debes adjuntar una fotografía clara del paquete u objeto a enviar."
+            }), 400
+
+        ext = foto.filename.rsplit('.', 1)[1].lower() if '.' in foto.filename else ''
+        if ext and ext not in ('jpg', 'jpeg', 'png', 'webp', 'heic', 'heif'):
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "Formato de imagen no permitido. Usa JPG, PNG o WEBP."
+            }), 400
+
+        s3_key = upload_document_to_s3(foto, foto.filename)
+        if not s3_key:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "Error subiendo la foto del paquete a AWS S3. Intenta nuevamente."
+            }), 500
+
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "foto_paquete_key": s3_key,
+            "foto_paquete_url": get_presigned_url(s3_key, expiration=3600) or "",
+            "mensaje": "Foto del paquete cargada de forma segura en AWS S3."
+        }), 201
+    except Exception as e:
+        print("ERROR SUBIENDO FOTO PAQUETE S3:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+
+@app.route('/api/rides/confirmar_paquete', methods=['POST'])
+def confirmar_paquete_conductor():
+    """Registra la confirmación visual del conductor de que el paquete físico coincide con la foto y descripción."""
+    try:
+        datos = request.get_json(silent=True) or {}
+        pedido_id = datos.get('pedido_id')
+        repartidor_id = datos.get('repartidor_id') or datos.get('conductor_id') or datos.get('user_id')
+
+        if not pedido_id or not repartidor_id:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Falta pedido_id o repartidor_id"}), 400
+
+        pedido = _get_by_id(Pedido, pedido_id)
+        if not pedido:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Pedido no encontrado"}), 404
+        if not pedido.repartidor_id or int(pedido.repartidor_id) != int(repartidor_id):
+            return jsonify({"status": "error", "exito": False, "mensaje": "Solo el conductor asignado puede confirmar este paquete"}), 403
+        if pedido.estado in ('entregado', 'cancelado'):
+            return jsonify({"status": "error", "exito": False, "mensaje": "Este envío ya finalizó o fue cancelado"}), 400
+
+        ahora_utc = datetime.utcnow()
+        ahora_ve = utc_a_venezuela_str(ahora_utc)
+        pedido.paquete_verificado_conductor = True
+        pedido.paquete_verificado_at = ahora_utc
+
+        meta = dict(pedido.datos_pago) if isinstance(pedido.datos_pago, dict) else {}
+        meta['paquete_verificado_conductor'] = True
+        meta['paquete_verificado_at'] = ahora_ve
+        pedido.datos_pago = dict(meta)
+        db.session.commit()
+
+        payload_evt = {
+            "pedido_id": pedido.id,
+            "repartidor_id": pedido.repartidor_id,
+            "cliente_id": pedido.id_usuario,
+            "paquete_verificado_conductor": True,
+            "paquete_verificado_at": ahora_ve,
+        }
+        socketio.emit('paquete_verificado', payload_evt, room=f"pedido_{pedido.id}")
+        socketio.emit('paquete_verificado', payload_evt)
+
+        cli_u = _get_by_id(Usuario, pedido.id_usuario)
+        if cli_u:
+            _enviar_push_a_usuario(
+                cli_u,
+                titulo="📦 Paquete verificado por el conductor",
+                cuerpo=f"Tu conductor confirmó que el paquete del envío #{pedido.id} coincide con tu foto y descripción.",
+                tipo="paquete_verificado",
+                data_extra={"pedido_id": pedido.id},
+                rol_destino="cliente",
+            )
+
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "paquete_verificado_conductor": True,
+            "paquete_verificado_at": ahora_ve,
+            "mensaje": "Verificación visual del paquete registrada correctamente."
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN CONFIRMAR PAQUETE:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+
 @app.route('/api/rides/solicitar', methods=['POST'])
 def solicitar_viaje_o_envio():
     try:
-        datos = request.get_json() or {}
+        datos = request.get_json(silent=True)
+        if not isinstance(datos, dict):
+            datos = request.form.to_dict() if request.form else {}
         raw_uid = datos.get('usuario_id')
         if not raw_uid:
             return jsonify({"status": "error", "mensaje": "ID de usuario requerido"}), 400
@@ -3898,9 +4147,63 @@ def solicitar_viaje_o_envio():
             or ''
         ).strip()
 
+        es_envio_req = _es_servicio_envio(tipo_servicio)
+        objeto_descripcion = str(
+            datos.get('objeto_descripcion')
+            or datos.get('descripcion_objeto')
+            or datos.get('descripcion_paquete')
+            or ''
+        ).strip()
+        foto_paquete_key = str(datos.get('foto_paquete_key') or '').strip()
+
+        foto_directa = (
+            request.files.get('foto_paquete')
+            or request.files.get('foto')
+            or request.files.get('imagen')
+        )
+        if foto_directa and foto_directa.filename:
+            s3_key_paq = upload_document_to_s3(foto_directa, foto_directa.filename)
+            if not s3_key_paq:
+                return jsonify({"status": "error", "mensaje": "Error subiendo la foto del paquete a AWS S3"}), 500
+            foto_paquete_key = s3_key_paq
+
+        if es_envio_req:
+            envio_campos_presentes = (
+                'objeto_descripcion' in datos
+                or 'descripcion_objeto' in datos
+                or 'descripcion_paquete' in datos
+                or 'foto_paquete_key' in datos
+                or foto_directa is not None
+            )
+            if objeto_descripcion and len(objeto_descripcion) < 3:
+                return jsonify({
+                    "status": "error",
+                    "codigo": "ENVIO_DESCRIPCION_INVALIDA",
+                    "mensaje": "Describe brevemente qué objeto se va a buscar o enviar (mínimo 3 caracteres)."
+                }), 400
+            if JAYDI_STRICT_COMPLIANCE or envio_campos_presentes:
+                if not objeto_descripcion:
+                    return jsonify({
+                        "status": "error",
+                        "codigo": "ENVIO_SIN_DESCRIPCION",
+                        "mensaje": "En modo Envíos es obligatorio describir el objeto o paquete antes de solicitar."
+                    }), 400
+                if not foto_paquete_key:
+                    return jsonify({
+                        "status": "error",
+                        "codigo": "ENVIO_SIN_FOTO",
+                        "mensaje": "En modo Envíos es obligatorio adjuntar una fotografía del paquete dentro de la aplicación."
+                    }), 400
+
+        foto_paquete_url = get_presigned_url(foto_paquete_key, expiration=3600) if foto_paquete_key else ""
+
         info_extra = {
             "tipo_servicio": tipo_servicio,
             "tipo_vehiculo": tipo_vehiculo,
+            "es_envio": es_envio_req,
+            "objeto_descripcion": objeto_descripcion,
+            "foto_paquete_key": foto_paquete_key,
+            "paquete_verificado_conductor": False,
             "origen": origen_texto,
             "destino": destino_texto,
             "latitud_origen": lat_origen,
@@ -3934,7 +4237,10 @@ def solicitar_viaje_o_envio():
             longitud_destino=lon_destino,
             datos_pago=info_extra,
             comision_porcentaje=COMISION_PLATAFORMA_PCT,
-            tasa_bcv_cierre=tasa_bcv_req
+            tasa_bcv_cierre=tasa_bcv_req,
+            objeto_descripcion=objeto_descripcion or None,
+            foto_paquete_key=foto_paquete_key or None,
+            paquete_verificado_conductor=False,
         )
         db.session.add(nuevo_viaje)
         db.session.commit()
@@ -3944,6 +4250,10 @@ def solicitar_viaje_o_envio():
                 'id': nuevo_viaje.id,
                 'tipo_servicio': tipo_servicio,
                 'tipo_vehiculo': tipo_vehiculo,
+                'es_envio': es_envio_req,
+                'objeto_descripcion': objeto_descripcion,
+                'foto_paquete_url': foto_paquete_url,
+                'paquete_verificado_conductor': False,
                 'distancia_km': f"{distancia_km_num:.2f}",
                 'origen': origen_texto,
                 'destino': destino_texto,
@@ -3969,7 +4279,10 @@ def solicitar_viaje_o_envio():
             "mensaje": f"{tipo_servicio} registrado correctamente",
             "id": nuevo_viaje.id,
             "usuario_id": usuario.id,
-            "tipo_vehiculo": tipo_vehiculo
+            "tipo_vehiculo": tipo_vehiculo,
+            "es_envio": es_envio_req,
+            "objeto_descripcion": objeto_descripcion,
+            "foto_paquete_url": foto_paquete_url
         }), 201
 
     except Exception as e:
@@ -4013,9 +4326,15 @@ def obtener_mis_viajes_cliente(usuario_id):
             meta = v.datos_pago if isinstance(v.datos_pago, dict) else {}
             cliente = _get_by_id(Usuario, v.id_usuario)
             repartidor = _get_by_id(Usuario, v.repartidor_id) if v.repartidor_id else None
+            envio_info = _extraer_datos_envio_pedido(v)
 
             resultado.append({
                 "id": v.id,
+                "es_envio": envio_info["es_envio"],
+                "objeto_descripcion": envio_info["objeto_descripcion"],
+                "foto_paquete_url": envio_info["foto_paquete_url"],
+                "paquete_verificado_conductor": envio_info["paquete_verificado_conductor"],
+                "paquete_verificado_at": envio_info["paquete_verificado_at"],
                 "cliente_id": v.id_usuario,
                 "repartidor_id": v.repartidor_id,
                 "direccion_entrega": v.direccion_entrega,
@@ -4516,9 +4835,15 @@ def obtener_pedido(pedido_id):
             repartidor = _get_by_id(Usuario, pedido.repartidor_id) if pedido.repartidor_id else None
             meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
             metodo_p = str(meta.get("metodo") or "Pago Móvil BNC")
+            envio_info = _extraer_datos_envio_pedido(pedido)
 
             return jsonify({
                 "id": pedido.id,
+                "es_envio": envio_info["es_envio"],
+                "objeto_descripcion": envio_info["objeto_descripcion"],
+                "foto_paquete_url": envio_info["foto_paquete_url"],
+                "paquete_verificado_conductor": envio_info["paquete_verificado_conductor"],
+                "paquete_verificado_at": envio_info["paquete_verificado_at"],
                 "cliente_id": pedido.id_usuario,
                 "repartidor_id": pedido.repartidor_id,
                 "tiene_conductor": pedido.repartidor_id is not None,
@@ -4641,8 +4966,14 @@ def pedidos_disponibles():
                 continue
 
             cliente = _get_by_id(Usuario, p.id_usuario)
+            envio_info = _extraer_datos_envio_pedido(p)
             resultado.append({
                 "id": p.id,
+                "es_envio": envio_info["es_envio"],
+                "objeto_descripcion": envio_info["objeto_descripcion"],
+                "foto_paquete_url": envio_info["foto_paquete_url"],
+                "paquete_verificado_conductor": envio_info["paquete_verificado_conductor"],
+                "paquete_verificado_at": envio_info["paquete_verificado_at"],
                 "cliente": p.id_usuario,
                 "direccion": p.direccion_entrega,
                 "origen": meta.get("origen", "Ubicación del cliente"),
@@ -4851,9 +5182,15 @@ def estado_pedido(id_pedido):
             repartidor = _get_by_id(Usuario, pedido.repartidor_id) if pedido.repartidor_id else None
             meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
             metodo_p = str(meta.get("metodo") or "Pago Móvil BNC")
+            envio_info = _extraer_datos_envio_pedido(pedido)
 
             return jsonify({
                 "id": pedido.id,
+                "es_envio": envio_info["es_envio"],
+                "objeto_descripcion": envio_info["objeto_descripcion"],
+                "foto_paquete_url": envio_info["foto_paquete_url"],
+                "paquete_verificado_conductor": envio_info["paquete_verificado_conductor"],
+                "paquete_verificado_at": envio_info["paquete_verificado_at"],
                 "estado": pedido.estado,
                 "tiene_conductor": pedido.repartidor_id is not None,
                 "metodo_pago": metodo_p,
@@ -4989,8 +5326,14 @@ def historial_viajes(repartidor_id):
             bruto = round(float(p.total or 0.0), 2)
             comision = round(float(p.comision_usd or (bruto * COMISION_PLATAFORMA_PCT / 100.0)), 2)
             neto = round(float(p.neto_conductor_usd or (bruto - comision)), 2)
+            envio_info = _extraer_datos_envio_pedido(p)
             resultado.append({
                 "id": p.id,
+                "es_envio": envio_info["es_envio"],
+                "objeto_descripcion": envio_info["objeto_descripcion"],
+                "foto_paquete_url": envio_info["foto_paquete_url"],
+                "paquete_verificado_conductor": envio_info["paquete_verificado_conductor"],
+                "paquete_verificado_at": envio_info["paquete_verificado_at"],
                 "direccion": p.direccion_entrega,
                 "origen": meta.get("origen", "Ubicación del cliente"),
                 "destino": meta.get("destino", p.direccion_entrega),
@@ -5085,6 +5428,9 @@ def verificar_estatus(user_id):
                 "en_linea": bool(getattr(usuario, 'en_linea', True)),
                 "cuenta_suspendida": bool(getattr(usuario, 'cuenta_suspendida', False)),
                 "motivo_suspension": usuario.motivo_suspension or "",
+                "acepto_terminos_conductor": bool(getattr(conductor, 'acepto_terminos_conductor', False)) if conductor else False,
+                "terminos_conductor_version": (getattr(conductor, 'terminos_conductor_version', None) or "") if conductor else "",
+                "terminos_version_vigente": TERMINOS_VERSION_ACTUAL,
             }), 200
         return jsonify({"status": "error", "mensaje": "Usuario no encontrado"}), 404
     except Exception as e:
@@ -5534,6 +5880,12 @@ def admin_listar_usuarios():
                     "completo": bool(u.banco_pago_cliente and u.cedula_pago_cliente and u.telefono_pago_cliente),
                 },
                 "saldo_contable_usd": _calcular_saldo_contable_conductor(u.id) if cond else 0.0,
+                "acepto_terminos_cliente": bool(getattr(u, 'acepto_terminos_cliente', False)),
+                "terminos_cliente_version": getattr(u, 'terminos_cliente_version', None) or "",
+                "terminos_cliente_aceptados_at": utc_a_venezuela_str(u.terminos_cliente_aceptados_at) if getattr(u, 'terminos_cliente_aceptados_at', None) else "",
+                "acepto_terminos_conductor": bool(getattr(cond, 'acepto_terminos_conductor', False)) if cond else False,
+                "terminos_conductor_version": (getattr(cond, 'terminos_conductor_version', None) or "") if cond else "",
+                "terminos_conductor_aceptados_at": utc_a_venezuela_str(cond.terminos_conductor_aceptados_at) if (cond and getattr(cond, 'terminos_conductor_aceptados_at', None)) else "",
             })
         return jsonify(out), 200
     except Exception as e:
@@ -8899,6 +9251,420 @@ def api_diagnostico_mapa_doble_motor():
         "total_poligonos_geojson": len(_cargar_sectores_geojson()),
     }), 200
 
+
+
+# ==============================================================================
+# --- MÓDULO LEGAL (TÉRMINOS Y CONDICIONES v1.1) Y AUDITORÍA DE ENVÍOS ADMIN ---
+# ==============================================================================
+
+def _obtener_contenido_terminos(rol):
+    rol_norm = 'conductor' if str(rol or '').strip().lower() in ('conductor', 'repartidor', 'driver', 'drivers') else 'cliente'
+    pie_corporativo = (
+        f"DATOS CORPORATIVOS Y DE CONTACTO OFICIAL\n"
+        f"Razón Social: {EMPRESA_RAZON_SOCIAL}\n"
+        f"RIF: {EMPRESA_RIF}\n"
+        f"Domicilio Fiscal: {EMPRESA_DOMICILIO}\n"
+        f"Teléfonos Corporativos Asociados: +58 {EMPRESA_TELEFONO_BNC} / +58 {EMPRESA_TELEFONO_SOPORTE}\n"
+        f"Correo Electrónico Oficial de Soporte: {EMPRESA_CORREO_SOPORTE}"
+    )
+
+    if rol_norm == 'conductor':
+        titulo = "Términos y Condiciones para Conductores Independientes — Jaydi Drivers"
+        secciones = [
+            {
+                "titulo": "1. Objeto y Naturaleza Estrictamente Mercantil (Sin Relación Laboral)",
+                "contenido": (
+                    f"Los presentes Términos y Condiciones regulan el acceso y uso de la plataforma tecnológica "
+                    f"Jaydi Drivers, operada por {EMPRESA_RAZON_SOCIAL} (RIF {EMPRESA_RIF}). El Conductor declara "
+                    f"expresamente actuar como prestador independiente de servicios de transporte y encomiendas por "
+                    f"cuenta propia, con vehículo propio o legítimamente autorizado, decidiendo libremente sus horarios, "
+                    f"conexión y aceptación de solicitudes. Entre {EMPRESA_RAZON_SOCIAL} y el Conductor NO existe relación "
+                    f"laboral, subordinación, dependencia, salario ni prestaciones sociales conforme a la Ley Orgánica "
+                    f"del Trabajo, los Trabajadores y las Trabajadoras (LOTTT)."
+                )
+            },
+            {
+                "titulo": "2. Requisitos de Registro, Verificación KYC y Documentación Vehicular",
+                "contenido": (
+                    "Para operar en la plataforma, el Conductor debe completar el proceso de verificación de identidad (KYC) "
+                    "y cargar documentación vigente y veraz (cédula de identidad, licencia de conducir, certificado médico vial, "
+                    "póliza RCV, carnet de circulación, video de inspección del vehículo y, para modalidad Moto, fotografías "
+                    "de dos cascos en buen estado para conductor y pasajero). La falsificación o vencimiento de documentos "
+                    "faculta la suspensión inmediata de la cuenta."
+                )
+            },
+            {
+                "titulo": "3. Estructura de Comisiones (Moto y Carro) y Retiros Semanales",
+                "contenido": (
+                    f"Por el uso de la infraestructura tecnológica de intermediación, {EMPRESA_RAZON_SOCIAL} aplica una "
+                    f"comisión uniforme del {COMISION_PLATAFORMA_PCT:.0f}% sobre el valor de cada servicio completado, "
+                    f"aplicable por igual a conductores en modalidad Moto y modalidad Carro, tanto en pagos digitales "
+                    f"(Pago Móvil BNC / C2P) como en efectivo. Las propinas verificadas pertenecen al 100% al Conductor. "
+                    f"Los fondos disponibles en el monedero electrónico del Conductor se retiran con frecuencia semanal "
+                    f"los días sábados dentro de la ventana operativa (6:00 PM a 11:59 PM hora de Venezuela) mediante Pago Móvil "
+                    f"a la cuenta registrada por el propio Conductor."
+                )
+            },
+            {
+                "titulo": "4. Protocolo Obligatorio en Modo Envíos: Verificación Visual y Derecho de Rechazo",
+                "contenido": (
+                    "Cuando el Conductor acepte un servicio en modalidad Envíos, tendrá acceso directo dentro de la aplicación "
+                    "a la descripción declarada del objeto y a la fotografía del paquete subida por el cliente. Antes de retirar "
+                    "el paquete o iniciar el traslado, el Conductor está obligado a verificar visualmente que el empaque u objeto "
+                    "físico coincida con la fotografía y descripción registradas y confirmar dicha verificación en la aplicación. "
+                    "Si el objeto físico no coincide, presenta alteraciones o genera sospecha razonable de contener artículos "
+                    "prohibidos o sustancias ilícitas, el Conductor tiene el pleno derecho y deber de rechazar el traslado y "
+                    "reportarlo de inmediato a soporte sin penalización."
+                )
+            },
+            {
+                "titulo": "5. Responsabilidad Civil, Seguridad Vial y Protección de Usuarios",
+                "contenido": (
+                    "El Conductor asume la responsabilidad exclusiva por el cumplimiento de la Ley de Transporte Terrestre, "
+                    "el mantenimiento mecánico del vehículo, la integridad del pasajero o de los paquetes trasladados y los "
+                    "daños a terceros derivados de su conducción. Queda prohibido el trato irrespetuoso, acoso, desvío "
+                    "injustificado de ruta o cobros adicionales fuera de la tarifa reflejada en la aplicación."
+                )
+            },
+            {
+                "titulo": "6. Causales de Suspensión, Apelaciones y Privacidad de Datos",
+                "contenido": (
+                    f"{EMPRESA_RAZON_SOCIAL} podrá suspender temporal o definitivamente la cuenta del Conductor ante reportes "
+                    f"verificados de fraude, suplantación, manipulación de pagos, incumplimiento reiterado o violación de la "
+                    f"ley. El Conductor autoriza el tratamiento seguro de sus datos y documentos KYC con fines de validación, "
+                    f"seguridad, trazabilidad operativa y atención de requerimientos de autoridades competentes."
+                )
+            },
+            {
+                "titulo": "7. Aceptación Electrónica y Legislación Aplicable",
+                "contenido": (
+                    f"Al completar la lectura y pulsar 'Aceptar y continuar', el Conductor suscribe electrónicamente este "
+                    f"contrato mercantil (Versión {TERMINOS_VERSION_ACTUAL}) regido por las leyes de la República Bolivariana "
+                    f"de Venezuela, con jurisdicción en los tribunales competentes del Estado Miranda."
+                )
+            },
+            {
+                "titulo": "8. Identificación de la Empresa",
+                "contenido": pie_corporativo
+            }
+        ]
+    else:
+        titulo = "Términos y Condiciones de Uso para Clientes — Jaydi Express"
+        secciones = [
+            {
+                "titulo": "1. Rol de Intermediación Tecnológica",
+                "contenido": (
+                    f"Jaydi Express es una plataforma tecnológica operada por {EMPRESA_RAZON_SOCIAL} (RIF {EMPRESA_RIF}) "
+                    f"que conecta a usuarios (Clientes) con conductores independientes y comercios afiliados para solicitar "
+                    f"traslados en Moto o Carro, envíos de paquetes y entregas. {EMPRESA_RAZON_SOCIAL} actúa exclusivamente "
+                    f"como intermediario tecnológico y no presta directamente servicios de transporte ni mensajería por cuenta propia."
+                )
+            },
+            {
+                "titulo": "2. Registro, Veracidad de Datos y Seguridad de la Cuenta",
+                "contenido": (
+                    "El Cliente declara ser mayor de edad y proporcionar información veraz, actualizada y completa al crear "
+                    "su cuenta. Es responsable del resguardo de sus credenciales de acceso y de todas las solicitudes "
+                    "realizadas desde su dispositivo."
+                )
+            },
+            {
+                "titulo": "3. Declaración Obligatoria del Objeto y Evidencia Fotográfica en Envíos",
+                "contenido": (
+                    "Para solicitar cualquier servicio en modalidad Envíos, el Cliente está obligado a: (a) escribir una "
+                    "descripción fiel y clara del objeto o paquete a buscar o trasladar; y (b) adjuntar directamente dentro "
+                    "de la aplicación (no mediante mensajería externa) una fotografía nítida del paquete u objeto (por ejemplo, "
+                    "caja sellada, regalo o artículo visible). Esta información queda registrada en los servidores seguros de "
+                    f"{EMPRESA_RAZON_SOCIAL} para trazabilidad, prevención de reclamos falsos y verificación del conductor. "
+                    "Queda terminantemente prohibido enviar sustancias estupefacientes o psicotrópicas, armas, explosivos, "
+                    "material inflamable, animales vivos o cualquier bien de procedencia ilícita. El Conductor está facultado "
+                    "para rechazar y cancelar el envío si el paquete físico no coincide con la fotografía o descripción declarada, "
+                    "y el Cliente asume plena responsabilidad civil y penal por el contenido real entregado."
+                )
+            },
+            {
+                "titulo": "4. Tarifas, Pagos Digitales BNC y Efectivo",
+                "contenido": (
+                    "Antes de confirmar cada solicitud, la aplicación muestra la tarifa estimada en dólares estadounidenses (USD) "
+                    "y su equivalente en bolívares (VES) calculado a la tasa oficial del Banco Central de Venezuela (BCV). "
+                    "Los pagos digitales mediante Pago Móvil BNC o métodos habilitados se concilian automáticamente con el "
+                    "sistema bancario; en pagos en efectivo, el Cliente debe entregar el monto exacto al conductor al completar "
+                    "el servicio. Las propinas son voluntarias y corresponden al 100% al conductor."
+                )
+            },
+            {
+                "titulo": "5. Cancelaciones, Apelaciones y Reembolsos",
+                "contenido": (
+                    "El Cliente puede cancelar sin cargo mientras no exista un conductor asignado con pago confirmado. Si un "
+                    "servicio pagado presenta un inconveniente verificable (cancelación imputable al conductor o incumplimiento "
+                    "del destino), el Cliente podrá elevar una apelación dentro de la app; el equipo administrativo revisará "
+                    "el historial GPS, fotografías y chat para determinar la procedencia del reembolso vía Pago Móvil."
+                )
+            },
+            {
+                "titulo": "6. Privacidad, Conducta y Protección de Datos",
+                "contenido": (
+                    "El Cliente se compromete a mantener un trato respetuoso hacia los conductores. Las conversaciones del chat, "
+                    "fotografías de referencia de envíos y registros de geolocalización se almacenan bajo medidas de seguridad "
+                    "en la nube únicamente para la ejecución del servicio, soporte, resolución de disputas y cumplimiento legal."
+                )
+            },
+            {
+                "titulo": "7. Aceptación Electrónica y Jurisdicción",
+                "contenido": (
+                    f"Al desplazarse hasta el final del documento y seleccionar 'Aceptar y continuar', el Cliente manifiesta "
+                    f"su consentimiento expreso a estos Términos y Condiciones (Versión {TERMINOS_VERSION_ACTUAL}), regidos "
+                    f"por las leyes de la República Bolivariana de Venezuela y sometidos a la jurisdicción del Estado Miranda."
+                )
+            },
+            {
+                "titulo": "8. Identificación de la Empresa",
+                "contenido": pie_corporativo
+            }
+        ]
+
+    texto_completo = f"{titulo}\nVersión {TERMINOS_VERSION_ACTUAL}\n\n" + "\n\n".join(
+        f"{s['titulo']}\n{s['contenido']}" for s in secciones
+    )
+    return {
+        "rol": rol_norm,
+        "version": TERMINOS_VERSION_ACTUAL,
+        "titulo": titulo,
+        "empresa": EMPRESA_RAZON_SOCIAL,
+        "rif": EMPRESA_RIF,
+        "domicilio": EMPRESA_DOMICILIO,
+        "telefonos": [f"+58 {EMPRESA_TELEFONO_BNC}", f"+58 {EMPRESA_TELEFONO_SOPORTE}"],
+        "correo": EMPRESA_CORREO_SOPORTE,
+        "fecha_actualizacion": "25/12/2026",
+        "secciones": secciones,
+        "texto_completo": texto_completo,
+        "url_html": f"/terminos/{rol_norm}",
+    }
+
+
+@app.route('/api/legal/terminos/<string:rol>', methods=['GET'])
+def api_obtener_terminos_legales(rol):
+    doc = _obtener_contenido_terminos(rol)
+    return jsonify({"status": "success", "exito": True, **doc}), 200
+
+
+@app.route('/terminos/<string:rol>', methods=['GET'])
+def vista_html_terminos_legales(rol):
+    doc = _obtener_contenido_terminos(rol)
+    secciones_html = "".join(
+        f"<section class='sec'><h2>{s['titulo']}</h2><p>{s['contenido'].replace(chr(10), '<br/>')}</p></section>"
+        for s in doc["secciones"]
+    )
+    html_doc = f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{doc['titulo']} (v{doc['version']})</title>
+  <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    body {{ font-family: 'Montserrat', sans-serif; background:#F5F6FA; color:#1E293B; margin:0; padding:24px 14px; }}
+    .wrap {{ max-width:860px; margin:0 auto; background:#FFFFFF; border-radius:18px; overflow:hidden; box-shadow:0 8px 28px rgba(0,0,0,0.08); }}
+    .top {{ background:linear-gradient(90deg, #00337C, #F07D00); color:#FFF; padding:26px 28px; }}
+    .top h1 {{ margin:0 0 8px 0; font-size:20px; font-weight:800; }}
+    .meta {{ font-size:12px; opacity:0.92; display:flex; gap:14px; flex-wrap:wrap; }}
+    .body {{ padding:24px 28px; }}
+    .sec {{ margin-bottom:20px; padding-bottom:14px; border-bottom:1px solid #E2E8F0; }}
+    .sec:last-child {{ border-bottom:none; background:#F8FAFC; padding:16px; border-radius:12px; border:1px solid #CBD5E1; }}
+    .sec h2 {{ font-size:15px; color:#00337C; margin:0 0 8px 0; font-weight:800; }}
+    .sec p {{ font-size:13.5px; line-height:1.68; margin:0; text-align:justify; }}
+    .actions {{ padding:0 28px 24px 28px; display:flex; gap:10px; justify-content:flex-end; }}
+    .btn {{ background:#00337C; color:#FFF; border:none; padding:10px 16px; border-radius:10px; font-weight:700; cursor:pointer; font-size:12px; }}
+    @media print {{ body {{ background:#FFF; padding:0; }} .wrap {{ box-shadow:none; }} .actions {{ display:none; }} }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <h1>{doc['titulo']}</h1>
+      <div class="meta">
+        <span>Versión {doc['version']}</span>
+        <span>• Actualización: {doc['fecha_actualizacion']}</span>
+        <span>• {doc['empresa']} ({doc['rif']})</span>
+      </div>
+    </div>
+    <div class="body">{secciones_html}</div>
+    <div class="actions">
+      <button class="btn" onclick="window.print()">🖨️ Imprimir / Guardar en PDF</button>
+    </div>
+  </div>
+</body>
+</html>"""
+    return html_doc, 200, {'Content-Type': 'text/html; charset=utf-8'}
+
+
+@app.route('/api/legal/aceptar', methods=['POST'])
+def api_registrar_aceptacion_terminos():
+    """Permite registrar la aceptación formal de T&C (cliente o conductor) para auditoría legal en Neon."""
+    try:
+        datos = request.get_json(silent=True) or {}
+        user_id = datos.get('user_id')
+        rol = str(datos.get('rol') or 'cliente').strip().lower()
+        version = str(datos.get('version') or TERMINOS_VERSION_ACTUAL).strip()[:20]
+
+        if not user_id:
+            return jsonify({"status": "error", "exito": False, "mensaje": "user_id requerido"}), 400
+
+        usuario = _get_by_id(Usuario, user_id)
+        if not usuario:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Usuario no encontrado"}), 404
+
+        ahora_utc = datetime.utcnow()
+        ahora_ve = utc_a_venezuela_str(ahora_utc)
+
+        if rol in ('conductor', 'repartidor', 'driver', 'drivers'):
+            conductor = Conductor.query.filter_by(user_id=usuario.id).first()
+            if conductor:
+                conductor.acepto_terminos_conductor = True
+                conductor.terminos_conductor_version = version
+                conductor.terminos_conductor_aceptados_at = ahora_utc
+            db.session.commit()
+            return jsonify({
+                "status": "success",
+                "exito": True,
+                "rol": "conductor",
+                "version": version,
+                "aceptado_en": ahora_ve,
+                "mensaje": "Aceptación de Términos y Condiciones de Conductor registrada."
+            }), 200
+        else:
+            usuario.acepto_terminos_cliente = True
+            usuario.terminos_cliente_version = version
+            usuario.terminos_cliente_aceptados_at = ahora_utc
+            db.session.commit()
+            return jsonify({
+                "status": "success",
+                "exito": True,
+                "rol": "cliente",
+                "version": version,
+                "aceptado_en": ahora_ve,
+                "mensaje": "Aceptación de Términos y Condiciones de Cliente registrada."
+            }), 200
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN /api/legal/aceptar:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/envios', methods=['GET'])
+def admin_listar_envios_auditoria():
+    """Auditoría completa de Envíos en el panel admin: objeto declarado, foto S3 firmada y verificación del conductor."""
+    try:
+        estado = request.args.get('estado', '').strip().lower()
+        solo_con_foto = request.args.get('solo_con_foto', '').strip().lower() == 'true'
+
+        pedidos = Pedido.query.order_by(Pedido.fecha_creacion.desc()).limit(250).all()
+        resultado = []
+
+        for p in pedidos:
+            envio_info = _extraer_datos_envio_pedido(p)
+            if not envio_info["es_envio"]:
+                continue
+            if estado and str(p.estado or '').strip().lower() != estado:
+                continue
+            if solo_con_foto and not envio_info["foto_paquete_key"]:
+                continue
+
+            meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
+            cli = _get_by_id(Usuario, p.id_usuario)
+            cond = _get_by_id(Usuario, p.repartidor_id) if p.repartidor_id else None
+            total_msgs = Mensaje.query.filter_by(pedido_id=p.id).count()
+
+            resultado.append({
+                "pedido_id": p.id,
+                "fecha_ve": utc_a_venezuela_str(p.fecha_creacion) if p.fecha_creacion else "",
+                "estado": p.estado,
+                "tipo_servicio": str(meta.get("tipo_servicio") or "Envíos"),
+                "tipo_vehiculo": _extraer_tipo_vehiculo_pedido(p),
+                "origen": str(meta.get("origen") or "Ubicación del cliente"),
+                "destino": str(meta.get("destino") or p.direccion_entrega or ""),
+                "total_usd": round(float(p.total or 0.0), 2),
+                "metodo_pago": str(meta.get("metodo") or "Pago Móvil BNC"),
+                "cliente_id": p.id_usuario,
+                "cliente_nombre": f"{cli.nombre} {cli.apellido or ''}".strip() if cli else f"Cliente #{p.id_usuario}",
+                "cliente_telefono": (cli.telefono or "") if cli else "",
+                "repartidor_id": p.repartidor_id,
+                "repartidor_nombre": f"{cond.nombre} {cond.apellido or ''}".strip() if cond else "Sin asignar",
+                "objeto_descripcion": envio_info["objeto_descripcion"],
+                "foto_paquete_key": envio_info["foto_paquete_key"],
+                "foto_paquete_url": envio_info["foto_paquete_url"],
+                "paquete_verificado_conductor": envio_info["paquete_verificado_conductor"],
+                "paquete_verificado_at": envio_info["paquete_verificado_at"],
+                "razon_cancelacion": p.razon_cancelacion or "",
+                "cantidad_mensajes": total_msgs,
+            })
+
+        return jsonify(resultado), 200
+    except Exception as e:
+        print("ERROR EN /api/admin/envios:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/legal/resumen', methods=['GET'])
+def admin_resumen_auditoria_legal():
+    """Auditoría legal de aceptación de Términos y Condiciones para Clientes y Conductores."""
+    try:
+        filtro = request.args.get('filtro', '').strip().lower()
+        usuarios = Usuario.query.order_by(Usuario.id.desc()).limit(250).all()
+        conductores_map = {c.user_id: c for c in Conductor.query.all()}
+
+        registros = []
+        total_clientes_ok = 0
+        total_conductores_ok = 0
+
+        for u in usuarios:
+            c = conductores_map.get(u.id)
+            cli_ok = bool(getattr(u, 'acepto_terminos_cliente', False))
+            cond_ok = bool(getattr(c, 'acepto_terminos_conductor', False)) if c else False
+            if cli_ok:
+                total_clientes_ok += 1
+            if cond_ok:
+                total_conductores_ok += 1
+
+            es_conductor = c is not None
+            if filtro == 'conductores' and not es_conductor:
+                continue
+            if filtro == 'clientes' and es_conductor:
+                continue
+            if filtro == 'pendientes' and (cli_ok and (not es_conductor or cond_ok)):
+                continue
+
+            registros.append({
+                "user_id": u.id,
+                "nombre": f"{u.nombre} {u.apellido or ''}".strip(),
+                "email": u.email,
+                "telefono": u.telefono or "",
+                "es_conductor": es_conductor,
+                "estado_conductor": c.estado if c else "",
+                "acepto_terminos_cliente": cli_ok,
+                "terminos_cliente_version": getattr(u, 'terminos_cliente_version', None) or "",
+                "terminos_cliente_aceptados_at": utc_a_venezuela_str(u.terminos_cliente_aceptados_at) if getattr(u, 'terminos_cliente_aceptados_at', None) else "",
+                "acepto_terminos_conductor": cond_ok,
+                "terminos_conductor_version": (getattr(c, 'terminos_conductor_version', None) or "") if c else "",
+                "terminos_conductor_aceptados_at": utc_a_venezuela_str(c.terminos_conductor_aceptados_at) if (c and getattr(c, 'terminos_conductor_aceptados_at', None)) else "",
+            })
+
+        return jsonify({
+            "status": "success",
+            "empresa": EMPRESA_RAZON_SOCIAL,
+            "rif": EMPRESA_RIF,
+            "telefonos": [f"+58 {EMPRESA_TELEFONO_BNC}", f"+58 {EMPRESA_TELEFONO_SOPORTE}"],
+            "version_vigente": TERMINOS_VERSION_ACTUAL,
+            "strict_compliance_activo": JAYDI_STRICT_COMPLIANCE,
+            "total_usuarios": len(usuarios),
+            "total_clientes_aceptados": total_clientes_ok,
+            "total_conductores": len(conductores_map),
+            "total_conductores_aceptados": total_conductores_ok,
+            "registros": registros,
+        }), 200
+    except Exception as e:
+        print("ERROR EN /api/admin/legal/resumen:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
 
 @app.route('/privacy')
 def privacy():
