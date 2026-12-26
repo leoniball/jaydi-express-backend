@@ -524,6 +524,118 @@ def _enviar_push_a_usuario(usuario, titulo, cuerpo, tipo='aviso', data_extra=Non
     return ok
 
 
+
+# ==============================================================================
+# RADAR INTELIGENTE POR RADIO GEOGRAFICO (HAVERSINE $0 EN APIS)
+# ==============================================================================
+RADIO_RADAR_DEFAULT_KM = 10.0
+RADIO_RADAR_MIN_KM = 3.0
+RADIO_RADAR_MAX_NORMAL_KM = 10.0
+RADIO_RADAR_MAX_EXTENDIDO_KM = 25.0
+RADIO_AGENDADOS_MAX_KM = 120.0
+FACTOR_VIAL_HAVERSINE = 1.32
+VELOCIDAD_PROMEDIO_URBANA_KMH = 26.0
+
+
+def _coord_valida(lat, lng):
+    try:
+        la = float(lat)
+        lo = float(lng)
+        if not math.isfinite(la) or not math.isfinite(lo):
+            return False
+        if abs(la) < 0.0001 and abs(lo) < 0.0001:
+            return False
+        return -90.0 <= la <= 90.0 and -180.0 <= lo <= 180.0
+    except (ValueError, TypeError):
+        return False
+
+
+def _calcular_haversine_km(lat1, lng1, lat2, lng2):
+    """Distancia geodésica real en kilómetros entre dos puntos (lat, lng)."""
+    r_tierra = 6371.0
+    phi1 = math.radians(float(lat1))
+    phi2 = math.radians(float(lat2))
+    dphi = math.radians(float(lat2) - float(lat1))
+    dlambda = math.radians(float(lng2) - float(lng1))
+    a = (
+        math.sin(dphi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+    )
+    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+    return r_tierra * c
+
+
+def _estimar_recogida_conductor(lat_cond, lng_cond, lat_orig, lng_orig):
+    """
+    Calcula distancia lineal (para el círculo exacto en el mapa),
+    distancia vial estimada (×1.32) y tiempo estimado en minutos.
+    """
+    if not (_coord_valida(lat_cond, lng_cond) and _coord_valida(lat_orig, lng_orig)):
+        return None
+    lineal_km = _calcular_haversine_km(lat_cond, lng_cond, lat_orig, lng_orig)
+    vial_km = round(lineal_km * FACTOR_VIAL_HAVERSINE, 2)
+    eta_min = max(2, int(math.ceil((vial_km / VELOCIDAD_PROMEDIO_URBANA_KMH) * 60.0)))
+    return {
+        "distancia_lineal_km": round(lineal_km, 2),
+        "distancia_vial_km": vial_km,
+        "eta_min": eta_min,
+    }
+
+
+def _normalizar_radio_radar_km(valor, default=RADIO_RADAR_DEFAULT_KM):
+    try:
+        v = float(valor)
+        if not math.isfinite(v):
+            return default
+        return round(max(RADIO_RADAR_MIN_KM, min(RADIO_RADAR_MAX_NORMAL_KM, v)), 1)
+    except (ValueError, TypeError):
+        return default
+
+
+def _obtener_coords_origen_pedido(pedido):
+    meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
+    lat_o = meta.get("latitud_origen")
+    lng_o = meta.get("longitud_origen")
+    if _coord_valida(lat_o, lng_o):
+        return float(lat_o), float(lng_o)
+    if _coord_valida(pedido.latitud_actual, pedido.longitud_actual):
+        return float(pedido.latitud_actual), float(pedido.longitud_actual)
+    return None, None
+
+
+def _extraer_info_cercania_conductor_pedido(pedido, repartidor=None):
+    """Devuelve distancia y ETA del conductor asignado respecto al punto de recogida."""
+    meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
+    dist_guardada = meta.get("distancia_conductor_km")
+    eta_guardada = meta.get("eta_conductor_min")
+    zona_ext = bool(meta.get("aceptado_zona_extendida", False))
+
+    lat_o, lng_o = _obtener_coords_origen_pedido(pedido)
+    lat_c = None
+    lng_c = None
+    if repartidor is not None and _coord_valida(repartidor.latitud, repartidor.longitud):
+        lat_c, lng_c = float(repartidor.latitud), float(repartidor.longitud)
+    elif _coord_valida(pedido.latitud_actual, pedido.longitud_actual):
+        lat_c, lng_c = float(pedido.latitud_actual), float(pedido.longitud_actual)
+
+    if lat_c is not None and lat_o is not None:
+        est = _estimar_recogida_conductor(lat_c, lng_c, lat_o, lng_o)
+        if est:
+            return {
+                "distancia_conductor_km": est["distancia_vial_km"],
+                "distancia_conductor_lineal_km": est["distancia_lineal_km"],
+                "eta_conductor_min": est["eta_min"],
+                "aceptado_zona_extendida": zona_ext or (est["distancia_lineal_km"] > RADIO_RADAR_MAX_NORMAL_KM),
+            }
+
+    return {
+        "distancia_conductor_km": float(dist_guardada) if dist_guardada is not None else None,
+        "distancia_conductor_lineal_km": float(dist_guardada) if dist_guardada is not None else None,
+        "eta_conductor_min": int(eta_guardada) if eta_guardada is not None else None,
+        "aceptado_zona_extendida": zona_ext,
+    }
+
+
 def _notificar_conductores_nueva_carrera(pedido, tipo_vehiculo, distancia_km, origen, destino, total_usd):
     """Notifica por FCM solo a conductores verificados libres (sin carrera en curso) con vehículo compatible."""
     if not FCM_ACTIVO:
@@ -551,7 +663,9 @@ def _notificar_conductores_nueva_carrera(pedido, tipo_vehiculo, distancia_km, or
             titulo = f"¡Nueva carrera {etiqueta} • ${float(total_usd):.2f} ({metodo_tag})!"
             cuerpo = f"Ruta: {origen} -> {destino}"
 
+        lat_orig_ped, lng_orig_ped = _obtener_coords_origen_pedido(pedido)
         enviados = 0
+        omitidos_radio = 0
         for u in conductores_usuarios:
             if u.id == pedido.id_usuario:
                 continue
@@ -576,16 +690,36 @@ def _notificar_conductores_nueva_carrera(pedido, tipo_vehiculo, distancia_km, or
                 if not (veh_estado["moto_aprobada"] and veh_estado["vehiculo_activo"] == 'moto'):
                     continue
 
+            # Filtro geográfico estricto para Push FCM (evita spam de otros estados/países)
+            cuerpo_personalizado = cuerpo
+            radio_pref_u = _normalizar_radio_radar_km(
+                getattr(u, 'radio_radar_km', RADIO_RADAR_DEFAULT_KM)
+            )
+            dist_txt_extra = ""
+            if lat_orig_ped is not None and _coord_valida(u.latitud, u.longitud):
+                est_rec = _estimar_recogida_conductor(
+                    u.latitud, u.longitud, lat_orig_ped, lng_orig_ped
+                )
+                if est_rec:
+                    if est_rec["distancia_lineal_km"] > radio_pref_u:
+                        omitidos_radio += 1
+                        continue
+                    dist_txt_extra = f"{est_rec['distancia_vial_km']:.1f}"
+                    cuerpo_personalizado = (
+                        f"📍 A {est_rec['distancia_vial_km']:.1f} km (~{est_rec['eta_min']} min) | {cuerpo}"
+                    )
+
             ok = _enviar_push_a_usuario(
                 u,
                 titulo=titulo,
-                cuerpo=cuerpo,
+                cuerpo=cuerpo_personalizado,
                 tipo='nueva_carrera',
                 data_extra={
                     'pedido_id': pedido.id,
                     'tipo_vehiculo': tipo_vehiculo,
                     'ruta': f"{origen} -> {destino}",
                     'tarifa': f"{float(total_usd):.2f}",
+                    'distancia_recogida_km': dist_txt_extra,
                 },
             )
             if ok:
@@ -900,6 +1034,7 @@ class Usuario(db.Model):
     fcm_token = db.Column(db.String(500), nullable=True)
     fcm_plataforma = db.Column(db.String(20), nullable=True)
     en_linea = db.Column(db.Boolean, default=True)
+    radio_radar_km = db.Column(db.Float, default=10.0)
     cuenta_suspendida = db.Column(db.Boolean, default=False)
     motivo_suspension = db.Column(db.Text, nullable=True)
     banco_pago_cliente = db.Column(db.String(100), nullable=True)
@@ -1199,6 +1334,7 @@ def sincronizar_columnas_bd():
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS fcm_token VARCHAR(500);",
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS fcm_plataforma VARCHAR(20);",
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS en_linea BOOLEAN DEFAULT TRUE;",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS radio_radar_km FLOAT DEFAULT 10.0;",
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS cuenta_suspendida BOOLEAN DEFAULT FALSE;",
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS motivo_suspension TEXT;",
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS banco_pago_cliente VARCHAR(100);",
@@ -3068,6 +3204,12 @@ def actualizar_estado_linea_conductor():
                     "mensaje": f"Tienes la carrera #{carrera_activa.id} en curso. Finalízala o cancélala antes de pasar a Fuera de línea."
                 }), 409
 
+        if _coord_valida(datos.get('latitud'), datos.get('longitud')):
+            usuario.latitud = float(datos.get('latitud'))
+            usuario.longitud = float(datos.get('longitud'))
+        if datos.get('radio_radar_km') is not None:
+            usuario.radio_radar_km = _normalizar_radio_radar_km(datos.get('radio_radar_km'))
+
         usuario.en_linea = nuevo_estado
         usuario.ultima_conexion = datetime.utcnow()
         db.session.commit()
@@ -3076,6 +3218,7 @@ def actualizar_estado_linea_conductor():
             "status": "success",
             "exito": True,
             "en_linea": bool(usuario.en_linea),
+            "radio_radar_km": _normalizar_radio_radar_km(getattr(usuario, 'radio_radar_km', RADIO_RADAR_DEFAULT_KM)),
             "mensaje": (
                 "Estás En línea. Recibirás carreras y notificaciones en tiempo real."
                 if usuario.en_linea
@@ -3085,6 +3228,44 @@ def actualizar_estado_linea_conductor():
     except Exception as e:
         db.session.rollback()
         print("ERROR EN /api/conductor/estado_linea:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+
+
+
+@app.route('/api/conductor/preferencias_radar', methods=['POST'])
+def actualizar_preferencias_radar_conductor():
+    """Guarda el radio de cobertura preferido (3–10 km) y/o ubicación GPS pasiva del conductor."""
+    try:
+        datos = request.get_json(silent=True) or {}
+        raw_uid = datos.get('user_id') or datos.get('conductor_id') or datos.get('repartidor_id')
+        if not raw_uid:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Falta user_id"}), 400
+
+        usuario = _get_by_id(Usuario, raw_uid)
+        if not usuario:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Conductor no encontrado"}), 404
+
+        if datos.get('radio_radar_km') is not None:
+            usuario.radio_radar_km = _normalizar_radio_radar_km(datos.get('radio_radar_km'))
+
+        if _coord_valida(datos.get('latitud'), datos.get('longitud')):
+            usuario.latitud = float(datos.get('latitud'))
+            usuario.longitud = float(datos.get('longitud'))
+
+        usuario.ultima_conexion = datetime.utcnow()
+        db.session.commit()
+
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "radio_radar_km": _normalizar_radio_radar_km(getattr(usuario, 'radio_radar_km', RADIO_RADAR_DEFAULT_KM)),
+            "latitud": usuario.latitud,
+            "longitud": usuario.longitud,
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN /api/conductor/preferencias_radar:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
 
 
@@ -4327,9 +4508,17 @@ def obtener_mis_viajes_cliente(usuario_id):
             cliente = _get_by_id(Usuario, v.id_usuario)
             repartidor = _get_by_id(Usuario, v.repartidor_id) if v.repartidor_id else None
             envio_info = _extraer_datos_envio_pedido(v)
+            cercania_cond = _extraer_info_cercania_conductor_pedido(v, repartidor) if v.repartidor_id else {
+                "distancia_conductor_km": None,
+                "eta_conductor_min": None,
+                "aceptado_zona_extendida": False,
+            }
 
             resultado.append({
                 "id": v.id,
+                "distancia_conductor_km": cercania_cond["distancia_conductor_km"],
+                "eta_conductor_min": cercania_cond["eta_conductor_min"],
+                "aceptado_zona_extendida": cercania_cond["aceptado_zona_extendida"],
                 "es_envio": envio_info["es_envio"],
                 "objeto_descripcion": envio_info["objeto_descripcion"],
                 "foto_paquete_url": envio_info["foto_paquete_url"],
@@ -4836,9 +5025,17 @@ def obtener_pedido(pedido_id):
             meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
             metodo_p = str(meta.get("metodo") or "Pago Móvil BNC")
             envio_info = _extraer_datos_envio_pedido(pedido)
+            cercania_cond = _extraer_info_cercania_conductor_pedido(pedido, repartidor) if pedido.repartidor_id else {
+                "distancia_conductor_km": None,
+                "eta_conductor_min": None,
+                "aceptado_zona_extendida": False,
+            }
 
             return jsonify({
                 "id": pedido.id,
+                "distancia_conductor_km": cercania_cond["distancia_conductor_km"],
+                "eta_conductor_min": cercania_cond["eta_conductor_min"],
+                "aceptado_zona_extendida": cercania_cond["aceptado_zona_extendida"],
                 "es_envio": envio_info["es_envio"],
                 "objeto_descripcion": envio_info["objeto_descripcion"],
                 "foto_paquete_url": envio_info["foto_paquete_url"],
@@ -4902,6 +5099,10 @@ def pedidos_disponibles():
             or request.args.get('user_id')
             or ''
         ).strip()
+        lat_q = request.args.get('lat') or request.args.get('latitud')
+        lng_q = request.args.get('lng') or request.args.get('longitud')
+        radio_q = request.args.get('radio_km')
+        incluir_extendido = str(request.args.get('incluir_extendido', 'false')).strip().lower() in ('true', '1', 'si', 'yes')
 
         # Si el conductor consultando ya tiene una carrera en curso, no le devolvemos carreras nuevas inmediatas
         _expirar_pagos_bnc_vencidos()
@@ -4916,6 +5117,50 @@ def pedidos_disponibles():
             if _obtener_carrera_activa_conductor(repartidor_id_q) is not None:
                 return jsonify([]), 200
 
+        rep_check = _get_by_id(Usuario, repartidor_id_q) if repartidor_id_q else None
+        if rep_check:
+            if getattr(rep_check, 'cuenta_suspendida', False):
+                return jsonify([]), 200
+            if tipo != 'agendados' and getattr(rep_check, 'en_linea', True) is False:
+                return jsonify([]), 200
+
+        # Heartbeat pasivo de ubicación del conductor + preferencia de radio ($0 costo en APIs)
+        lat_conductor = None
+        lng_conductor = None
+        radio_normal_km = RADIO_RADAR_DEFAULT_KM
+        if rep_check:
+            radio_normal_km = _normalizar_radio_radar_km(
+                getattr(rep_check, 'radio_radar_km', RADIO_RADAR_DEFAULT_KM)
+            )
+        if radio_q is not None and str(radio_q).strip() != '':
+            radio_normal_km = _normalizar_radio_radar_km(radio_q, default=radio_normal_km)
+
+        if _coord_valida(lat_q, lng_q):
+            lat_conductor = float(lat_q)
+            lng_conductor = float(lng_q)
+            if rep_check:
+                try:
+                    hubo_cambio = (
+                        not _coord_valida(rep_check.latitud, rep_check.longitud)
+                        or _calcular_haversine_km(rep_check.latitud, rep_check.longitud, lat_conductor, lng_conductor) >= 0.05
+                        or abs(float(getattr(rep_check, 'radio_radar_km', RADIO_RADAR_DEFAULT_KM) or RADIO_RADAR_DEFAULT_KM) - radio_normal_km) >= 0.1
+                    )
+                    if hubo_cambio:
+                        rep_check.latitud = lat_conductor
+                        rep_check.longitud = lng_conductor
+                        rep_check.radio_radar_km = radio_normal_km
+                        rep_check.ultima_conexion = datetime.utcnow()
+                        db.session.commit()
+                except Exception:
+                    db.session.rollback()
+        elif rep_check and _coord_valida(rep_check.latitud, rep_check.longitud):
+            lat_conductor = float(rep_check.latitud)
+            lng_conductor = float(rep_check.longitud)
+
+        radio_filtro_activo_km = (
+            RADIO_RADAR_MAX_EXTENDIDO_KM if incluir_extendido else radio_normal_km
+        )
+
         if tipo == 'agendados':
             pedidos = Pedido.query.filter(
                 Pedido.estado == 'agendado',
@@ -4927,12 +5172,6 @@ def pedidos_disponibles():
             ).order_by(Pedido.fecha_creacion.desc()).all()
 
         resultado = []
-        if repartidor_id_q:
-            rep_check = _get_by_id(Usuario, repartidor_id_q)
-            if rep_check and getattr(rep_check, 'cuenta_suspendida', False):
-                return jsonify([]), 200
-            if rep_check and tipo != 'agendados' and getattr(rep_check, 'en_linea', True) is False:
-                return jsonify([]), 200
 
         for p in pedidos:
             texto_dir = (p.direccion_entrega or "").lower()
@@ -4965,6 +5204,42 @@ def pedidos_disponibles():
             if bloqueado_efectivo_rep and es_efec_p:
                 continue
 
+            lat_orig_p = float(meta.get("latitud_origen", p.latitud_actual or 10.3444))
+            lng_orig_p = float(meta.get("longitud_origen", p.longitud_actual or -67.0433))
+
+            dist_recogida_lineal_km = None
+            dist_recogida_vial_km = None
+            eta_recogida_min = None
+            fuera_de_rango = False
+            zona_radar = "sin_gps"
+
+            if lat_conductor is not None and lng_conductor is not None:
+                est_rec = _estimar_recogida_conductor(
+                    lat_conductor, lng_conductor, lat_orig_p, lng_orig_p
+                )
+                if est_rec:
+                    dist_recogida_lineal_km = est_rec["distancia_lineal_km"]
+                    dist_recogida_vial_km = est_rec["distancia_vial_km"]
+                    eta_recogida_min = est_rec["eta_min"]
+
+                    if tipo == 'agendados':
+                        # Agendados permiten más distancia pero filtran otros estados/países (>120 km)
+                        if dist_recogida_lineal_km > RADIO_AGENDADOS_MAX_KM:
+                            continue
+                        fuera_de_rango = dist_recogida_lineal_km > radio_normal_km
+                    else:
+                        # Inmediatos: tope duro de 25 km (o radio seleccionado ≤ 10 km si no pidió zona extendida)
+                        if dist_recogida_lineal_km > radio_filtro_activo_km:
+                            continue
+                        fuera_de_rango = dist_recogida_lineal_km > radio_normal_km
+
+                    if dist_recogida_lineal_km <= 4.0:
+                        zona_radar = "cerca"
+                    elif dist_recogida_lineal_km <= radio_normal_km:
+                        zona_radar = "media"
+                    else:
+                        zona_radar = "extendida"
+
             cliente = _get_by_id(Usuario, p.id_usuario)
             envio_info = _extraer_datos_envio_pedido(p)
             resultado.append({
@@ -4984,12 +5259,18 @@ def pedidos_disponibles():
                 "es_efectivo": es_efec_p,
                 "monto_ves": float(meta.get("monto_ves") or 0.0),
                 "distancia_km": f"{dist_km:.2f}" if dist_km is not None else str(meta.get("distancia_km", "--")),
+                "distancia_recogida_lineal_km": dist_recogida_lineal_km,
+                "distancia_recogida_km": dist_recogida_vial_km,
+                "eta_recogida_min": eta_recogida_min,
+                "fuera_de_rango": fuera_de_rango,
+                "zona_radar": zona_radar,
+                "radio_normal_km": radio_normal_km,
                 "total": p.total,
                 "estado": p.estado,
                 "fecha_programada": fecha_prog,
                 "hora_programada": hora_prog,
-                "latitud_origen": float(meta.get("latitud_origen", p.latitud_actual or 10.3444)),
-                "longitud_origen": float(meta.get("longitud_origen", p.longitud_actual or -67.0433)),
+                "latitud_origen": lat_orig_p,
+                "longitud_origen": lng_orig_p,
                 "latitud_destino": p.latitud_destino or 10.3495,
                 "longitud_destino": p.longitud_destino or -67.0401,
                 "datos_pago": p.datos_pago,
@@ -4997,6 +5278,16 @@ def pedidos_disponibles():
                 "cliente_nombre": cliente.nombre if cliente else "Cliente",
                 "cliente_sexo": (cliente.sexo or "Prefiero no decir") if cliente else "Prefiero no decir",
             })
+
+        # Ordenar de más cercano a más lejano cuando hay GPS del conductor
+        if lat_conductor is not None and lng_conductor is not None:
+            resultado.sort(
+                key=lambda item: (
+                    item["distancia_recogida_lineal_km"]
+                    if item["distancia_recogida_lineal_km"] is not None
+                    else 999999.0
+                )
+            )
         return jsonify(resultado), 200
     except Exception as e:
         print("ERROR EN PEDIDOS DISPONIBLES:\n", traceback.format_exc(), flush=True)
@@ -5090,6 +5381,35 @@ def aceptar_pedido(pedido_id=None):
                         "mensaje": f"Tienes un saldo pendiente de ${saldo_cond:.2f} USD (tope -${TOPE_DEUDA_EFECTIVO_USD:.2f}). Acepta viajes con Pago Móvil BNC para cubrir tu saldo automáticamente."
                     }), 403
 
+            # Actualizar ubicación del conductor al aceptar y calcular distancia/ETA al cliente
+            lat_cond_acc = datos.get('latitud_conductor') or datos.get('latitud')
+            lng_cond_acc = datos.get('longitud_conductor') or datos.get('longitud')
+            if _coord_valida(lat_cond_acc, lng_cond_acc):
+                repartidor.latitud = float(lat_cond_acc)
+                repartidor.longitud = float(lng_cond_acc)
+                repartidor.ultima_conexion = datetime.utcnow()
+                pedido.latitud_actual = float(lat_cond_acc)
+                pedido.longitud_actual = float(lng_cond_acc)
+            elif _coord_valida(repartidor.latitud, repartidor.longitud):
+                pedido.latitud_actual = float(repartidor.latitud)
+                pedido.longitud_actual = float(repartidor.longitud)
+
+            dist_cond_vial = None
+            eta_cond_min = None
+            aceptado_ext = False
+            lat_o_ped, lng_o_ped = _obtener_coords_origen_pedido(pedido)
+            if lat_o_ped is not None and _coord_valida(repartidor.latitud, repartidor.longitud):
+                est_acc = _estimar_recogida_conductor(
+                    repartidor.latitud, repartidor.longitud, lat_o_ped, lng_o_ped
+                )
+                if est_acc:
+                    dist_cond_vial = est_acc["distancia_vial_km"]
+                    eta_cond_min = est_acc["eta_min"]
+                    aceptado_ext = est_acc["distancia_lineal_km"] > RADIO_RADAR_MAX_NORMAL_KM
+                    meta["distancia_conductor_km"] = dist_cond_vial
+                    meta["eta_conductor_min"] = eta_cond_min
+                    meta["aceptado_zona_extendida"] = aceptado_ext
+
             requiere_pago_bnc = (not es_agendado) and (not es_efec) and (meta.get("pago_estado") != "pagado")
             monto_ves_congelado = float(meta.get("monto_ves") or 0.0)
             tasa_congelada = float(pedido.tasa_bcv_cierre or meta.get("tasa_bcv") or 0.0)
@@ -5121,6 +5441,12 @@ def aceptar_pedido(pedido_id=None):
             cliente = _get_by_id(Usuario, pedido.id_usuario)
             nombre_cond_formal = _formatear_nombre_con_genero(repartidor.nombre, repartidor.sexo)
 
+            texto_dist_cli = (
+                f" (está a {dist_cond_vial:.1f} km • ~{eta_cond_min} min)"
+                if (dist_cond_vial is not None and eta_cond_min is not None)
+                else ""
+            )
+
             if requiere_pago_bnc:
                 socketio.emit('viaje_esperando_pago', {
                     'pedido_id': pedido.id,
@@ -5131,14 +5457,22 @@ def aceptar_pedido(pedido_id=None):
                     'monto_ves': monto_ves_congelado,
                     'tasa_bcv': tasa_congelada,
                     'segundos_restantes': MINUTOS_EXPIRACION_PAGO_BNC * 60,
+                    'distancia_conductor_km': dist_cond_vial,
+                    'eta_conductor_min': eta_cond_min,
+                    'aceptado_zona_extendida': aceptado_ext,
                 })
                 if cliente:
                     _enviar_push_a_usuario(
                         cliente,
                         titulo="💳 ¡Conductor asignado! Completa tu Pago Móvil BNC",
-                        cuerpo=f"{nombre_cond_formal} aceptó tu viaje #{pedido.id}. Transfiere Bs. {monto_ves_congelado:,.2f} al 0422-3344991 (BNC) en {MINUTOS_EXPIRACION_PAGO_BNC} min.",
+                        cuerpo=f"{nombre_cond_formal} aceptó tu viaje #{pedido.id}{texto_dist_cli}. Transfiere Bs. {monto_ves_congelado:,.2f} al 0422-3344991 (BNC) en {MINUTOS_EXPIRACION_PAGO_BNC} min.",
                         tipo="viaje_esperando_pago",
-                        data_extra={'pedido_id': pedido.id, 'monto_ves': f"{monto_ves_congelado:.2f}"},
+                        data_extra={
+                            'pedido_id': pedido.id,
+                            'monto_ves': f"{monto_ves_congelado:.2f}",
+                            'distancia_conductor_km': f"{dist_cond_vial:.1f}" if dist_cond_vial is not None else "",
+                            'eta_conductor_min': str(eta_cond_min or ""),
+                        },
                         rol_destino="cliente",
                     )
             else:
@@ -5183,9 +5517,17 @@ def estado_pedido(id_pedido):
             meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
             metodo_p = str(meta.get("metodo") or "Pago Móvil BNC")
             envio_info = _extraer_datos_envio_pedido(pedido)
+            cercania_cond = _extraer_info_cercania_conductor_pedido(pedido, repartidor) if pedido.repartidor_id else {
+                "distancia_conductor_km": None,
+                "eta_conductor_min": None,
+                "aceptado_zona_extendida": False,
+            }
 
             return jsonify({
                 "id": pedido.id,
+                "distancia_conductor_km": cercania_cond["distancia_conductor_km"],
+                "eta_conductor_min": cercania_cond["eta_conductor_min"],
+                "aceptado_zona_extendida": cercania_cond["aceptado_zona_extendida"],
                 "es_envio": envio_info["es_envio"],
                 "objeto_descripcion": envio_info["objeto_descripcion"],
                 "foto_paquete_url": envio_info["foto_paquete_url"],
@@ -5426,6 +5768,7 @@ def verificar_estatus(user_id):
                 "tiene_carrera_activa": carrera_activa is not None,
                 "carrera_activa_id": carrera_activa.id if carrera_activa else None,
                 "en_linea": bool(getattr(usuario, 'en_linea', True)),
+                "radio_radar_km": _normalizar_radio_radar_km(getattr(usuario, 'radio_radar_km', RADIO_RADAR_DEFAULT_KM)),
                 "cuenta_suspendida": bool(getattr(usuario, 'cuenta_suspendida', False)),
                 "motivo_suspension": usuario.motivo_suspension or "",
                 "acepto_terminos_conductor": bool(getattr(conductor, 'acepto_terminos_conductor', False)) if conductor else False,
