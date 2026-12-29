@@ -10962,6 +10962,8 @@ def responder_oferta_precio_cliente():
       - 'aceptar_oferta': actualiza el total del pedido al monto acordado, recalcula Bs. a tasa BCV,
         asigna al conductor y pasa a 'esperando_pago' (BNC) o 'en camino' (Efectivo).
       - 'mantener_tabulador': rechaza el nuevo precio, mantiene la tarifa del tabulador y sigue buscando.
+      - 'contraofertar': rechaza la oferta del conductor y fija un nuevo precio propuesto por el cliente
+        (>= tarifa del tabulador), notificando al conductor y actualizando el Radar en vivo.
     """
     try:
         datos = request.get_json(silent=True) or {}
@@ -10969,7 +10971,9 @@ def responder_oferta_precio_cliente():
         cliente_id = datos.get('cliente_id') or datos.get('usuario_id') or datos.get('user_id')
         decision = str(datos.get('decision') or '').strip().lower()
 
-        if not oferta_id or not cliente_id or decision not in ('aceptar_oferta', 'aceptar', 'mantener_tabulador', 'rechazar'):
+        if not oferta_id or not cliente_id or decision not in (
+            'aceptar_oferta', 'aceptar', 'mantener_tabulador', 'rechazar', 'contraofertar'
+        ):
             return jsonify({"status": "error", "exito": False, "mensaje": "Parámetros inválidos."}), 400
 
         _expirar_pagos_bnc_vencidos()
@@ -10991,21 +10995,120 @@ def responder_oferta_precio_cliente():
 
         conductor = _get_by_id(Usuario, oferta.conductor_id)
         meta = dict(pedido.datos_pago) if isinstance(pedido.datos_pago, dict) else {}
+        veh_pedido = _extraer_tipo_vehiculo_pedido(pedido)
+        dist_km = _extraer_distancia_km_pedido(pedido) or 1.0
+        tarifa_tab = round(
+            float(
+                meta.get('tarifa_tabulador_usd')
+                or oferta.monto_tabulador_usd
+                or _calcular_tarifa_tabulador_usd(veh_pedido, dist_km)
+            ),
+            2,
+        )
+        piso_usd, _ = _limites_negociacion_usd(tarifa_tab)
 
+        # --- CONTRAOFERTA DEL CLIENTE AL CONDUCTOR ---
+        if decision == 'contraofertar':
+            nuevo_monto_raw = datos.get('nuevo_monto_usd')
+            if nuevo_monto_raw is None:
+                return jsonify({"status": "error", "exito": False, "mensaje": "Debes indicar nuevo_monto_usd para contraofertar."}), 400
+            try:
+                nuevo_monto = round(float(str(nuevo_monto_raw).replace(',', '.').strip()), 2)
+            except (ValueError, TypeError):
+                return jsonify({"status": "error", "exito": False, "mensaje": "Monto de contraoferta inválido."}), 400
+
+            if not math.isfinite(nuevo_monto) or nuevo_monto < piso_usd:
+                return jsonify({
+                    "status": "error",
+                    "exito": False,
+                    "mensaje": f"El monto mínimo permitido para esta ruta es ${piso_usd:.2f} USD."
+                }), 400
+
+            oferta.estado = 'rechazada'
+            oferta.resuelto_at = datetime.utcnow()
+
+            tasa_actual, _ = obtener_tasa_bcv_actual()
+            tasa_usar = tasa_actual if tasa_actual > 0 else float(pedido.tasa_bcv_cierre or meta.get('tasa_bcv') or 0.0)
+            monto_ves = round(nuevo_monto * tasa_usar, 2) if tasa_usar > 0 else round(float(meta.get('monto_ves') or 0.0), 2)
+
+            pedido.total = nuevo_monto
+            meta['tarifa_tabulador_usd'] = tarifa_tab
+            meta['es_oferta_cliente'] = bool(nuevo_monto > tarifa_tab + 0.01)
+            meta['oferta_cliente_usd'] = nuevo_monto
+            if tasa_usar > 0:
+                meta['tasa_bcv'] = tasa_usar
+                meta['monto_ves'] = monto_ves
+                pedido.tasa_bcv_cierre = tasa_usar
+            pedido.datos_pago = dict(meta)
+            db.session.commit()
+
+            socketio.emit('oferta_precio_rechazada', {
+                'oferta_id': oferta.id,
+                'pedido_id': pedido.id,
+                'conductor_id': oferta.conductor_id,
+                'tarifa_tabulador_usd': tarifa_tab,
+                'nuevo_monto_usd': nuevo_monto,
+                'es_contraoferta_cliente': True,
+            })
+
+            payload_precio = {
+                'pedido_id': pedido.id,
+                'id': pedido.id,
+                'cliente_id': pedido.id_usuario,
+                'conductor_id': oferta.conductor_id,
+                'total_usd': nuevo_monto,
+                'total': nuevo_monto,
+                'monto_ves': monto_ves,
+                'tasa_bcv': tasa_usar,
+                'tarifa_tabulador_usd': tarifa_tab,
+                'es_oferta_cliente': bool(meta['es_oferta_cliente']),
+                'es_contraoferta': True,
+            }
+            socketio.emit('precio_actualizado_cliente', payload_precio)
+            socketio.emit('precio_actualizado_cliente', payload_precio, room=f"pedido_{pedido.id}")
+
+            if conductor:
+                _despachar_push_async(
+                    conductor.id,
+                    titulo=f"🤝 Contraoferta del cliente: ${nuevo_monto:.2f}",
+                    cuerpo=f"El cliente del viaje #{pedido.id} propuso ${nuevo_monto:.2f}. Abre el Radar para aceptar o enviar otra propuesta.",
+                    tipo="precio_actualizado_cliente",
+                    data_extra={
+                        'pedido_id': pedido.id,
+                        'monto_usd': f"{nuevo_monto:.2f}",
+                    },
+                )
+
+            return jsonify({
+                "status": "success",
+                "exito": True,
+                "decision": "contraofertar",
+                "pedido_id": pedido.id,
+                "total_usd": nuevo_monto,
+                "monto_ves": monto_ves,
+                "tasa_bcv": tasa_usar,
+                "tarifa_tabulador_usd": tarifa_tab,
+                "es_oferta_cliente": bool(meta['es_oferta_cliente']),
+                "mensaje": f"Contraoferta de ${nuevo_monto:.2f} enviada. El Radar ya muestra tu nuevo precio."
+            }), 200
+
+        # --- MANTENER TARIFA DEL TABULADOR / RECHAZAR ---
         if decision in ('mantener_tabulador', 'rechazar'):
             oferta.estado = 'rechazada'
             oferta.resuelto_at = datetime.utcnow()
 
-            # Mantener el precio oficial del tabulador
-            tarifa_tab = round(float(meta.get('tarifa_tabulador_usd') or oferta.monto_tabulador_usd or pedido.total or 2.0), 2)
             tasa_actual, _ = obtener_tasa_bcv_actual()
             tasa_usar = tasa_actual if tasa_actual > 0 else float(pedido.tasa_bcv_cierre or meta.get('tasa_bcv') or 0.0)
+            monto_ves = round(tarifa_tab * tasa_usar, 2) if tasa_usar > 0 else round(float(meta.get('monto_ves') or 0.0), 2)
+
             pedido.total = tarifa_tab
             meta['es_oferta_cliente'] = False
+            meta['oferta_cliente_usd'] = None
             meta['tarifa_tabulador_usd'] = tarifa_tab
             if tasa_usar > 0:
                 meta['tasa_bcv'] = tasa_usar
-                meta['monto_ves'] = round(tarifa_tab * tasa_usar, 2)
+                meta['monto_ves'] = monto_ves
+                pedido.tasa_bcv_cierre = tasa_usar
             pedido.datos_pago = dict(meta)
             db.session.commit()
 
@@ -11015,6 +11118,21 @@ def responder_oferta_precio_cliente():
                 'conductor_id': oferta.conductor_id,
                 'tarifa_tabulador_usd': tarifa_tab,
             })
+
+            payload_precio = {
+                'pedido_id': pedido.id,
+                'id': pedido.id,
+                'cliente_id': pedido.id_usuario,
+                'total_usd': tarifa_tab,
+                'total': tarifa_tab,
+                'monto_ves': monto_ves,
+                'tasa_bcv': tasa_usar,
+                'tarifa_tabulador_usd': tarifa_tab,
+                'es_oferta_cliente': False,
+                'es_contraoferta': False,
+            }
+            socketio.emit('precio_actualizado_cliente', payload_precio)
+            socketio.emit('precio_actualizado_cliente', payload_precio, room=f"pedido_{pedido.id}")
 
             if conductor:
                 _despachar_push_async(
@@ -11030,6 +11148,8 @@ def responder_oferta_precio_cliente():
                 "exito": True,
                 "decision": "mantener_tabulador",
                 "total_usd": tarifa_tab,
+                "monto_ves": monto_ves,
+                "tasa_bcv": tasa_usar,
                 "mensaje": f"Mantuviste la tarifa del tabulador (${tarifa_tab:.2f}). Seguimos buscando conductor disponible."
             }), 200
 
@@ -11164,6 +11284,119 @@ def responder_oferta_precio_cliente():
     except Exception as e:
         db.session.rollback()
         print("ERROR EN /api/rides/ofertas/responder:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+
+@app.route('/api/rides/ofertas/ajustar_cliente', methods=['POST'])
+def ajustar_precio_oferta_cliente():
+    """
+    Permite al cliente subir o ajustar libremente su oferta en USD (>= tarifa oficial del tabulador)
+    mientras el pedido sigue en estado 'pendiente' sin conductor asignado.
+    Recalcula Bs. a tasa BCV y refresca en vivo el Radar de los conductores vía Socket.IO.
+    """
+    try:
+        datos = request.get_json(silent=True) or {}
+        pedido_id = datos.get('pedido_id')
+        cliente_id = datos.get('cliente_id') or datos.get('usuario_id') or datos.get('user_id')
+        nuevo_monto_raw = datos.get('nuevo_monto_usd')
+
+        if not pedido_id or not cliente_id or nuevo_monto_raw is None:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Faltan pedido_id, cliente_id o nuevo_monto_usd."}), 400
+
+        cliente = _get_by_id(Usuario, cliente_id)
+        if not cliente:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Usuario no encontrado."}), 404
+        if getattr(cliente, 'cuenta_suspendida', False):
+            return jsonify({"status": "error", "exito": False, "mensaje": "Tu cuenta está suspendida."}), 403
+
+        _expirar_pagos_bnc_vencidos()
+        pedido = _get_by_id(Pedido, pedido_id)
+        if not pedido:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Viaje no encontrado."}), 404
+        if int(pedido.id_usuario) != int(cliente.id):
+            return jsonify({"status": "error", "exito": False, "mensaje": "No autorizado para modificar este viaje."}), 403
+        if pedido.estado not in ('pendiente', 'listo_para_entrega') or pedido.repartidor_id is not None:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": "No puedes cambiar el precio porque este viaje ya tiene conductor o fue cerrado."
+            }), 409
+
+        try:
+            nuevo_monto = round(float(str(nuevo_monto_raw).replace(',', '.').strip()), 2)
+        except (ValueError, TypeError):
+            return jsonify({"status": "error", "exito": False, "mensaje": "Monto inválido."}), 400
+
+        meta = dict(pedido.datos_pago) if isinstance(pedido.datos_pago, dict) else {}
+        veh_pedido = _extraer_tipo_vehiculo_pedido(pedido)
+        dist_km = _extraer_distancia_km_pedido(pedido) or 1.0
+        tarifa_tab = round(
+            float(meta.get('tarifa_tabulador_usd') or _calcular_tarifa_tabulador_usd(veh_pedido, dist_km)),
+            2,
+        )
+        piso_usd, _ = _limites_negociacion_usd(tarifa_tab)
+
+        if not math.isfinite(nuevo_monto) or nuevo_monto < piso_usd:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": f"El monto mínimo permitido para esta ruta es ${piso_usd:.2f} USD."
+            }), 400
+
+        tasa_actual, _ = obtener_tasa_bcv_actual()
+        tasa_usar = tasa_actual if tasa_actual > 0 else float(pedido.tasa_bcv_cierre or meta.get('tasa_bcv') or 0.0)
+        monto_ves = round(nuevo_monto * tasa_usar, 2) if tasa_usar > 0 else round(float(meta.get('monto_ves') or 0.0), 2)
+
+        pedido.total = nuevo_monto
+        meta['tarifa_tabulador_usd'] = tarifa_tab
+        meta['es_oferta_cliente'] = bool(nuevo_monto > tarifa_tab + 0.01)
+        meta['oferta_cliente_usd'] = nuevo_monto
+        if tasa_usar > 0:
+            meta['tasa_bcv'] = tasa_usar
+            meta['monto_ves'] = monto_ves
+            pedido.tasa_bcv_cierre = tasa_usar
+        pedido.datos_pago = dict(meta)
+        db.session.commit()
+
+        payload_precio = {
+            'pedido_id': pedido.id,
+            'id': pedido.id,
+            'cliente_id': pedido.id_usuario,
+            'total_usd': nuevo_monto,
+            'total': nuevo_monto,
+            'monto_ves': monto_ves,
+            'tasa_bcv': tasa_usar,
+            'tarifa_tabulador_usd': tarifa_tab,
+            'es_oferta_cliente': bool(meta['es_oferta_cliente']),
+            'es_contraoferta': False,
+        }
+        socketio.emit('precio_actualizado_cliente', payload_precio)
+        socketio.emit('precio_actualizado_cliente', payload_precio, room=f"pedido_{pedido.id}")
+
+        ofertas_activas = OfertaPrecio.query.filter_by(pedido_id=pedido.id, estado='pendiente').all()
+        for of_act in ofertas_activas:
+            _despachar_push_async(
+                of_act.conductor_id,
+                titulo=f"💵 Nuevo precio del cliente: ${nuevo_monto:.2f}",
+                cuerpo=f"El cliente actualizó su oferta a ${nuevo_monto:.2f} en el viaje #{pedido.id}. Revisa el Radar.",
+                tipo="precio_actualizado_cliente",
+                data_extra={'pedido_id': pedido.id, 'monto_usd': f"{nuevo_monto:.2f}"},
+            )
+
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "pedido_id": pedido.id,
+            "total_usd": nuevo_monto,
+            "monto_ves": monto_ves,
+            "tasa_bcv": tasa_usar,
+            "tarifa_tabulador_usd": tarifa_tab,
+            "es_oferta_cliente": bool(meta['es_oferta_cliente']),
+            "mensaje": f"Tu oferta fue actualizada a ${nuevo_monto:.2f} (Bs. {monto_ves:,.2f})."
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN /api/rides/ofertas/ajustar_cliente:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
 
 
