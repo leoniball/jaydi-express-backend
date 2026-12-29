@@ -3,6 +3,7 @@ import os
 import re
 import math
 import hmac
+import hashlib
 import json
 import ssl
 import shutil
@@ -18,7 +19,7 @@ import mimetypes
 import boto3
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from flask import Flask, jsonify, request, render_template, send_from_directory
+from flask import Flask, jsonify, request, render_template, send_from_directory, session, redirect
 from flask_sqlalchemy import SQLAlchemy
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -123,6 +124,38 @@ if DATABASE_URL.startswith("postgresql://"):
         "pool_pre_ping": True,
         "pool_recycle": 300,
     }
+
+# --- CONFIGURACIÓN DE SESIÓN SEGURA Y ACCESO ADMIN SUPREMO ---
+app.secret_key = (
+    os.environ.get('ADMIN_SECRET_KEY')
+    or os.environ.get('SECRET_KEY')
+    or hashlib.sha256(f"jaydi_admin_rbac_v1::{DATABASE_URL}::{EMPRESA_RIF}".encode('utf-8')).hexdigest()
+)
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['SESSION_COOKIE_SECURE'] = (
+    os.environ.get('RENDER', '').strip().lower() == 'true'
+    or os.environ.get('FORCE_SECURE_COOKIES', 'false').strip().lower() == 'true'
+)
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=12)
+
+ADMIN_SUPREMO_EMAIL = (os.environ.get('ADMIN_SUPREMO_EMAIL') or 'lodavidver@gmail.com').strip().lower()
+ADMIN_SUPREMO_PASSWORD = (os.environ.get('ADMIN_SUPREMO_PASSWORD') or '30328203').strip()
+
+ADMIN_PERMISOS_CATALOGO = [
+    {"key": "carreras", "label": "📡 Carreras en Vivo", "desc": "Ver carreras activas/históricas y forzar cancelación"},
+    {"key": "conductores", "label": "🏍️ Conductores (KYC)", "desc": "Revisar documentos S3, aprobar/revocar vehículos y suspender"},
+    {"key": "apelaciones", "label": "⚖️ Apelaciones y Reembolsos", "desc": "Resolver disputas, descontar chofer y marcar reembolsos pagados"},
+    {"key": "bnc", "label": "💳 Conciliación BNC", "desc": "Ver pagos SNP, conciliar manualmente, verificar IP y pagos Express"},
+    {"key": "retiros", "label": "🏦 Retiros de Conductores", "desc": "Aprobar o rechazar solicitudes de retiro Pago Móvil"},
+    {"key": "envios", "label": "📦 Envíos (Fotos S3)", "desc": "Auditar objetos declarados y fotos de paquetes"},
+    {"key": "usuarios", "label": "👥 Usuarios y Bloqueos", "desc": "Ver clientes/choferes, bloqueos mutuos y suspender/reactivar"},
+    {"key": "legal", "label": "📜 Auditoría Legal (T&C)", "desc": "Consultar registro de aceptación de Términos y Condiciones"},
+    {"key": "mapa_productos", "label": "🗺️ Mapa & Express", "desc": "Aprobar sectores del mapa, limpiar caché y subir productos"},
+    {"key": "mantenimiento", "label": "🧹 Mantenimiento BD", "desc": "Sincronizar BD y limpiar carreras viejas de prueba"},
+]
+ADMIN_PERMISOS_KEYS = [p["key"] for p in ADMIN_PERMISOS_CATALOGO]
+_ADMIN_LOGIN_INTENTOS = {}
 
 db = SQLAlchemy(app)
 
@@ -1533,6 +1566,229 @@ class LugarVerificado(db.Model):
     updated_at = db.Column(db.DateTime, default=datetime.utcnow)
 
 
+class AdminUsuario(db.Model):
+    """Cuentas administrativas del Panel de Jaydi's Express con control RBAC estricto."""
+    __tablename__ = 'admin_usuarios'
+    id = db.Column(db.Integer, primary_key=True)
+    email = db.Column(db.String(120), unique=True, nullable=False, index=True)
+    nombre = db.Column(db.String(120), nullable=False)
+    password_hash = db.Column(db.String(255), nullable=False)
+    es_supremo = db.Column(db.Boolean, default=False, nullable=False)
+    activo = db.Column(db.Boolean, default=True, nullable=False)
+    permisos = db.Column(db.JSON, nullable=False, default=dict)
+    creado_por = db.Column(db.String(120), nullable=True)
+    ultimo_acceso = db.Column(db.DateTime, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+def _permisos_todos_activos():
+    return {k: True for k in ADMIN_PERMISOS_KEYS}
+
+
+def _sanear_permisos_admin(raw_permisos):
+    limpios = {k: False for k in ADMIN_PERMISOS_KEYS}
+    if isinstance(raw_permisos, dict):
+        for k in ADMIN_PERMISOS_KEYS:
+            if k in raw_permisos:
+                limpios[k] = bool(raw_permisos.get(k))
+    return limpios
+
+
+def asegurar_admin_supremo():
+    """Garantiza que únicamente ADMIN_SUPREMO_EMAIL exista como Admin General Supremo en Neon."""
+    try:
+        otros_supremos = AdminUsuario.query.filter(
+            AdminUsuario.es_supremo.is_(True),
+            func.lower(AdminUsuario.email) != ADMIN_SUPREMO_EMAIL
+        ).all()
+        for o in otros_supremos:
+            o.es_supremo = False
+
+        supremo = AdminUsuario.query.filter(
+            func.lower(AdminUsuario.email) == ADMIN_SUPREMO_EMAIL
+        ).first()
+
+        if not supremo:
+            supremo = AdminUsuario(
+                email=ADMIN_SUPREMO_EMAIL,
+                nombre="Admin General Supremo",
+                password_hash=generate_password_hash(ADMIN_SUPREMO_PASSWORD),
+                es_supremo=True,
+                activo=True,
+                permisos=_permisos_todos_activos(),
+                creado_por="sistema",
+                created_at=datetime.utcnow(),
+            )
+            db.session.add(supremo)
+        else:
+            supremo.email = ADMIN_SUPREMO_EMAIL
+            supremo.es_supremo = True
+            supremo.activo = True
+            supremo.permisos = _permisos_todos_activos()
+            env_pwd = (os.environ.get('ADMIN_SUPREMO_PASSWORD') or '').strip()
+            if env_pwd and not check_password_hash(supremo.password_hash, env_pwd):
+                supremo.password_hash = generate_password_hash(env_pwd)
+
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        print(f"⚠️ Aviso asegurando Admin Supremo: {e}", flush=True)
+
+
+def _obtener_admin_actual():
+    admin_id = session.get('admin_id')
+    if not admin_id:
+        return None
+    adm = _get_by_id(AdminUsuario, admin_id)
+    if not adm or not adm.activo:
+        session.pop('admin_id', None)
+        session.pop('admin_email', None)
+        return None
+    return adm
+
+
+def _admin_es_supremo_real(adm):
+    return bool(
+        adm
+        and adm.activo
+        and adm.es_supremo
+        and (adm.email or '').strip().lower() == ADMIN_SUPREMO_EMAIL
+    )
+
+
+def _admin_tiene_permiso(adm, permiso_requerido):
+    if not adm or not adm.activo:
+        return False
+    if _admin_es_supremo_real(adm):
+        return True
+    if permiso_requerido == 'SOLO_SUPREMO':
+        return False
+    if permiso_requerido == 'CUALQUIER_ADMIN':
+        return True
+    perms = adm.permisos if isinstance(adm.permisos, dict) else {}
+    if isinstance(permiso_requerido, (list, tuple, set)):
+        return any(bool(perms.get(p)) for p in permiso_requerido)
+    return bool(perms.get(permiso_requerido))
+
+
+def _serializar_admin_usuario(adm):
+    sup = _admin_es_supremo_real(adm)
+    return {
+        "id": adm.id,
+        "email": adm.email,
+        "nombre": adm.nombre,
+        "es_supremo": sup,
+        "activo": bool(adm.activo),
+        "permisos": _permisos_todos_activos() if sup else _sanear_permisos_admin(adm.permisos),
+        "creado_por": adm.creado_por or "",
+        "ultimo_acceso_ve": utc_a_venezuela_str(adm.ultimo_acceso) if adm.ultimo_acceso else "Nunca",
+        "created_at_ve": utc_a_venezuela_str(adm.created_at) if adm.created_at else "",
+    }
+
+
+def _resolver_permiso_ruta_admin(path):
+    """Mapea cada ruta administrativa a su permiso obligatorio (None = ruta pública / app móvil)."""
+    p = (path or '').rstrip('/') or '/'
+
+    if p in ('/admin/login', '/api/admin/auth/login', '/api/admin/auth/logout', '/api/admin/auth/me'):
+        return None
+
+    if p == '/api/admin/auth/cambiar_clave':
+        return 'CUALQUIER_ADMIN'
+
+    if p == '/admin':
+        return 'CUALQUIER_ADMIN'
+
+    if p == '/api/admin/equipo' or p.startswith('/api/admin/equipo/'):
+        return 'SOLO_SUPREMO'
+
+    if p == '/api/admin/dashboard/resumen':
+        return 'CUALQUIER_ADMIN'
+
+    if p == '/api/admin/carreras' or p.startswith('/api/admin/carreras/'):
+        return 'carreras'
+
+    if p.startswith('/api/admin/pedido_chat/'):
+        return ('carreras', 'conductores', 'apelaciones', 'envios', 'usuarios', 'bnc')
+
+    if (
+        p == '/api/admin/conductores'
+        or p.startswith('/api/admin/aprobar_conductor/')
+        or p.startswith('/api/admin/aprobar_vehiculo/')
+        or p.startswith('/api/admin/revocar_vehiculo/')
+        or p.startswith('/api/admin/suspender_conductor/')
+        or p.startswith('/api/admin/conductor_chats/')
+        or p == '/admin/api/repartidores'
+        or p.startswith('/admin/aprobar/')
+    ):
+        return 'conductores'
+
+    if p == '/api/admin/apelaciones' or p.startswith('/api/admin/apelaciones/'):
+        return 'apelaciones'
+
+    if (
+        p.startswith('/api/admin/bnc/')
+        or p == '/admin/api/pagos_pendientes'
+        or p.startswith('/admin/aprobar_pago/')
+        or p == '/api/bnc/verificar_ip_salida'
+    ):
+        return 'bnc'
+
+    if p == '/api/admin/retiros' or p.startswith('/api/admin/retiros/'):
+        return 'retiros'
+
+    if p == '/api/admin/envios' or p.startswith('/api/admin/envios/'):
+        return 'envios'
+
+    if p.startswith('/api/admin/usuario/'):
+        return ('usuarios', 'conductores')
+    if p == '/api/admin/usuarios' or p == '/api/admin/bloqueos':
+        return 'usuarios'
+
+    if p.startswith('/api/admin/legal/'):
+        return 'legal'
+
+    if p.startswith('/api/admin/mapa/') or p == '/api/admin/productos':
+        return 'mapa_productos'
+
+    if p in ('/api/admin/pedidos/limpiar_viejos', '/actualizar_bd_perfil'):
+        return 'mantenimiento'
+
+    if p.startswith('/api/admin') or p.startswith('/admin'):
+        return 'SOLO_SUPREMO'
+
+    return None
+
+
+@app.before_request
+def _proteger_rutas_admin():
+    if request.method == 'OPTIONS':
+        return None
+    permiso_req = _resolver_permiso_ruta_admin(request.path)
+    if permiso_req is None:
+        return None
+
+    adm = _obtener_admin_actual()
+    if not adm:
+        if request.path.rstrip('/') == '/admin':
+            return redirect('/admin/login')
+        return jsonify({
+            "status": "unauthorized",
+            "codigo": "ADMIN_NO_AUTENTICADO",
+            "mensaje": "Sesión administrativa requerida. Inicia sesión en /admin/login."
+        }), 401
+
+    if not _admin_tiene_permiso(adm, permiso_req):
+        if request.path.rstrip('/') == '/admin':
+            return redirect('/admin/login')
+        return jsonify({
+            "status": "forbidden",
+            "codigo": "PERMISO_DENEGADO",
+            "mensaje": "No tienes permisos para acceder a esta sección o realizar esta acción."
+        }), 403
+    return None
+
+
 def sincronizar_columnas_bd():
     comandos_sql = [
         "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS sexo VARCHAR(50) DEFAULT 'Prefiero no decir';",
@@ -1623,7 +1879,8 @@ def sincronizar_columnas_bd():
 with app.app_context():
     db.create_all()
     sincronizar_columnas_bd()
-    print("¡Base de Datos Sincronizada con FCM Push + Bloqueo Carrera Activa + Moto/Carro + Cascos S3 + BNC + Wallet Ledger!", flush=True)
+    asegurar_admin_supremo()
+    print("¡Base de Datos Sincronizada con RBAC Admin Supremo + FCM Push + Bloqueo Carrera Activa + Moto/Carro + Cascos S3 + BNC + Wallet Ledger!", flush=True)
 
 
 # --- MOTOR CONTABLE (LEDGER REAL PARA CONDUCTORES Y CLIENTES) ---
@@ -3833,9 +4090,242 @@ def ver_imagen_producto(filename):
     return send_from_directory(UPLOAD_FOLDER_PRODUCTOS, filename)
 
 
+@app.route('/admin/login', methods=['GET'])
+def admin_login_page():
+    if _obtener_admin_actual():
+        return redirect('/admin')
+    return render_template('admin_login.html')
+
+
 @app.route('/admin')
 def admin_page():
     return render_template('admin.html')
+
+
+@app.route('/api/admin/auth/login', methods=['POST'])
+def api_admin_login():
+    try:
+        asegurar_admin_supremo()
+        datos = request.get_json(silent=True) or {}
+        email = str(datos.get('email') or '').strip().lower()
+        password = str(datos.get('password') or '').strip()
+
+        if not email or not password:
+            return jsonify({"status": "error", "mensaje": "Ingresa tu correo y contraseña."}), 400
+
+        ip_cli = (request.headers.get('X-Forwarded-For') or request.remote_addr or 'local').split(',')[0].strip()
+        clave_rate = f"{ip_cli}:{email}"
+        ahora_ts = datetime.utcnow().timestamp()
+        rec_rate = _ADMIN_LOGIN_INTENTOS.get(clave_rate)
+        if rec_rate and rec_rate.get('bloqueado_hasta', 0) > ahora_ts:
+            mins = max(1, int((rec_rate['bloqueado_hasta'] - ahora_ts + 59) // 60))
+            return jsonify({
+                "status": "error",
+                "mensaje": f"Demasiados intentos fallidos. Espera {mins} minuto(s) antes de volver a intentar."
+            }), 429
+
+        adm = AdminUsuario.query.filter(func.lower(AdminUsuario.email) == email).first()
+        if not adm or not check_password_hash(adm.password_hash, password):
+            fallos = (rec_rate.get('fallos', 0) if rec_rate else 0) + 1
+            bloqueo = (ahora_ts + 600) if fallos >= 8 else 0
+            _ADMIN_LOGIN_INTENTOS[clave_rate] = {'fallos': fallos, 'bloqueado_hasta': bloqueo}
+            return jsonify({"status": "error", "mensaje": "Correo o contraseña incorrectos."}), 401
+
+        if not adm.activo:
+            return jsonify({"status": "error", "mensaje": "Tu acceso administrativo fue desactivado por el Admin Supremo."}), 403
+
+        _ADMIN_LOGIN_INTENTOS.pop(clave_rate, None)
+        adm.ultimo_acceso = datetime.utcnow()
+        db.session.commit()
+
+        session.clear()
+        session['admin_id'] = adm.id
+        session['admin_email'] = adm.email
+        session.permanent = True
+
+        return jsonify({
+            "status": "success",
+            "mensaje": f"Bienvenido, {adm.nombre}.",
+            "admin": _serializar_admin_usuario(adm),
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN /api/admin/auth/login:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/auth/logout', methods=['POST'])
+def api_admin_logout():
+    session.pop('admin_id', None)
+    session.pop('admin_email', None)
+    return jsonify({"status": "success", "mensaje": "Sesión cerrada correctamente."}), 200
+
+
+@app.route('/api/admin/auth/me', methods=['GET'])
+def api_admin_me():
+    adm = _obtener_admin_actual()
+    if not adm:
+        return jsonify({"status": "unauthorized", "autenticado": False}), 401
+    return jsonify({
+        "status": "success",
+        "autenticado": True,
+        "admin": _serializar_admin_usuario(adm),
+        "catalogo_permisos": ADMIN_PERMISOS_CATALOGO,
+    }), 200
+
+
+@app.route('/api/admin/auth/cambiar_clave', methods=['POST'])
+def api_admin_cambiar_clave_propia():
+    try:
+        adm = _obtener_admin_actual()
+        if not adm:
+            return jsonify({"status": "error", "mensaje": "No autenticado"}), 401
+        datos = request.get_json(silent=True) or {}
+        clave_actual = str(datos.get('password_actual') or '').strip()
+        clave_nueva = str(datos.get('password_nueva') or '').strip()
+
+        if not check_password_hash(adm.password_hash, clave_actual):
+            return jsonify({"status": "error", "mensaje": "La contraseña actual es incorrecta."}), 400
+        if len(clave_nueva) < 6:
+            return jsonify({"status": "error", "mensaje": "La nueva contraseña debe tener al menos 6 caracteres."}), 400
+
+        adm.password_hash = generate_password_hash(clave_nueva)
+        db.session.commit()
+        return jsonify({"status": "success", "mensaje": "Contraseña actualizada correctamente."}), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/equipo', methods=['GET'])
+def api_admin_listar_equipo():
+    """Exclusivo Admin General Supremo: lista todas las cuentas con acceso al panel."""
+    try:
+        asegurar_admin_supremo()
+        admins = AdminUsuario.query.order_by(AdminUsuario.es_supremo.desc(), AdminUsuario.created_at.asc()).all()
+        return jsonify({
+            "status": "success",
+            "catalogo_permisos": ADMIN_PERMISOS_CATALOGO,
+            "admins": [_serializar_admin_usuario(a) for a in admins],
+        }), 200
+    except Exception as e:
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/equipo', methods=['POST'])
+def api_admin_crear_usuario_equipo():
+    """Exclusivo Admin General Supremo: crea un nuevo administrador delegado con permisos específicos."""
+    try:
+        supremo = _obtener_admin_actual()
+        if not _admin_es_supremo_real(supremo):
+            return jsonify({"status": "error", "mensaje": "Solo el Admin General Supremo puede agregar usuarios."}), 403
+
+        datos = request.get_json(silent=True) or {}
+        nombre = str(datos.get('nombre') or '').strip()
+        email = str(datos.get('email') or '').strip().lower()
+        password = str(datos.get('password') or '').strip()
+        permisos = _sanear_permisos_admin(datos.get('permisos') or {})
+
+        if not nombre or len(nombre) < 2:
+            return jsonify({"status": "error", "mensaje": "El nombre es obligatorio (mínimo 2 caracteres)."}), 400
+        if not email or '@' not in email or '.' not in email:
+            return jsonify({"status": "error", "mensaje": "Ingresa un correo electrónico válido."}), 400
+        if email == ADMIN_SUPREMO_EMAIL:
+            return jsonify({"status": "error", "mensaje": "Ese correo ya pertenece al Admin General Supremo."}), 409
+        if len(password) < 6:
+            return jsonify({"status": "error", "mensaje": "La contraseña debe tener al menos 6 caracteres."}), 400
+
+        if AdminUsuario.query.filter(func.lower(AdminUsuario.email) == email).first():
+            return jsonify({"status": "error", "mensaje": "Ya existe un administrador registrado con ese correo."}), 409
+
+        if not any(permisos.values()):
+            return jsonify({"status": "error", "mensaje": "Selecciona al menos un permiso para el nuevo administrador."}), 400
+
+        nuevo = AdminUsuario(
+            email=email,
+            nombre=nombre[:120],
+            password_hash=generate_password_hash(password),
+            es_supremo=False,
+            activo=True,
+            permisos=permisos,
+            creado_por=supremo.email,
+            created_at=datetime.utcnow(),
+        )
+        db.session.add(nuevo)
+        db.session.commit()
+        return jsonify({
+            "status": "success",
+            "mensaje": f"Administrador {nuevo.nombre} ({nuevo.email}) creado correctamente.",
+            "admin": _serializar_admin_usuario(nuevo),
+        }), 201
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/equipo/<int:target_id>', methods=['PUT'])
+def api_admin_actualizar_usuario_equipo(target_id):
+    """Exclusivo Admin General Supremo: edita permisos, estado o clave de otro administrador."""
+    try:
+        supremo = _obtener_admin_actual()
+        if not _admin_es_supremo_real(supremo):
+            return jsonify({"status": "error", "mensaje": "Solo el Admin General Supremo puede modificar permisos."}), 403
+
+        target = _get_by_id(AdminUsuario, target_id)
+        if not target:
+            return jsonify({"status": "error", "mensaje": "Usuario administrador no encontrado."}), 404
+        if _admin_es_supremo_real(target):
+            return jsonify({"status": "error", "mensaje": "El Admin General Supremo no puede perder permisos ni desactivarse."}), 400
+
+        datos = request.get_json(silent=True) or {}
+        if 'nombre' in datos and str(datos['nombre']).strip():
+            target.nombre = str(datos['nombre']).strip()[:120]
+        if 'activo' in datos:
+            target.activo = bool(datos['activo'])
+        if 'permisos' in datos and isinstance(datos['permisos'], dict):
+            target.permisos = _sanear_permisos_admin(datos['permisos'])
+        nueva_pwd = str(datos.get('nueva_password') or '').strip()
+        if nueva_pwd:
+            if len(nueva_pwd) < 6:
+                return jsonify({"status": "error", "mensaje": "La nueva contraseña debe tener al menos 6 caracteres."}), 400
+            target.password_hash = generate_password_hash(nueva_pwd)
+
+        target.es_supremo = False
+        db.session.commit()
+        return jsonify({
+            "status": "success",
+            "mensaje": f"Permisos de {target.nombre} actualizados correctamente.",
+            "admin": _serializar_admin_usuario(target),
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/equipo/<int:target_id>', methods=['DELETE'])
+def api_admin_eliminar_usuario_equipo(target_id):
+    """Exclusivo Admin General Supremo: elimina permanentemente a otro usuario administrador."""
+    try:
+        supremo = _obtener_admin_actual()
+        if not _admin_es_supremo_real(supremo):
+            return jsonify({"status": "error", "mensaje": "Solo el Admin General Supremo puede eliminar usuarios."}), 403
+
+        target = _get_by_id(AdminUsuario, target_id)
+        if not target:
+            return jsonify({"status": "error", "mensaje": "Usuario administrador no encontrado."}), 404
+        if _admin_es_supremo_real(target):
+            return jsonify({"status": "error", "mensaje": "No es posible eliminar la cuenta del Admin General Supremo."}), 400
+
+        correo_del = target.email
+        db.session.delete(target)
+        db.session.commit()
+        return jsonify({
+            "status": "success",
+            "mensaje": f"Cuenta administrativa {correo_del} eliminada permanentemente."
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
 
 
 @app.route('/actualizar_bd_perfil')

@@ -4,7 +4,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Centro de Comando Maestro EN VIVO • Jaydi</title>
+  <title>Panel Administrativo de Jaydi's Express • EN VIVO</title>
   <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;600;700;800;900&display=swap" rel="stylesheet" />
   <script src="https://cdn.socket.io/4.7.5/socket.io.min.js" crossorigin="anonymous"></script>
   <style>
@@ -725,6 +725,74 @@
       to { opacity: 1; transform: translateY(0); }
     }
 
+
+    .admin-user-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 800;
+      background: rgba(255, 255, 255, 0.14);
+      border: 1px solid rgba(255, 255, 255, 0.32);
+      color: #FFFFFF;
+    }
+
+    .admin-user-pill.supremo {
+      background: rgba(240, 125, 0, 0.28);
+      border-color: #FDBA74;
+      color: #FFF7ED;
+    }
+
+    .perm-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+      gap: 8px;
+      margin: 12px 0;
+    }
+
+    .perm-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      background: #F8FAFC;
+      border: 1.5px solid #E2E8F0;
+      border-radius: 11px;
+      padding: 9px 11px;
+      cursor: pointer;
+      font-size: 11.5px;
+      transition: 0.15s;
+    }
+
+    .perm-item:hover {
+      border-color: var(--azul);
+      background: #EFF6FF;
+    }
+
+    .perm-item input[type="checkbox"] {
+      margin-top: 2px;
+      width: 15px;
+      height: 15px;
+      accent-color: var(--azul);
+      cursor: pointer;
+    }
+
+    .perm-chip {
+      display: inline-block;
+      background: #E0E7FF;
+      color: var(--azul);
+      font-size: 10px;
+      font-weight: 700;
+      padding: 3px 7px;
+      border-radius: 7px;
+      margin: 2px 3px 2px 0;
+    }
+
+    .tab-btn.hidden-perm, .hidden-perm {
+      display: none !important;
+    }
+
     @media (max-width: 600px) {
       .grid-cards { grid-template-columns: 1fr; }
       .participants-grid { grid-template-columns: 1fr; }
@@ -737,18 +805,21 @@
   <header>
     <div class="brand-block">
       <h1>
-        Centro de Comando Maestro • Jaydi
+        Panel Administrativo de Jaydi's Express
         <span id="live-status-pill" class="live-pill offline">
           <span class="live-dot"></span>
           <span id="live-status-text">Conectando...</span>
         </span>
+        <span id="admin-user-pill" class="admin-user-pill">Verificando sesión...</span>
       </h1>
       <p id="header-meta">THE JAYDI'S C.A. (J-50836065-6) • Control Total en Vivo: Carreras, Conductores, BNC SNP, Apelaciones, Retiros, Usuarios y Legal</p>
     </div>
     <div class="header-actions">
-      <button class="btn btn-blanco" onclick="sincronizarYLimpiarBD()">🔄 Sincronizar BD</button>
-      <button class="btn btn-rojo" onclick="limpiarCarrerasViejas()">🧹 Limpiar Carreras Viejas</button>
-      <button class="btn btn-naranja" onclick="recargarTodo()">🔃 Actualizar Todo</button>
+      <button id="btn-sync-bd" class="btn btn-blanco hidden-perm" onclick="sincronizarYLimpiarBD()">🔄 Sincronizar BD</button>
+      <button id="btn-limpiar-bd" class="btn btn-rojo hidden-perm" onclick="limpiarCarrerasViejas()">🧹 Limpiar Carreras Viejas</button>
+      <button class="btn btn-naranja" onclick="recargarTodo()">🔃 Actualizar</button>
+      <button class="btn btn-teal" onclick="abrirModalCambiarClave()">🔑 Clave</button>
+      <button class="btn btn-gris" onclick="cerrarSesionAdmin()">🚪 Salir</button>
     </div>
   </header>
 
@@ -760,32 +831,35 @@
 
     <!-- PESTAÑAS DE NAVEGACIÓN -->
     <div class="tabs">
-      <button class="tab-btn active" data-tab="carreras" onclick="cambiarTab('carreras', this)">
+      <button class="tab-btn active" data-tab="carreras" data-perm="carreras" onclick="cambiarTab('carreras', this)">
         📡 Carreras en Vivo <span id="badge-tab-carreras" class="tab-count green">0</span>
       </button>
-      <button class="tab-btn" data-tab="conductores" onclick="cambiarTab('conductores', this)">
+      <button class="tab-btn" data-tab="conductores" data-perm="conductores" onclick="cambiarTab('conductores', this)">
         🏍️🚗 Conductores (KYC) <span id="badge-tab-conductores" class="tab-count">0</span>
       </button>
-      <button class="tab-btn" data-tab="apelaciones" onclick="cambiarTab('apelaciones', this)">
+      <button class="tab-btn" data-tab="apelaciones" data-perm="apelaciones" onclick="cambiarTab('apelaciones', this)">
         ⚖️ Apelaciones <span id="badge-tab-apelaciones" class="tab-count">0</span>
       </button>
-      <button class="tab-btn" data-tab="bnc" onclick="cambiarTab('bnc', this)">
+      <button class="tab-btn" data-tab="bnc" data-perm="bnc" onclick="cambiarTab('bnc', this)">
         💳 Conciliación BNC <span id="badge-tab-bnc" class="tab-count">0</span>
       </button>
-      <button class="tab-btn" data-tab="retiros" onclick="cambiarTab('retiros', this)">
+      <button class="tab-btn" data-tab="retiros" data-perm="retiros" onclick="cambiarTab('retiros', this)">
         🏦 Retiros <span id="badge-tab-retiros" class="tab-count">0</span>
       </button>
-      <button class="tab-btn" data-tab="envios" onclick="cambiarTab('envios', this)">
+      <button class="tab-btn" data-tab="envios" data-perm="envios" onclick="cambiarTab('envios', this)">
         📦 Envíos (S3)
       </button>
-      <button class="tab-btn" data-tab="usuarios" onclick="cambiarTab('usuarios', this)">
+      <button class="tab-btn" data-tab="usuarios" data-perm="usuarios" onclick="cambiarTab('usuarios', this)">
         👥 Usuarios y Bloqueos <span id="badge-tab-usuarios" class="tab-count">0</span>
       </button>
-      <button class="tab-btn" data-tab="legal" onclick="cambiarTab('legal', this)">
+      <button class="tab-btn" data-tab="legal" data-perm="legal" onclick="cambiarTab('legal', this)">
         📜 Legal (T&amp;C)
       </button>
-      <button class="tab-btn" data-tab="mapa_productos" onclick="cambiarTab('mapa_productos', this)">
+      <button class="tab-btn" data-tab="mapa_productos" data-perm="mapa_productos" onclick="cambiarTab('mapa_productos', this)">
         🗺️ Mapa &amp; Express <span id="badge-tab-mapa" class="tab-count">0</span>
+      </button>
+      <button class="tab-btn hidden-perm" data-tab="equipo" data-perm="SOLO_SUPREMO" onclick="cambiarTab('equipo', this)">
+        👑 Equipo Admin
       </button>
     </div>
 
@@ -1027,6 +1101,116 @@
         </form>
       </div>
     </div>
+
+    <!-- 10. EQUIPO ADMIN Y PERMISOS (EXCLUSIVO ADMIN GENERAL SUPREMO) -->
+    <div id="sec-equipo" class="section">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <span class="card-title">👑 Gestión de Equipo Administrativo (Solo Admin Supremo)</span>
+            <p style="font-size:11.5px; color:#64748B; margin-top:2px;">Únicamente tu cuenta suprema puede crear, editar permisos, cambiar claves o eliminar a otros usuarios del panel.</p>
+          </div>
+          <button class="btn btn-azul btn-sm" onclick="cargarEquipoAdmin()">🔃 Actualizar Lista</button>
+        </div>
+
+        <form id="form-nuevo-admin" onsubmit="crearNuevoAdmin(event)" style="background:#F8FAFC; border:1.5px solid #E2E8F0; border-radius:14px; padding:16px; margin-bottom:18px;">
+          <div style="font-size:13.5px; font-weight:800; color:var(--azul); margin-bottom:12px;">➕ Agregar Nuevo Administrador Delegado</div>
+          <div class="form-grid">
+            <div class="form-group">
+              <label>Nombre completo *</label>
+              <input id="nuevo-admin-nombre" type="text" required placeholder="Ej: María Pérez (Operaciones)" />
+            </div>
+            <div class="form-group">
+              <label>Correo electrónico *</label>
+              <input id="nuevo-admin-email" type="email" required placeholder="operador@jaydis.com" />
+            </div>
+            <div class="form-group">
+              <label>Contraseña inicial (mín. 6 caracteres) *</label>
+              <input id="nuevo-admin-password" type="password" required minlength="6" placeholder="••••••••" />
+            </div>
+          </div>
+
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-top:6px;">
+            <span style="font-size:11.5px; font-weight:800; color:var(--azul);">Permisos asignados:</span>
+            <div class="filter-bar">
+              <button type="button" class="btn btn-outline btn-sm" onclick="aplicarPresetPermisos('operaciones')">📡 Preset: Operaciones</button>
+              <button type="button" class="btn btn-outline btn-sm" onclick="aplicarPresetPermisos('finanzas')">💳 Preset: Finanzas/BNC</button>
+              <button type="button" class="btn btn-outline btn-sm" onclick="aplicarPresetPermisos('soporte')">⚖️ Preset: Soporte</button>
+              <button type="button" class="btn btn-outline btn-sm" onclick="aplicarPresetPermisos('todos')">✅ Todos (sin BD)</button>
+              <button type="button" class="btn btn-outline btn-sm" onclick="aplicarPresetPermisos('ninguno')">✕ Limpiar</button>
+            </div>
+          </div>
+
+          <div id="nuevo-admin-permisos" class="perm-grid"></div>
+          <button type="submit" class="btn btn-verde">➕ Crear Usuario Administrativo</button>
+        </form>
+
+        <div id="lista-equipo-admin">
+          <p class="empty-msg">Cargando equipo administrativo...</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL EDITAR PERMISOS DE ADMINISTRADOR -->
+  <div id="modal-editar-admin" class="modal-overlay" onclick="if(event.target.id==='modal-editar-admin') cerrarModalEditarAdmin()">
+    <div class="modal-content" style="max-width:720px;">
+      <div class="modal-header">
+        <h3 id="modal-editar-admin-titulo" style="font-size:15px;">Editar Permisos</h3>
+        <button class="btn btn-rojo btn-sm" onclick="cerrarModalEditarAdmin()">✕ Cerrar</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="edit-admin-id" />
+        <div class="form-grid">
+          <div class="form-group">
+            <label>Nombre</label>
+            <input id="edit-admin-nombre" type="text" />
+          </div>
+          <div class="form-group">
+            <label>Nueva contraseña (opcional, dejar vacío para mantener)</label>
+            <input id="edit-admin-password" type="password" placeholder="Dejar vacío para no cambiar" />
+          </div>
+        </div>
+        <label class="perm-item" style="max-width:260px;">
+          <input id="edit-admin-activo" type="checkbox" checked />
+          <div><strong>Cuenta Activa</strong><br/><span style="color:#64748B;">Desmarca para bloquear su acceso sin borrarlo</span></div>
+        </label>
+        <div style="font-size:12px; font-weight:800; color:var(--azul); margin-top:4px;">Permisos habilitados:</div>
+        <div id="edit-admin-permisos" class="perm-grid"></div>
+        <div style="display:flex; gap:10px; justify-content:flex-end; margin-top:8px;">
+          <button class="btn btn-gris" onclick="cerrarModalEditarAdmin()">Cancelar</button>
+          <button class="btn btn-verde" onclick="guardarEdicionAdmin()">💾 Guardar Cambios</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL CAMBIAR MI CONTRASEÑA -->
+  <div id="modal-cambiar-clave" class="modal-overlay" onclick="if(event.target.id==='modal-cambiar-clave') cerrarModalCambiarClave()">
+    <div class="modal-content" style="max-width:460px;">
+      <div class="modal-header">
+        <h3 style="font-size:15px;">🔑 Cambiar Mi Contraseña</h3>
+        <button class="btn btn-rojo btn-sm" onclick="cerrarModalCambiarClave()">✕ Cerrar</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label>Contraseña actual *</label>
+          <input id="mi-clave-actual" type="password" />
+        </div>
+        <div class="form-group">
+          <label>Nueva contraseña (mín. 6 caracteres) *</label>
+          <input id="mi-clave-nueva" type="password" />
+        </div>
+        <div class="form-group">
+          <label>Confirmar nueva contraseña *</label>
+          <input id="mi-clave-confirmar" type="password" />
+        </div>
+        <div style="display:flex; gap:10px; justify-content:flex-end; margin-top:6px;">
+          <button class="btn btn-gris" onclick="cerrarModalCambiarClave()">Cancelar</button>
+          <button class="btn btn-azul" onclick="guardarMiNuevaClave()">✅ Actualizar Contraseña</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- MODAL DE HISTORIAL, RESEÑAS Y CHATS -->
@@ -1056,7 +1240,26 @@
   <div id="toast-container"></div>
 
   <script>
+    let adminActual = null;
+    let catalogoPermisos = [];
+    let cacheEquipoAdmins = [];
     let tabActiva = 'carreras';
+
+    const _rawFetch = window.fetch.bind(window);
+    window.fetch = async function(input, init) {
+      const resp = await _rawFetch(input, init);
+      if (resp.status === 401 && typeof input === 'string' && !input.includes('/api/admin/auth/')) {
+        window.location.href = '/admin/login';
+      }
+      return resp;
+    };
+
+    function tienePermiso(permKey) {
+      if (!adminActual) return false;
+      if (adminActual.es_supremo) return true;
+      if (permKey === 'SOLO_SUPREMO') return false;
+      return Boolean((adminActual.permisos || {})[permKey]);
+    }
     let filtroCarrerasActual = 'activas';
     let filtroConductoresActual = '';
     let filtroApelacionesActual = 'pendiente';
@@ -1114,6 +1317,11 @@
     }
 
     function cambiarTab(tabId, btn) {
+      const perm = btn?.dataset?.perm;
+      if (perm && !tienePermiso(perm)) {
+        mostrarToast('🔒 No tienes permiso para acceder a esta sección.');
+        return;
+      }
       tabActiva = tabId;
       document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
@@ -1138,6 +1346,7 @@
       }
       else if (tabActiva === 'legal') cargarAuditoriaLegal(filtroLegalActual);
       else if (tabActiva === 'mapa_productos') cargarCorreccionesMapa();
+      else if (tabActiva === 'equipo') cargarEquipoAdmin();
     }
 
     function programarRefrescoLive(mensajeToast = '') {
@@ -2385,9 +2594,292 @@
       cargarTabActiva();
     }
 
-    window.onload = () => {
+    function renderCheckboxesPermisos(containerId, seleccionados = {}) {
+      const cont = document.getElementById(containerId);
+      if (!cont) return;
+      cont.innerHTML = catalogoPermisos.map(p => `
+        <label class="perm-item">
+          <input type="checkbox" data-perm-key="${escapeHtml(p.key)}" ${seleccionados[p.key] ? 'checked' : ''} />
+          <div>
+            <strong>${escapeHtml(p.label)}</strong><br/>
+            <span style="color:#64748B; font-size:10.5px;">${escapeHtml(p.desc)}</span>
+          </div>
+        </label>
+      `).join('');
+    }
+
+    function leerPermisosDeContenedor(containerId) {
+      const out = {};
+      document.querySelectorAll(`#${containerId} input[data-perm-key]`).forEach(cb => {
+        out[cb.dataset.permKey] = cb.checked;
+      });
+      return out;
+    }
+
+    function aplicarPresetPermisos(preset) {
+      const presets = {
+        operaciones: { carreras: true, conductores: true, envios: true, mapa_productos: true },
+        finanzas: { bnc: true, retiros: true, apelaciones: true },
+        soporte: { carreras: true, apelaciones: true, usuarios: true, envios: true },
+        todos: { carreras: true, conductores: true, apelaciones: true, bnc: true, retiros: true, envios: true, usuarios: true, legal: true, mapa_productos: true, mantenimiento: false },
+        ninguno: {}
+      };
+      renderCheckboxesPermisos('nuevo-admin-permisos', presets[preset] || {});
+    }
+
+    async function cargarEquipoAdmin() {
+      if (!adminActual || !adminActual.es_supremo) return;
+      const cont = document.getElementById('lista-equipo-admin');
+      try {
+        const res = await fetch('/api/admin/equipo');
+        const data = await res.json();
+        if (!res.ok) {
+          cont.innerHTML = `<p class="empty-msg">${escapeHtml(data.mensaje || 'Acceso denegado')}</p>`;
+          return;
+        }
+        if (Array.isArray(data.catalogo_permisos)) {
+          catalogoPermisos = data.catalogo_permisos;
+          if (!document.querySelector('#nuevo-admin-permisos input')) {
+            aplicarPresetPermisos('operaciones');
+          }
+        }
+        cacheEquipoAdmins = data.admins || [];
+        if (cacheEquipoAdmins.length === 0) {
+          cont.innerHTML = '<p class="empty-msg">No hay cuentas administrativas.</p>';
+          return;
+        }
+
+        const labelMap = {};
+        catalogoPermisos.forEach(p => { labelMap[p.key] = p.label; });
+
+        cont.innerHTML = `
+          <div class="table-wrap">
+            <table class="admin-table">
+              <thead>
+                <tr>
+                  <th>Administrador</th>
+                  <th>Rol / Estado</th>
+                  <th>Permisos Activos</th>
+                  <th>Último Acceso</th>
+                  <th>Acciones</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${cacheEquipoAdmins.map(a => {
+                  const permsActivos = Object.entries(a.permisos || {})
+                    .filter(([, v]) => Boolean(v))
+                    .map(([k]) => `<span class="perm-chip">${escapeHtml(labelMap[k] || k)}</span>`)
+                    .join('');
+                  return `
+                    <tr>
+                      <td>
+                        <strong>${escapeHtml(a.nombre)}</strong><br/>
+                        <span style="color:#64748B;">${escapeHtml(a.email)}</span>
+                      </td>
+                      <td>
+                        ${a.es_supremo
+                          ? '<span class="badge badge-pending" style="background:#FFEDD5; color:#9A3412;">👑 ADMIN SUPREMO</span>'
+                          : '<span class="badge badge-activo">🛡️ Delegado</span>'
+                        }<br/>
+                        <span class="badge ${a.activo ? 'badge-approved' : 'badge-suspended'}" style="margin-top:4px;">
+                          ${a.activo ? 'Activo' : 'Desactivado'}
+                        </span>
+                      </td>
+                      <td>
+                        ${a.es_supremo
+                          ? '<span class="badge badge-approved">Control Total + Crear/Borrar Admins</span>'
+                          : (permsActivos || '<span style="color:#94A3B8;">Sin permisos</span>')
+                        }
+                      </td>
+                      <td>${escapeHtml(a.ultimo_acceso_ve)}</td>
+                      <td>
+                        ${a.es_supremo
+                          ? '<span style="font-size:11px; color:#64748B; font-weight:700;">🔒 Protegido</span>'
+                          : `<div style="display:flex; gap:6px; flex-wrap:wrap;">
+                               <button class="btn btn-azul btn-sm" onclick="abrirModalEditarAdmin(${a.id})">✏️ Permisos / Clave</button>
+                               <button class="btn btn-rojo btn-sm" onclick="eliminarAdminEquipo(${a.id}, '${escapeHtml(a.email)}')">🗑️ Eliminar</button>
+                             </div>`
+                        }
+                      </td>
+                    </tr>`;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>`;
+      } catch (e) {
+        cont.innerHTML = '<p class="empty-msg">Error cargando equipo administrativo.</p>';
+      }
+    }
+
+    async function crearNuevoAdmin(e) {
+      e.preventDefault();
+      const nombre = (document.getElementById('nuevo-admin-nombre').value || '').trim();
+      const email = (document.getElementById('nuevo-admin-email').value || '').trim().toLowerCase();
+      const password = (document.getElementById('nuevo-admin-password').value || '').trim();
+      const permisos = leerPermisosDeContenedor('nuevo-admin-permisos');
+
+      const res = await fetch('/api/admin/equipo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nombre, email, password, permisos })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.mensaje || 'No se pudo crear el administrador.');
+        return;
+      }
+      mostrarToast('✅ ' + (data.mensaje || 'Administrador creado'));
+      document.getElementById('form-nuevo-admin').reset();
+      aplicarPresetPermisos('operaciones');
+      cargarEquipoAdmin();
+    }
+
+    function abrirModalEditarAdmin(adminId) {
+      const adm = cacheEquipoAdmins.find(a => a.id === adminId);
+      if (!adm) return;
+      document.getElementById('edit-admin-id').value = adm.id;
+      document.getElementById('modal-editar-admin-titulo').textContent = `Editar: ${adm.nombre} (${adm.email})`;
+      document.getElementById('edit-admin-nombre').value = adm.nombre;
+      document.getElementById('edit-admin-password').value = '';
+      document.getElementById('edit-admin-activo').checked = Boolean(adm.activo);
+      renderCheckboxesPermisos('edit-admin-permisos', adm.permisos || {});
+      document.getElementById('modal-editar-admin').classList.add('open');
+    }
+
+    function cerrarModalEditarAdmin() {
+      document.getElementById('modal-editar-admin').classList.remove('open');
+    }
+
+    async function guardarEdicionAdmin() {
+      const id = Number(document.getElementById('edit-admin-id').value);
+      const nombre = (document.getElementById('edit-admin-nombre').value || '').trim();
+      const nueva_password = (document.getElementById('edit-admin-password').value || '').trim();
+      const activo = document.getElementById('edit-admin-activo').checked;
+      const permisos = leerPermisosDeContenedor('edit-admin-permisos');
+
+      const res = await fetch(`/api/admin/equipo/${id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nombre, activo, permisos, nueva_password })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.mensaje || 'Error guardando cambios');
+        return;
+      }
+      cerrarModalEditarAdmin();
+      mostrarToast('✅ ' + (data.mensaje || 'Permisos actualizados'));
+      cargarEquipoAdmin();
+    }
+
+    async function eliminarAdminEquipo(id, email) {
+      if (!confirm(`¿Seguro que deseas ELIMINAR permanentemente el acceso administrativo de ${email}?`)) return;
+      const res = await fetch(`/api/admin/equipo/${id}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.mensaje || 'No se pudo eliminar');
+        return;
+      }
+      mostrarToast('🗑️ ' + (data.mensaje || 'Usuario eliminado'));
+      cargarEquipoAdmin();
+    }
+
+    function abrirModalCambiarClave() {
+      document.getElementById('mi-clave-actual').value = '';
+      document.getElementById('mi-clave-nueva').value = '';
+      document.getElementById('mi-clave-confirmar').value = '';
+      document.getElementById('modal-cambiar-clave').classList.add('open');
+    }
+
+    function cerrarModalCambiarClave() {
+      document.getElementById('modal-cambiar-clave').classList.remove('open');
+    }
+
+    async function guardarMiNuevaClave() {
+      const password_actual = (document.getElementById('mi-clave-actual').value || '').trim();
+      const password_nueva = (document.getElementById('mi-clave-nueva').value || '').trim();
+      const confirmar = (document.getElementById('mi-clave-confirmar').value || '').trim();
+      if (password_nueva.length < 6) {
+        alert('La nueva contraseña debe tener al menos 6 caracteres.');
+        return;
+      }
+      if (password_nueva !== confirmar) {
+        alert('Las nuevas contraseñas no coinciden.');
+        return;
+      }
+      const res = await fetch('/api/admin/auth/cambiar_clave', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password_actual, password_nueva })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.mensaje || 'No se pudo actualizar la contraseña');
+        return;
+      }
+      cerrarModalCambiarClave();
+      mostrarToast('🔑 ' + (data.mensaje || 'Contraseña actualizada'));
+    }
+
+    async function cerrarSesionAdmin() {
+      await fetch('/api/admin/auth/logout', { method: 'POST' });
+      window.location.href = '/admin/login';
+    }
+
+    async function inicializarSesionYPermisos() {
+      try {
+        const res = await fetch('/api/admin/auth/me');
+        if (!res.ok) {
+          window.location.href = '/admin/login';
+          return false;
+        }
+        const data = await res.json();
+        adminActual = data.admin;
+        catalogoPermisos = data.catalogo_permisos || [];
+
+        const pill = document.getElementById('admin-user-pill');
+        if (adminActual.es_supremo) {
+          pill.classList.add('supremo');
+          pill.textContent = `👑 Admin Supremo • ${adminActual.email}`;
+        } else {
+          pill.textContent = `🛡️ ${adminActual.nombre} (${adminActual.email})`;
+        }
+
+        if (tienePermiso('mantenimiento')) {
+          document.getElementById('btn-sync-bd').classList.remove('hidden-perm');
+          document.getElementById('btn-limpiar-bd').classList.remove('hidden-perm');
+        }
+
+        let primeraTabBtn = null;
+        document.querySelectorAll('.tab-btn[data-perm]').forEach(btn => {
+          const perm = btn.dataset.perm;
+          if (tienePermiso(perm)) {
+            btn.classList.remove('hidden-perm');
+            if (!primeraTabBtn) primeraTabBtn = btn;
+          } else {
+            btn.classList.add('hidden-perm');
+          }
+        });
+
+        if (adminActual.es_supremo) {
+          aplicarPresetPermisos('operaciones');
+        }
+
+        if (primeraTabBtn) {
+          cambiarTab(primeraTabBtn.dataset.tab, primeraTabBtn);
+        }
+        return true;
+      } catch (e) {
+        window.location.href = '/admin/login';
+        return false;
+      }
+    }
+
+    window.onload = async () => {
+      const ok = await inicializarSesionYPermisos();
+      if (!ok) return;
       iniciarSocketAdminVivo();
-      recargarTodo();
+      cargarResumenEjecutivo();
       setInterval(() => {
         cargarResumenEjecutivo();
         if (tabActiva === 'carreras' || tabActiva === 'bnc') {
