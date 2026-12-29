@@ -235,6 +235,7 @@ def _serializar_oferta_precio(o):
     return {
         "id": o.id,
         "pedido_id": o.pedido_id,
+        "cliente_id": (_get_by_id(Pedido, o.pedido_id).id_usuario if _get_by_id(Pedido, o.pedido_id) else None),
         "conductor_id": o.conductor_id,
         "conductor_nombre": cond.nombre if cond else "Conductor",
         "conductor_promedio": promedio,
@@ -346,10 +347,18 @@ def _segundos_restantes_pago(meta):
         return 0
 
 
-def _expirar_pagos_bnc_vencidos():
-    """Libera automáticamente carreras en esperando_pago cuyo límite de 10 minutos venció."""
+_ULTIMA_EXPIRACION_TS = 0.0
+_EXPIRACION_THROTTLE_SEG = 30.0
+
+
+def _expirar_pagos_bnc_vencidos(forzar=False):
+    """Libera automáticamente carreras en esperando_pago/pendiente/agendado vencidas (con throttle de 30s para no saturar Neon)."""
+    global _ULTIMA_EXPIRACION_TS
     try:
         ahora_ts = datetime.utcnow().timestamp()
+        if not forzar and (ahora_ts - _ULTIMA_EXPIRACION_TS) < _EXPIRACION_THROTTLE_SEG:
+            return
+        _ULTIMA_EXPIRACION_TS = ahora_ts
         pendientes = Pedido.query.filter_by(estado='esperando_pago').all()
         expirados = []
         for p in pendientes:
@@ -646,6 +655,69 @@ def _enviar_push_a_usuario(usuario, titulo, cuerpo, tipo='aviso', data_extra=Non
         rol_destino=rol_destino,
     )
     return ok
+
+def _despachar_push_async(user_id, titulo, cuerpo, tipo='aviso', data_extra=None, rol_destino='conductor'):
+    """Envía Push FCM en segundo plano para nunca bloquear la respuesta HTTP al teléfono."""
+    if not FCM_ACTIVO or not user_id:
+        return
+    try:
+        uid = int(user_id)
+    except (ValueError, TypeError):
+        return
+    extra_copia = dict(data_extra) if isinstance(data_extra, dict) else None
+
+    def _tarea():
+        with app.app_context():
+            try:
+                u = _get_by_id(Usuario, uid)
+                if u:
+                    _enviar_push_a_usuario(
+                        u,
+                        titulo=titulo,
+                        cuerpo=cuerpo,
+                        tipo=tipo,
+                        data_extra=extra_copia,
+                        rol_destino=rol_destino,
+                    )
+            except Exception as exc:
+                print(f"⚠️ Error en push async a usuario #{uid}: {exc}", flush=True)
+            finally:
+                db.session.remove()
+
+    try:
+        socketio.start_background_task(_tarea)
+    except Exception:
+        pass
+
+
+def _despachar_nueva_carrera_fcm_async(pedido_id, tipo_vehiculo, distancia_km, origen, destino, total_usd):
+    """Despacha notificaciones Push FCM de nueva carrera en segundo plano (HTTP 201 responde en <150ms)."""
+    if not FCM_ACTIVO or not pedido_id:
+        return
+
+    def _tarea():
+        with app.app_context():
+            try:
+                p = _get_by_id(Pedido, pedido_id)
+                if p:
+                    _notificar_conductores_nueva_carrera(
+                        p,
+                        tipo_vehiculo=tipo_vehiculo,
+                        distancia_km=distancia_km,
+                        origen=origen,
+                        destino=destino,
+                        total_usd=total_usd,
+                    )
+            except Exception as exc:
+                print(f"⚠️ Error en push async nueva carrera #{pedido_id}: {exc}", flush=True)
+            finally:
+                db.session.remove()
+
+    try:
+        socketio.start_background_task(_tarea)
+    except Exception:
+        pass
+
 
 
 
@@ -3487,9 +3559,17 @@ def obtener_todos_conductores():
         for c in conductores:
             u = _get_by_id(Usuario, c.user_id)
             veh_estado = _estado_vehiculos_conductor(c, u)
+            carrera_act = _obtener_carrera_activa_conductor(c.user_id) if u else None
+            califs_c = [
+                int(p.calificacion_conductor)
+                for p in Pedido.query.filter_by(repartidor_id=c.user_id, estado='entregado').all()
+                if p.calificacion_conductor is not None
+            ] if u else []
+            prom_estrellas = round(sum(califs_c) / len(califs_c), 2) if califs_c else 5.0
             resultado.append({
                 "conductor_id": c.id,
                 "user_id": c.user_id,
+                "email": (u.email or "") if u else "",
                 "nombres": c.nombres,
                 "apellidos": c.apellidos,
                 "cedula_texto": c.cedula_texto,
@@ -3497,6 +3577,11 @@ def obtener_todos_conductores():
                 "direccion": c.direccion,
                 "anio_vehiculo": c.anio_vehiculo,
                 "estado": c.estado,
+                "en_linea": bool(getattr(u, 'en_linea', True)) if u else False,
+                "ultima_conexion_ve": utc_a_venezuela_str(u.ultima_conexion) if (u and u.ultima_conexion) else "",
+                "carrera_activa_id": carrera_act.id if carrera_act else None,
+                "promedio_estrellas": prom_estrellas,
+                "total_calificaciones": len(califs_c),
                 "tipo_vehiculo": c.tipo_vehiculo or "moto",
                 "vehiculo_activo": veh_estado["vehiculo_activo"],
                 "placa_moto": veh_estado["placa_moto"],
@@ -3505,15 +3590,15 @@ def obtener_todos_conductores():
                 "carro_aprobado": veh_estado["carro_aprobado"],
                 "moto_pendiente": veh_estado["moto_pendiente"],
                 "carro_pendiente": veh_estado["carro_pendiente"],
-                "tipo_casco": c.tipo_casco or "No aplica",
+                "tipo_casco": (c.tipo_casco or "").strip(),
                 "cascos_buen_estado": bool(c.cascos_buen_estado),
                 "viajes_completados": u.viajes_completados if u else 0,
                 "saldo_wallet_usd": _calcular_saldo_contable_conductor(c.user_id) if u else 0.0,
                 "cuenta_suspendida": bool(getattr(u, 'cuenta_suspendida', False)) if u else False,
                 "motivo_suspension": (u.motivo_suspension or "") if u else "",
-                "banco_pago": c.banco_pago or "No registrado",
-                "cedula_pago": c.cedula_pago or "No registrado",
-                "telefono_pago": c.telefono_pago or "No registrado",
+                "banco_pago": (c.banco_pago or "").strip(),
+                "cedula_pago": (c.cedula_pago or "").strip(),
+                "telefono_pago": (c.telefono_pago or "").strip(),
                 "acepto_terminos_conductor": bool(getattr(c, 'acepto_terminos_conductor', False)),
                 "terminos_conductor_version": getattr(c, 'terminos_conductor_version', None) or "",
                 "terminos_conductor_aceptados_at": utc_a_venezuela_str(c.terminos_conductor_aceptados_at) if getattr(c, 'terminos_conductor_aceptados_at', None) else "",
@@ -4602,8 +4687,8 @@ def solicitar_viaje_o_envio():
                 'latitud_destino': lat_destino,
                 'longitud_destino': lon_destino
             })
-            _notificar_conductores_nueva_carrera(
-                nuevo_viaje,
+            _despachar_nueva_carrera_fcm_async(
+                nuevo_viaje.id,
                 tipo_vehiculo=tipo_vehiculo,
                 distancia_km=distancia_km_num,
                 origen=origen_texto,
@@ -5012,8 +5097,8 @@ def completar_viaje_driver():
                 if propina_acreditada > 0
                 else f"El viaje hacia {destino_limpio} con {nombre_cliente} ha terminado. Ya puedes aceptar otra carrera."
             )
-            _enviar_push_a_usuario(
-                conductor_u,
+            _despachar_push_async(
+                conductor_u.id,
                 titulo="🏁 ¡Viaje culminado!",
                 cuerpo=cuerpo_fin,
                 tipo="viaje_culminado",
@@ -5637,8 +5722,15 @@ def aceptar_pedido(pedido_id=None):
                 else ""
             )
 
+            socketio.emit('pedido_tomado', {
+                'pedido_id': pedido.id,
+                'repartidor_id': repartidor.id,
+                'cliente_id': pedido.id_usuario,
+                'estado': nuevo_estado,
+            })
+
             if requiere_pago_bnc:
-                socketio.emit('viaje_esperando_pago', {
+                payload_espera = {
                     'pedido_id': pedido.id,
                     'cliente_id': pedido.id_usuario,
                     'repartidor_id': repartidor.id,
@@ -5650,10 +5742,12 @@ def aceptar_pedido(pedido_id=None):
                     'distancia_conductor_km': dist_cond_vial,
                     'eta_conductor_min': eta_cond_min,
                     'aceptado_zona_extendida': aceptado_ext,
-                })
+                }
+                socketio.emit('viaje_esperando_pago', payload_espera)
+                socketio.emit('viaje_esperando_pago', payload_espera, room=f"pedido_{pedido.id}")
                 if cliente:
-                    _enviar_push_a_usuario(
-                        cliente,
+                    _despachar_push_async(
+                        cliente.id,
                         titulo="💳 ¡Conductor asignado! Completa tu Pago Móvil BNC",
                         cuerpo=f"{nombre_cond_formal} aceptó tu viaje #{pedido.id}{texto_dist_cli}. Transfiere Bs. {monto_ves_congelado:,.2f} al 0422-3344991 (BNC) en {MINUTOS_EXPIRACION_PAGO_BNC} min.",
                         tipo="viaje_esperando_pago",
@@ -5666,9 +5760,18 @@ def aceptar_pedido(pedido_id=None):
                         rol_destino="cliente",
                     )
             else:
+                payload_acept = {
+                    'pedido_id': pedido.id,
+                    'cliente_id': pedido.id_usuario,
+                    'repartidor_id': repartidor.id,
+                    'repartidor_nombre': repartidor.nombre,
+                    'estado': nuevo_estado,
+                }
+                socketio.emit('viaje_aceptado', payload_acept)
+                socketio.emit('viaje_aceptado', payload_acept, room=f"pedido_{pedido.id}")
                 if cliente:
-                    _enviar_push_a_usuario(
-                        cliente,
+                    _despachar_push_async(
+                        cliente.id,
                         titulo="🚗 ¡Conductor asignado en Jaydi!",
                         cuerpo=f"{nombre_cond_formal} aceptó tu viaje #{pedido.id} y ya va en camino.",
                         tipo="viaje_aceptado",
@@ -5785,12 +5888,15 @@ def actualizar_ubicacion_post():
                 usuario.longitud = datos.get('longitud')
             db.session.commit()
 
-            socketio.emit('ubicacion_tiempo_real', {
+            payload_ubi = {
                 'id_pedido': pedido.id,
+                'pedido_id': pedido.id,
                 'latitud': pedido.latitud_actual,
                 'longitud': pedido.longitud_actual,
                 'estado': pedido.estado
-            })
+            }
+            socketio.emit('ubicacion_tiempo_real', payload_ubi, room=f"pedido_{pedido.id}")
+            socketio.emit('ubicacion_tiempo_real', payload_ubi)
             return jsonify({"status": "ok", "mensaje": "Ubicación actualizada"}), 200
         return jsonify({"mensaje": "Pedido no encontrado"}), 404
     except Exception as e:
@@ -7307,19 +7413,16 @@ def _aprobar_pedido_con_transaccion_bnc(pedido, tx, origen_conciliacion="SNP_AUT
             print(f"⚠️ Aviso push pedido tienda #{pedido.id}: {e_push}", flush=True)
     else:
         if pedido.repartidor_id:
-            cond_u = _get_by_id(Usuario, pedido.repartidor_id)
-            if cond_u:
-                _enviar_push_a_usuario(
-                    cond_u,
-                    titulo="✅ ¡Pago BNC confirmado • Inicia el viaje!",
-                    cuerpo=f"Pago Móvil de Bs. {float(tx.monto or 0.0):,.2f} verificado para carrera #{pedido.id}. Ya puedes salir a buscar al cliente.",
-                    tipo="pago_bnc_aprobado",
-                    data_extra={'pedido_id': pedido.id, 'referencia': tx.referencia},
-                )
-        cli_u = _get_by_id(Usuario, pedido.id_usuario)
-        if cli_u:
-            _enviar_push_a_usuario(
-                cli_u,
+            _despachar_push_async(
+                pedido.repartidor_id,
+                titulo="✅ ¡Pago BNC confirmado • Inicia el viaje!",
+                cuerpo=f"Pago Móvil de Bs. {float(tx.monto or 0.0):,.2f} verificado para carrera #{pedido.id}. Ya puedes salir a buscar al cliente.",
+                tipo="pago_bnc_aprobado",
+                data_extra={'pedido_id': pedido.id, 'referencia': tx.referencia},
+            )
+        if pedido.id_usuario:
+            _despachar_push_async(
+                pedido.id_usuario,
                 titulo="✅ ¡Pago Móvil BNC aprobado!",
                 cuerpo=f"Recibimos Bs. {float(tx.monto or 0.0):,.2f} (Ref: {tx.referencia[-6:]}). Tu conductor ya va en camino.",
                 tipo="pago_bnc_aprobado",
@@ -10341,8 +10444,8 @@ def proponer_oferta_precio_conductor():
         if cli:
             nombre_cond = _formatear_nombre_con_genero(repartidor.nombre, repartidor.sexo)
             dist_txt = f" (a {dist_vial_c:.1f} km • ~{eta_min_c} min)" if (dist_vial_c and eta_min_c) else ""
-            _enviar_push_a_usuario(
-                cli,
+            _despachar_push_async(
+                cli.id,
                 titulo=f"🤝 Propuesta de precio: ${monto_ofertado:.2f}",
                 cuerpo=f"{nombre_cond}{dist_txt} propone ${monto_ofertado:.2f} para tu viaje #{pedido.id}. Abre Jaydi para aceptar o mantener el tabulador (${tarifa_tab:.2f}).",
                 tipo="nueva_oferta_precio",
@@ -10428,8 +10531,8 @@ def responder_oferta_precio_cliente():
             })
 
             if conductor:
-                _enviar_push_a_usuario(
-                    conductor,
+                _despachar_push_async(
+                    conductor.id,
                     titulo="ℹ️ El cliente mantuvo el tabulador",
                     cuerpo=f"El cliente del viaje #{pedido.id} prefirió mantener la tarifa de ${tarifa_tab:.2f}. Puedes aceptarla en el Radar si lo deseas.",
                     tipo="oferta_rechazada",
@@ -10510,8 +10613,15 @@ def responder_oferta_precio_cliente():
 
         db.session.commit()
 
+        socketio.emit('pedido_tomado', {
+            'pedido_id': pedido.id,
+            'repartidor_id': conductor.id,
+            'cliente_id': pedido.id_usuario,
+            'estado': nuevo_estado,
+        })
+
         if requiere_pago_bnc:
-            socketio.emit('viaje_esperando_pago', {
+            payload_of_esp = {
                 'pedido_id': pedido.id,
                 'cliente_id': pedido.id_usuario,
                 'repartidor_id': conductor.id,
@@ -10522,10 +10632,22 @@ def responder_oferta_precio_cliente():
                 'segundos_restantes': MINUTOS_EXPIRACION_PAGO_BNC * 60,
                 'distancia_conductor_km': oferta.distancia_conductor_km,
                 'eta_conductor_min': oferta.eta_conductor_min,
-            })
+            }
+            socketio.emit('viaje_esperando_pago', payload_of_esp)
+            socketio.emit('viaje_esperando_pago', payload_of_esp, room=f"pedido_{pedido.id}")
+        else:
+            payload_of_acc = {
+                'pedido_id': pedido.id,
+                'cliente_id': pedido.id_usuario,
+                'repartidor_id': conductor.id,
+                'repartidor_nombre': conductor.nombre,
+                'estado': nuevo_estado,
+            }
+            socketio.emit('viaje_aceptado', payload_of_acc)
+            socketio.emit('viaje_aceptado', payload_of_acc, room=f"pedido_{pedido.id}")
 
-        _enviar_push_a_usuario(
-            conductor,
+        _despachar_push_async(
+            conductor.id,
             titulo=f"✅ ¡Oferta de ${precio_acordado:.2f} aceptada!",
             cuerpo=(
                 f"El cliente aceptó tu precio de ${precio_acordado:.2f} en el viaje #{pedido.id}. Esperando Pago Móvil BNC (Bs. {monto_ves_congelado:,.2f})."
@@ -10572,7 +10694,7 @@ def admin_limpiar_pedidos_viejos():
         datos = request.get_json(silent=True) or {}
         modo = str(datos.get('modo') or 'todos').strip().lower()
 
-        _expirar_pagos_bnc_vencidos()
+        _expirar_pagos_bnc_vencidos(forzar=True)
 
         if modo == 'solo_obsoletos':
             limite_pend = datetime.utcnow() - timedelta(minutes=MINUTOS_EXPIRACION_PENDIENTE)
@@ -10665,6 +10787,359 @@ def admin_limpiar_pedidos_viejos():
         db.session.rollback()
         print("ERROR EN /api/admin/pedidos/limpiar_viejos:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+
+
+# ==============================================================================
+# --- PANEL ADMIN EN VIVO: RESUMEN EJECUTIVO KPI + MONITOR DE CARRERAS TOTAL ---
+# ==============================================================================
+
+@app.route('/api/admin/dashboard/resumen', methods=['GET'])
+def admin_dashboard_resumen_vivo():
+    """KPIs globales en tiempo real de toda la operación de THE JAYDI'S C.A."""
+    try:
+        _expirar_pagos_bnc_vencidos()
+        tasa_bcv, fuente_bcv = obtener_tasa_bcv_actual()
+        ahora_ve = ahora_venezuela()
+        inicio_hoy_ve = ahora_ve.replace(hour=0, minute=0, second=0, microsecond=0)
+        inicio_hoy_utc = inicio_hoy_ve + timedelta(hours=4)
+
+        todos_pedidos = Pedido.query.all()
+
+        buscando = 0
+        esperando_pago = 0
+        en_camino = 0
+        agendados = 0
+        verif_tienda = 0
+        carreras_hoy_entregadas = 0
+        carreras_hoy_canceladas = 0
+        volumen_hoy_usd = 0.0
+        comision_hoy_usd = 0.0
+        volumen_total_usd = 0.0
+        comision_total_usd = 0.0
+        propinas_total_usd = 0.0
+        neto_cond_total_usd = 0.0
+        conductores_ocupados_ids = set()
+
+        for p in todos_pedidos:
+            est = (p.estado or '').strip().lower()
+            if est in ('pendiente', 'listo_para_entrega'):
+                buscando += 1
+            elif est == 'esperando_pago':
+                esperando_pago += 1
+                if p.repartidor_id:
+                    conductores_ocupados_ids.add(p.repartidor_id)
+            elif est in ('aceptado', 'en camino'):
+                en_camino += 1
+                if p.repartidor_id:
+                    conductores_ocupados_ids.add(p.repartidor_id)
+            elif est == 'agendado':
+                agendados += 1
+            elif est == 'verificando_pago':
+                verif_tienda += 1
+            elif est == 'entregado':
+                bruto = float(p.total or 0.0)
+                com = float(p.comision_usd or (bruto * COMISION_PLATAFORMA_PCT / 100.0))
+                neto = float(p.neto_conductor_usd or (bruto - com))
+                prop = float(p.propina_usd or 0.0)
+                volumen_total_usd += bruto
+                comision_total_usd += com
+                neto_cond_total_usd += neto
+                propinas_total_usd += prop
+                dt_ref = p.fecha_culminacion or p.fecha_creacion
+                if dt_ref and dt_ref >= inicio_hoy_utc:
+                    carreras_hoy_entregadas += 1
+                    volumen_hoy_usd += bruto
+                    comision_hoy_usd += com
+            elif est == 'cancelado':
+                if p.fecha_creacion and p.fecha_creacion >= inicio_hoy_utc:
+                    carreras_hoy_canceladas += 1
+
+        activas_total = buscando + esperando_pago + en_camino + agendados + verif_tienda
+
+        total_usuarios = Usuario.query.count()
+        usuarios_suspendidos = Usuario.query.filter(Usuario.cuenta_suspendida.is_(True)).count()
+        conductores_aprobados = Conductor.query.filter_by(estado='approved').count()
+        conductores_kyc_pendientes = Conductor.query.filter(
+            or_(
+                Conductor.estado == 'pending',
+                Conductor.moto_pendiente.is_(True),
+                Conductor.carro_pendiente.is_(True),
+            )
+        ).count()
+        conductores_en_linea = Usuario.query.filter(
+            Usuario.verificado.is_(True),
+            or_(Usuario.en_linea.is_(True), Usuario.en_linea.is_(None)),
+            or_(Usuario.cuenta_suspendida.is_(False), Usuario.cuenta_suspendida.is_(None)),
+        ).count()
+
+        retiros_pend = SolicitudRetiro.query.filter_by(estado='pendiente').all()
+        retiros_pend_usd = round(sum(float(r.monto_usd or 0.0) for r in retiros_pend), 2)
+
+        apel_pend = Apelacion.query.filter_by(estado='pendiente').count()
+        apel_por_pagar = Apelacion.query.filter_by(estado='aprobada_por_pagar').all()
+        reembolsos_por_pagar_usd = round(sum(float(a.monto_reembolso_usd or 0.0) for a in apel_por_pagar), 2)
+
+        bnc_sin_conciliar = TransaccionBNC.query.filter(
+            TransaccionBNC.ambiente == 'PROD',
+            TransaccionBNC.pedido_id.is_(None)
+        ).count()
+
+        bloqueos_activos = BloqueoUsuario.query.filter(BloqueoUsuario.activo.is_(True)).count()
+        ofertas_pendientes = OfertaPrecio.query.filter_by(estado='pendiente').count()
+        mapa_corr_pend = LugarVerificado.query.filter(LugarVerificado.aprobado.is_(False)).count()
+
+        return jsonify({
+            "status": "success",
+            "hora_ve": ahora_ve.strftime("%d/%m/%Y %I:%M:%S %p"),
+            "tasa_bcv": round(float(tasa_bcv or 0.0), 4),
+            "fuente_bcv": fuente_bcv,
+            "fcm_activo": bool(FCM_ACTIVO),
+            "strict_compliance": bool(JAYDI_STRICT_COMPLIANCE),
+            "operaciones": {
+                "activas_total": activas_total,
+                "buscando_conductor": buscando,
+                "esperando_pago_bnc": esperando_pago,
+                "en_camino": en_camino,
+                "agendados": agendados,
+                "verificando_pago_tienda": verif_tienda,
+                "ofertas_precio_pendientes": ofertas_pendientes,
+                "carreras_hoy_entregadas": carreras_hoy_entregadas,
+                "carreras_hoy_canceladas": carreras_hoy_canceladas,
+            },
+            "flota": {
+                "total_usuarios": total_usuarios,
+                "usuarios_suspendidos": usuarios_suspendidos,
+                "conductores_aprobados": conductores_aprobados,
+                "conductores_en_linea": conductores_en_linea,
+                "conductores_ocupados": len(conductores_ocupados_ids),
+                "conductores_kyc_pendientes": conductores_kyc_pendientes,
+            },
+            "finanzas": {
+                "comision_pct": COMISION_PLATAFORMA_PCT,
+                "volumen_hoy_usd": round(volumen_hoy_usd, 2),
+                "comision_hoy_usd": round(comision_hoy_usd, 2),
+                "volumen_total_usd": round(volumen_total_usd, 2),
+                "comision_total_usd": round(comision_total_usd, 2),
+                "neto_conductores_total_usd": round(neto_cond_total_usd, 2),
+                "propinas_total_usd": round(propinas_total_usd, 2),
+            },
+            "alertas": {
+                "kyc_pendientes": conductores_kyc_pendientes,
+                "apelaciones_pendientes": apel_pend,
+                "apelaciones_por_pagar": len(apel_por_pagar),
+                "reembolsos_por_pagar_usd": reembolsos_por_pagar_usd,
+                "retiros_pendientes": len(retiros_pend),
+                "retiros_pendientes_usd": retiros_pend_usd,
+                "bnc_sin_conciliar": bnc_sin_conciliar,
+                "pagos_tienda_pendientes": verif_tienda,
+                "bloqueos_activos": bloqueos_activos,
+                "mapa_correcciones_pendientes": mapa_corr_pend,
+            },
+        }), 200
+    except Exception as e:
+        print("ERROR EN /api/admin/dashboard/resumen:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/carreras', methods=['GET'])
+def admin_listar_todas_las_carreras():
+    """Monitor completo en vivo de TODAS las carreras (activas e históricas) con cliente, chofer, pago, ofertas y ruta."""
+    try:
+        _expirar_pagos_bnc_vencidos()
+        filtro = str(request.args.get('filtro') or 'activas').strip().lower()
+        q_txt = str(request.args.get('q') or '').strip().lower()
+
+        query = Pedido.query
+        if filtro == 'activas':
+            query = query.filter(
+                Pedido.estado.in_(['pendiente', 'listo_para_entrega', 'esperando_pago', 'aceptado', 'en camino', 'agendado', 'verificando_pago'])
+            )
+        elif filtro == 'pendiente':
+            query = query.filter(Pedido.estado.in_(['pendiente', 'listo_para_entrega']))
+        elif filtro == 'esperando_pago':
+            query = query.filter(Pedido.estado == 'esperando_pago')
+        elif filtro == 'en_camino':
+            query = query.filter(Pedido.estado.in_(['aceptado', 'en camino']))
+        elif filtro == 'agendado':
+            query = query.filter(Pedido.estado == 'agendado')
+        elif filtro == 'entregado':
+            query = query.filter(Pedido.estado == 'entregado')
+        elif filtro == 'cancelado':
+            query = query.filter(Pedido.estado == 'cancelado')
+
+        pedidos = query.order_by(Pedido.fecha_creacion.desc()).limit(150).all()
+        ahora_utc = datetime.utcnow()
+        resultado = []
+
+        for p in pedidos:
+            cli = _get_by_id(Usuario, p.id_usuario)
+            rep = _get_by_id(Usuario, p.repartidor_id) if p.repartidor_id else None
+            cond_perfil = Conductor.query.filter_by(user_id=p.repartidor_id).first() if p.repartidor_id else None
+            meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
+            envio_info = _extraer_datos_envio_pedido(p)
+            veh_tipo = _extraer_tipo_vehiculo_pedido(p)
+            dist_km = _extraer_distancia_km_pedido(p)
+            metodo_p = str(meta.get('metodo') or meta.get('metodo_pago') or 'Pago Móvil BNC')
+            es_efec = es_metodo_efectivo(metodo_p)
+            origen = str(meta.get('origen') or 'Ubicación del cliente')
+            destino = str(meta.get('destino') or p.direccion_entrega or '')
+            cli_nombre = f"{cli.nombre} {cli.apellido or ''}".strip() if cli else f"Cliente #{p.id_usuario}"
+            rep_nombre = f"{rep.nombre} {rep.apellido or ''}".strip() if rep else ""
+
+            placa_rep = ""
+            if cond_perfil:
+                veh_st = _estado_vehiculos_conductor(cond_perfil, rep)
+                placa_rep = veh_st["placa_carro"] if veh_tipo == 'carro' else veh_st["placa_moto"]
+            if not placa_rep and rep:
+                placa_rep = (rep.placa or "").strip()
+
+            ref_bnc = str(meta.get('referencia') or meta.get('referencia_bnc') or '')
+            if q_txt:
+                blob = f"{p.id} {cli_nombre} {cli.email if cli else ''} {rep_nombre} {origen} {destino} {ref_bnc} {p.estado}".lower()
+                if q_txt not in blob:
+                    continue
+
+            mins_activo = int((ahora_utc - p.fecha_creacion).total_seconds() // 60) if p.fecha_creacion else 0
+            cant_msgs = Mensaje.query.filter_by(pedido_id=p.id).count()
+            ofertas_pend = _obtener_ofertas_pendientes_pedido(p.id) if p.estado == 'pendiente' else []
+            cercania = _extraer_info_cercania_conductor_pedido(p, rep) if p.repartidor_id else {
+                "distancia_conductor_km": None, "eta_conductor_min": None
+            }
+
+            bruto_usd = round(float(p.total or 0.0), 2)
+            com_usd = round(float(p.comision_usd or (bruto_usd * COMISION_PLATAFORMA_PCT / 100.0)), 2)
+            neto_usd = round(float(p.neto_conductor_usd or (bruto_usd - com_usd)), 2)
+
+            resultado.append({
+                "id": p.id,
+                "estado": p.estado,
+                "tipo_servicio": str(meta.get('tipo_servicio') or 'Viajes'),
+                "tipo_vehiculo": veh_tipo,
+                "es_envio": envio_info["es_envio"],
+                "objeto_descripcion": envio_info["objeto_descripcion"],
+                "foto_paquete_url": envio_info["foto_paquete_url"],
+                "paquete_verificado_conductor": envio_info["paquete_verificado_conductor"],
+                "paquete_verificado_at": envio_info["paquete_verificado_at"],
+                "cliente_id": p.id_usuario,
+                "cliente_nombre": cli_nombre,
+                "cliente_email": (cli.email or "") if cli else "",
+                "cliente_telefono": (cli.telefono or "") if cli else "",
+                "repartidor_id": p.repartidor_id,
+                "repartidor_nombre": rep_nombre,
+                "repartidor_telefono": (rep.telefono or "") if rep else "",
+                "repartidor_placa": placa_rep,
+                "repartidor_en_linea": bool(getattr(rep, 'en_linea', True)) if rep else False,
+                "origen": origen,
+                "destino": destino,
+                "distancia_km": f"{dist_km:.2f}" if dist_km is not None else str(meta.get('distancia_km') or '--'),
+                "duracion_min": int(meta.get('duracion_min') or 0),
+                "lat_origen": float(meta.get('latitud_origen', p.latitud_actual or 0.0) or 0.0),
+                "lng_origen": float(meta.get('longitud_origen', p.longitud_actual or 0.0) or 0.0),
+                "lat_destino": float(meta.get('latitud_destino', p.latitud_destino or 0.0) or 0.0),
+                "lng_destino": float(meta.get('longitud_destino', p.longitud_destino or 0.0) or 0.0),
+                "lat_actual": float(p.latitud_actual or 0.0),
+                "lng_actual": float(p.longitud_actual or 0.0),
+                "total_usd": bruto_usd,
+                "tarifa_tabulador_usd": round(float(meta.get('tarifa_tabulador_usd') or bruto_usd), 2),
+                "es_oferta_cliente": bool(meta.get('es_oferta_cliente', False)),
+                "comision_usd": com_usd,
+                "neto_conductor_usd": neto_usd,
+                "propina_usd": round(float(p.propina_usd or 0.0), 2),
+                "tasa_bcv": round(float(p.tasa_bcv_cierre or meta.get('tasa_bcv') or 0.0), 4),
+                "monto_ves": round(float(meta.get('monto_ves') or 0.0), 2),
+                "metodo_pago": metodo_p,
+                "es_efectivo": es_efec,
+                "pago_estado": str(meta.get('pago_estado') or p.estado),
+                "pago_referencia": ref_bnc,
+                "pago_segundos_restantes": _segundos_restantes_pago(meta) if p.estado == 'esperando_pago' else 0,
+                "telefono_pagador": str(meta.get('telefono_pagador') or ''),
+                "fecha_ve": utc_a_venezuela_str(p.fecha_creacion),
+                "fecha_culminacion_ve": utc_a_venezuela_str(p.fecha_culminacion) if p.fecha_culminacion else "",
+                "fecha_programada": str(meta.get('fecha_programada') or ''),
+                "hora_programada": str(meta.get('hora_programada') or ''),
+                "minutos_activo": mins_activo,
+                "razon_cancelacion": p.razon_cancelacion or "",
+                "calificacion_conductor": p.calificacion_conductor,
+                "resena_conductor": p.resena_conductor or "",
+                "calificacion_cliente": p.calificacion_cliente,
+                "resena_cliente": p.resena_cliente or "",
+                "cantidad_mensajes": cant_msgs,
+                "ofertas_pendientes": ofertas_pend,
+                "distancia_conductor_km": cercania["distancia_conductor_km"],
+                "eta_conductor_min": cercania["eta_conductor_min"],
+            })
+
+        return jsonify(resultado), 200
+    except Exception as e:
+        print("ERROR EN /api/admin/carreras:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/carreras/<int:pedido_id>/forzar_cancelar', methods=['POST'])
+def admin_forzar_cancelar_carrera(pedido_id):
+    """Permite al administrador cancelar y liberar de emergencia cualquier carrera trabada en tiempo real."""
+    try:
+        datos = request.get_json(silent=True) or {}
+        motivo = str(datos.get('motivo') or 'Cancelada desde el Panel Administrativo Maestro.').strip()
+
+        pedido = _get_by_id(Pedido, pedido_id)
+        if not pedido:
+            return jsonify({"status": "error", "mensaje": "Carrera no encontrada"}), 404
+        if pedido.estado in ('entregado', 'cancelado'):
+            return jsonify({"status": "error", "mensaje": f"La carrera #{pedido.id} ya está en estado '{pedido.estado}'"}), 400
+
+        rep_prev = pedido.repartidor_id
+        pedido.estado = 'cancelado'
+        pedido.repartidor_id = None
+        pedido.razon_cancelacion = f"Admin: {motivo}"
+        meta = dict(pedido.datos_pago) if isinstance(pedido.datos_pago, dict) else {}
+        meta['pago_estado'] = 'cancelado_admin'
+        pedido.datos_pago = dict(meta)
+
+        OfertaPrecio.query.filter_by(pedido_id=pedido.id, estado='pendiente').update(
+            {'estado': 'expirada', 'resuelto_at': datetime.utcnow()},
+            synchronize_session=False
+        )
+        db.session.commit()
+
+        payload_cancel = {
+            'pedido_id': pedido.id,
+            'rol': 'admin',
+            'razon': motivo,
+            'repartidor_id': rep_prev,
+            'cliente_id': pedido.id_usuario,
+            'estado': 'cancelado',
+        }
+        socketio.emit('viaje_cancelado', payload_cancel)
+        socketio.emit('viaje_cancelado', payload_cancel, room=f"pedido_{pedido.id}")
+
+        if rep_prev:
+            _despachar_push_async(
+                rep_prev,
+                titulo="ℹ️ Carrera liberada por Administración",
+                cuerpo=f"La carrera #{pedido.id} fue cancelada por soporte ({motivo}). Tu Radar quedó libre.",
+                tipo="viaje_cancelado",
+                data_extra={'pedido_id': pedido.id},
+            )
+        if pedido.id_usuario:
+            _despachar_push_async(
+                pedido.id_usuario,
+                titulo="ℹ️ Viaje cancelado por Administración",
+                cuerpo=f"Tu viaje #{pedido.id} fue cancelado por soporte: {motivo}",
+                tipo="viaje_cancelado",
+                data_extra={'pedido_id': pedido.id},
+                rol_destino="cliente",
+            )
+
+        return jsonify({
+            "status": "success",
+            "mensaje": f"Carrera #{pedido.id} cancelada y Radar liberado correctamente."
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN /api/admin/carreras/forzar_cancelar:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
 
 
 @app.route('/privacy')

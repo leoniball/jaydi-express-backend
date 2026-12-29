@@ -1,20 +1,24 @@
-<!-- Jaydi Panel Administrativo Maestro — v1.0.4+17 (Limpieza BD + Envíos S3 + Auditoría Legal T&C v1.1) -->
+<!-- Jaydi Centro de Comando Administrativo Maestro EN VIVO — v1.0.5 (Socket.IO Live + Monitor de Carreras + KPIs + KYC Limpio + Apelaciones + BNC SNP + Usuarios/Bloqueos + Envíos S3 + Legal + Mapa) -->
 <!DOCTYPE html>
 <html lang="es">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Panel Administrativo Maestro - Jaydi</title>
-  <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;600;700;800&display=swap" rel="stylesheet" />
+  <title>Centro de Comando Maestro EN VIVO • Jaydi</title>
+  <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;600;700;800;900&display=swap" rel="stylesheet" />
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js" crossorigin="anonymous"></script>
   <style>
     :root {
       --azul: #00337C;
+      --azul-oscuro: #071A38;
       --naranja: #F07D00;
-      --gris-fondo: #F5F6FA;
+      --gris-fondo: #F1F5F9;
       --blanco: #FFFFFF;
-      --verde: #1B8A3D;
-      --rojo: #D32F2F;
+      --verde: #15803D;
+      --rojo: #C62828;
       --teal: #0F766E;
+      --amber: #D97706;
+      --slate: #475569;
     }
 
     * {
@@ -26,51 +30,104 @@
 
     body {
       background-color: var(--gris-fondo);
-      color: #222;
-      padding-bottom: 60px;
+      color: #0F172A;
+      padding-bottom: 70px;
     }
 
     header {
-      background: linear-gradient(90deg, var(--azul), var(--naranja));
+      background: linear-gradient(95deg, var(--azul-oscuro) 0%, var(--azul) 60%, var(--naranja) 100%);
       color: var(--blanco);
-      padding: 20px 30px;
+      padding: 18px 26px;
       display: flex;
       justify-content: space-between;
       align-items: center;
       flex-wrap: wrap;
-      gap: 15px;
-      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);
+      gap: 14px;
+      box-shadow: 0 6px 20px rgba(0, 20, 60, 0.22);
+      position: sticky;
+      top: 0;
+      z-index: 200;
     }
 
-    header h1 {
-      font-size: 22px;
-      font-weight: 800;
-    }
-
-    .header-actions {
+    .brand-block h1 {
+      font-size: 20px;
+      font-weight: 900;
+      letter-spacing: -0.2px;
       display: flex;
+      align-items: center;
       gap: 10px;
       flex-wrap: wrap;
     }
 
+    .brand-block p {
+      font-size: 11.5px;
+      opacity: 0.9;
+      margin-top: 3px;
+    }
+
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 800;
+      background: rgba(21, 128, 61, 0.28);
+      border: 1px solid #4ADE80;
+      color: #DCFCE7;
+    }
+
+    .live-pill.offline {
+      background: rgba(217, 119, 6, 0.35);
+      border-color: #FCD34D;
+      color: #FEF3C7;
+    }
+
+    .live-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #4ADE80;
+      box-shadow: 0 0 8px #4ADE80;
+      animation: pulse 1.6s infinite;
+    }
+
+    .live-pill.offline .live-dot {
+      background: #FCD34D;
+      box-shadow: none;
+      animation: none;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.8); }
+    }
+
+    .header-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
     .btn {
       border: none;
-      padding: 9px 14px;
+      padding: 8px 13px;
       border-radius: 10px;
       font-weight: 700;
       font-size: 11.5px;
       cursor: pointer;
-      transition: 0.2s;
+      transition: 0.16s;
       display: inline-flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
       text-decoration: none;
+      white-space: nowrap;
     }
 
-    .btn:hover {
-      opacity: 0.9;
-      transform: translateY(-1px);
-    }
+    .btn:hover { opacity: 0.92; transform: translateY(-1px); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; transform: none; }
 
     .btn-azul { background: var(--azul); color: var(--blanco); }
     .btn-naranja { background: var(--naranja); color: var(--blanco); }
@@ -79,51 +136,117 @@
     .btn-teal { background: var(--teal); color: var(--blanco); }
     .btn-gris { background: #64748B; color: var(--blanco); }
     .btn-blanco { background: var(--blanco); color: var(--azul); }
+    .btn-outline { background: transparent; color: var(--azul); border: 1.5px solid #CBD5E1; }
+    .btn-sm { padding: 5px 9px; font-size: 10.5px; border-radius: 8px; }
 
     .container {
-      max-width: 1320px;
-      margin: 25px auto;
-      padding: 0 20px;
+      max-width: 1420px;
+      margin: 20px auto;
+      padding: 0 18px;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .kpi-card {
+      background: var(--blanco);
+      border-radius: 16px;
+      padding: 14px 16px;
+      border: 1px solid #E2E8F0;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .kpi-card.accent-blue { border-left: 4px solid var(--azul); }
+    .kpi-card.accent-green { border-left: 4px solid var(--verde); }
+    .kpi-card.accent-orange { border-left: 4px solid var(--naranja); }
+    .kpi-card.accent-teal { border-left: 4px solid var(--teal); }
+    .kpi-card.accent-red { border-left: 4px solid var(--rojo); }
+
+    .kpi-label {
+      font-size: 10.5px;
+      font-weight: 800;
+      text-transform: uppercase;
+      color: #64748B;
+      letter-spacing: 0.4px;
+    }
+
+    .kpi-value {
+      font-size: 22px;
+      font-weight: 900;
+      color: var(--azul-oscuro);
+      line-height: 1.15;
+    }
+
+    .kpi-sub {
+      font-size: 11px;
+      color: #475569;
+      line-height: 1.35;
     }
 
     .tabs {
       display: flex;
-      gap: 10px;
-      margin-bottom: 22px;
+      gap: 8px;
+      margin-bottom: 18px;
       flex-wrap: wrap;
     }
 
     .tab-btn {
       background: var(--blanco);
       color: var(--azul);
-      border: 2px solid transparent;
-      padding: 12px 18px;
+      border: 1.5px solid #E2E8F0;
+      padding: 10px 14px;
       border-radius: 12px;
       font-weight: 700;
-      font-size: 13px;
+      font-size: 12px;
       cursor: pointer;
-      box-shadow: 0 2px 8px rgba(0,0,0,0.05);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.04);
+      transition: 0.15s;
     }
+
+    .tab-btn:hover { border-color: var(--azul); }
 
     .tab-btn.active {
       background: var(--azul);
       color: var(--blanco);
+      border-color: var(--azul);
     }
 
-    .section {
+    .tab-count {
+      background: var(--rojo);
+      color: #FFF;
+      font-size: 10px;
+      font-weight: 800;
+      padding: 2px 6px;
+      border-radius: 999px;
+      min-width: 18px;
+      text-align: center;
       display: none;
     }
 
-    .section.active {
-      display: block;
-    }
+    .tab-count.show { display: inline-block; }
+    .tab-count.green { background: var(--verde); }
+    .tab-btn.active .tab-count { background: var(--naranja); color: #FFF; }
+
+    .section { display: none; }
+    .section.active { display: block; }
 
     .card {
       background: var(--blanco);
       border-radius: 18px;
-      padding: 22px;
-      margin-bottom: 20px;
-      box-shadow: 0 4px 14px rgba(0,0,0,0.05);
+      padding: 20px;
+      margin-bottom: 18px;
+      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.05);
+      border: 1px solid #E2E8F0;
     }
 
     .card-header {
@@ -133,85 +256,205 @@
       flex-wrap: wrap;
       gap: 12px;
       margin-bottom: 16px;
-      border-bottom: 1px solid #EEE;
+      border-bottom: 1px solid #E2E8F0;
       padding-bottom: 12px;
     }
 
     .card-title {
-      font-size: 18px;
+      font-size: 17px;
       font-weight: 800;
       color: var(--azul);
     }
 
+    .filter-bar {
+      display: flex;
+      gap: 7px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
+    .search-input {
+      padding: 8px 12px;
+      border: 1.5px solid #CBD5E1;
+      border-radius: 10px;
+      font-size: 12px;
+      min-width: 230px;
+      outline: none;
+    }
+
+    .search-input:focus { border-color: var(--azul); }
+
     .badge {
-      padding: 4px 10px;
-      border-radius: 20px;
-      font-size: 10.5px;
+      padding: 3.5px 9px;
+      border-radius: 999px;
+      font-size: 10px;
       font-weight: 800;
       text-transform: uppercase;
       display: inline-flex;
       align-items: center;
       gap: 4px;
+      white-space: nowrap;
     }
 
-    .badge-approved, .badge-entregado, .badge-pagado { background: #E8F5E9; color: var(--verde); }
-    .badge-pending, .badge-pendiente, .badge-en-camino { background: #FFF3E0; color: var(--naranja); }
-    .badge-suspended, .badge-cancelado, .badge-rechazado { background: #FFEBEE; color: var(--rojo); }
-    .badge-activo { background: #E0F2FE; color: var(--azul); }
+    .badge-approved, .badge-entregado, .badge-pagado, .badge-reembolso_pagado, .badge-online {
+      background: #DCFCE7; color: #166534;
+    }
+    .badge-pending, .badge-pendiente, .badge-esperando_pago, .badge-verificando_pago {
+      background: #FEF3C7; color: #92400E;
+    }
+    .badge-en-camino, .badge-aceptado, .badge-activo, .badge-aprobada_por_pagar {
+      background: #DBEAFE; color: #1E40AF;
+    }
+    .badge-agendado {
+      background: #EDE9FE; color: #5B21B6;
+    }
+    .badge-suspended, .badge-cancelado, .badge-rechazado, .badge-rechazada {
+      background: #FEE2E2; color: #991B1B;
+    }
+    .badge-offline {
+      background: #E2E8F0; color: #475569;
+    }
 
-    .grid-conductores {
+    .grid-cards {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(390px, 1fr));
-      gap: 18px;
+      grid-template-columns: repeat(auto-fill, minmax(410px, 1fr));
+      gap: 16px;
     }
 
-    .driver-box {
-      border: 1px solid #E5E7EB;
+    .ride-card {
+      border: 1.5px solid #E2E8F0;
       border-radius: 16px;
-      padding: 18px;
-      background: #FAFAFC;
+      padding: 16px;
+      background: #F8FAFC;
       display: flex;
       flex-direction: column;
+      gap: 10px;
+    }
+
+    .ride-card.st-pendiente { border-left: 5px solid var(--amber); background: #FFFDF7; }
+    .ride-card.st-esperando_pago { border-left: 5px solid var(--naranja); background: #FFF8F1; }
+    .ride-card.st-en-camino, .ride-card.st-aceptado { border-left: 5px solid #2563EB; background: #F7FAFF; }
+    .ride-card.st-agendado { border-left: 5px solid #7C3AED; background: #FAF8FF; }
+    .ride-card.st-entregado { border-left: 5px solid var(--verde); }
+    .ride-card.st-cancelado { border-left: 5px solid var(--rojo); opacity: 0.92; }
+
+    .ride-top {
+      display: flex;
       justify-content: space-between;
-      gap: 12px;
+      align-items: flex-start;
+      gap: 8px;
+      flex-wrap: wrap;
     }
 
-    .driver-info p {
-      font-size: 12.5px;
-      margin-bottom: 5px;
-      color: #444;
-    }
-
-    .driver-info strong {
+    .ride-id {
+      font-size: 14.5px;
+      font-weight: 900;
       color: var(--azul);
     }
 
-    .vehiculos-panel {
+    .ride-price {
+      font-size: 17px;
+      font-weight: 900;
+      color: var(--naranja);
+      text-align: right;
+    }
+
+    .participants-grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 8px;
-      margin: 10px 0;
+    }
+
+    .participant-box {
+      background: #FFF;
+      border: 1px solid #E2E8F0;
+      border-radius: 11px;
+      padding: 9px 10px;
+      font-size: 11.5px;
+      line-height: 1.4;
+    }
+
+    .participant-box .role-tag {
+      font-size: 9.5px;
+      font-weight: 800;
+      text-transform: uppercase;
+      color: #64748B;
+      margin-bottom: 2px;
+      display: block;
+    }
+
+    .route-box {
+      background: #FFF;
+      border: 1px solid #E2E8F0;
+      border-radius: 11px;
+      padding: 9px 11px;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .finance-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 12px;
+      font-size: 11.5px;
+      background: #EEF2FF;
+      border: 1px solid #C7D2FE;
+      border-radius: 10px;
+      padding: 8px 10px;
+      color: #1E293B;
+    }
+
+    .offers-box {
+      background: #FFF7ED;
+      border: 1px solid #FDBA74;
+      border-radius: 10px;
+      padding: 8px 10px;
+      font-size: 11.5px;
+    }
+
+    .driver-box {
+      border: 1.5px solid #E2E8F0;
+      border-radius: 16px;
+      padding: 16px;
+      background: #F8FAFC;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .driver-box.is-pending { border-left: 5px solid var(--naranja); background: #FFFBF5; }
+    .driver-box.is-approved { border-left: 5px solid var(--verde); }
+    .driver-box.is-suspended { border-left: 5px solid var(--rojo); }
+
+    .driver-info p {
+      font-size: 12px;
+      margin-bottom: 5px;
+      color: #334155;
+      line-height: 1.4;
+    }
+
+    .driver-info strong { color: var(--azul); }
+
+    .vehiculos-panel {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+      gap: 8px;
+      margin: 8px 0;
     }
 
     .vehiculo-card {
-      background: #FFFFFF;
-      border: 1px solid #DDE3EE;
+      background: #FFF;
+      border: 1px solid #CBD5E1;
       border-radius: 12px;
       padding: 10px;
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 5px;
     }
 
-    .vehiculo-card.aprobado {
-      border-color: #86EFAC;
-      background: #F0FDF4;
-    }
-
-    .vehiculo-card.pendiente {
-      border-color: #FDBA74;
-      background: #FFF7ED;
-    }
+    .vehiculo-card.aprobado { border-color: #86EFAC; background: #F0FDF4; }
+    .vehiculo-card.pendiente { border-color: #FDBA74; background: #FFF7ED; }
 
     .vehiculo-title {
       font-size: 12px;
@@ -220,46 +463,33 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 6px;
     }
 
-    .vehiculo-meta {
-      font-size: 11px;
-      color: #555;
-    }
+    .vehiculo-meta { font-size: 11px; color: #475569; }
 
     .cascos-box {
-      background: #EEF6FF;
+      background: #EFF6FF;
       border: 1px solid #BFDBFE;
-      border-radius: 12px;
-      padding: 10px 12px;
-      margin: 8px 0;
-      font-size: 12px;
-    }
-
-    .cascos-box .casco-header {
-      font-weight: 800;
-      color: var(--azul);
-      margin-bottom: 6px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 6px;
+      border-radius: 11px;
+      padding: 9px 11px;
+      margin: 6px 0;
+      font-size: 11.5px;
     }
 
     .docs-links {
       display: flex;
       flex-wrap: wrap;
       gap: 6px;
-      margin: 8px 0;
+      margin: 8px 0 4px 0;
     }
 
     .doc-chip {
-      background: #EBF1FF;
+      background: #E0E7FF;
       color: var(--azul);
-      padding: 5px 10px;
+      padding: 5px 9px;
       border-radius: 8px;
-      font-size: 11px;
+      font-size: 10.5px;
       font-weight: 700;
       text-decoration: none;
       display: inline-flex;
@@ -267,59 +497,100 @@
       gap: 4px;
     }
 
-    .doc-chip:hover {
-      background: var(--azul);
-      color: var(--blanco);
-    }
+    .doc-chip:hover { background: var(--azul); color: #FFF; }
+    .doc-chip.casco-chip { background: var(--teal); color: #FFF; }
+    .doc-chip.video-chip { background: var(--naranja); color: #FFF; }
 
-    .doc-chip.casco-chip {
-      background: #0F766E;
-      color: #FFFFFF;
-    }
-
-    .doc-chip.casco-chip:hover {
-      background: #115E59;
-    }
-
-    .driver-actions {
+    .card-actions {
       display: flex;
       flex-wrap: wrap;
-      gap: 8px;
-      margin-top: 6px;
+      gap: 7px;
+      padding-top: 6px;
+      border-top: 1px dashed #CBD5E1;
     }
 
-    /* MODAL DE HISTORIAL, RESEÑAS Y CHATS */
+    .envio-box {
+      background: #FFF7ED;
+      border: 1px solid #FDBA74;
+      border-radius: 12px;
+      padding: 10px 12px;
+      display: flex;
+      gap: 12px;
+      align-items: flex-start;
+      flex-wrap: wrap;
+    }
+
+    .envio-thumb {
+      width: 78px;
+      height: 78px;
+      border-radius: 10px;
+      object-fit: cover;
+      border: 2px solid var(--naranja);
+      cursor: zoom-in;
+      background: #FFF;
+      flex-shrink: 0;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid #E2E8F0;
+      border-radius: 12px;
+      background: #FFF;
+    }
+
+    table.admin-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+
+    table.admin-table th {
+      background: var(--azul);
+      color: #FFF;
+      text-align: left;
+      padding: 10px 12px;
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.3px;
+    }
+
+    table.admin-table td {
+      padding: 10px 12px;
+      border-bottom: 1px solid #F1F5F9;
+      vertical-align: top;
+    }
+
+    table.admin-table tr:hover td { background: #F8FAFC; }
+
     .modal-overlay {
       position: fixed;
       inset: 0;
-      background: rgba(0, 0, 0, 0.65);
+      background: rgba(15, 23, 42, 0.72);
       display: none;
       justify-content: center;
       align-items: center;
-      padding: 20px;
+      padding: 18px;
       z-index: 9999;
     }
 
-    .modal-overlay.open {
-      display: flex;
-    }
+    .modal-overlay.open { display: flex; }
 
     .modal-content {
       background: var(--blanco);
       width: 100%;
-      max-width: 920px;
+      max-width: 940px;
       max-height: 90vh;
       border-radius: 20px;
       display: flex;
       flex-direction: column;
       overflow: hidden;
-      box-shadow: 0 10px 30px rgba(0,0,0,0.3);
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
     }
 
     .modal-header {
       background: var(--azul);
       color: var(--blanco);
-      padding: 18px 24px;
+      padding: 16px 22px;
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -327,18 +598,18 @@
     }
 
     .modal-body {
-      padding: 20px 24px;
+      padding: 18px 22px;
       overflow-y: auto;
       display: flex;
       flex-direction: column;
-      gap: 16px;
+      gap: 14px;
     }
 
     .trip-item {
-      border: 1px solid #E0E4EC;
+      border: 1px solid #E2E8F0;
       border-radius: 14px;
-      padding: 16px;
-      background: #FDFDFE;
+      padding: 14px;
+      background: #F8FAFC;
     }
 
     .trip-top {
@@ -347,35 +618,31 @@
       align-items: center;
       flex-wrap: wrap;
       gap: 8px;
-      margin-bottom: 10px;
+      margin-bottom: 8px;
     }
 
     .review-box {
       background: #FFF8EE;
       border-left: 4px solid var(--naranja);
-      padding: 10px 14px;
+      padding: 9px 12px;
       border-radius: 8px;
       margin-top: 8px;
-      font-size: 13px;
+      font-size: 12px;
     }
 
     .review-box.cliente-review {
-      background: #EEF4FF;
+      background: #EFF6FF;
       border-left-color: var(--azul);
     }
 
-    .stars {
-      color: #F59E0B;
-      font-weight: 800;
-      letter-spacing: 1px;
-    }
+    .stars { color: #F59E0B; font-weight: 800; }
 
     .chat-box {
-      background: var(--gris-fondo);
+      background: #F1F5F9;
       border-radius: 10px;
-      padding: 12px;
+      padding: 10px;
       margin-top: 10px;
-      max-height: 220px;
+      max-height: 300px;
       overflow-y: auto;
     }
 
@@ -386,155 +653,13 @@
       font-size: 12px;
     }
 
-    .chat-msg.cliente {
-      background: #E3F2FD;
-      color: #0D47A1;
-    }
-
-    .chat-msg.repartidor, .chat-msg.conductor {
-      background: #FFF3E0;
-      color: #E65100;
-    }
-
-    /* FORMULARIO PRODUCTOS */
-    .form-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-      gap: 14px;
-      margin-bottom: 16px;
-    }
-
-    .form-group {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-
-    .form-group label {
-      font-size: 12px;
-      font-weight: 700;
-      color: var(--azul);
-    }
-
-    .form-group input, .form-group textarea {
-      padding: 10px 12px;
-      border: 1px solid #CCC;
-      border-radius: 10px;
-      font-size: 13px;
-    }
-
-    .empty-msg {
-      text-align: center;
-      padding: 30px;
-      color: #777;
-      font-weight: 600;
-    }
-
-
-    .envio-box {
-      background: #FFF7ED;
-      border: 1px solid #FDBA74;
-      border-radius: 12px;
-      padding: 12px 14px;
-      margin-top: 8px;
-      display: flex;
-      gap: 14px;
-      align-items: flex-start;
-      flex-wrap: wrap;
-    }
-
-    .envio-thumb {
-      width: 96px;
-      height: 96px;
-      border-radius: 10px;
-      object-fit: cover;
-      border: 2px solid var(--naranja);
-      cursor: zoom-in;
-      background: #FFF;
-      flex-shrink: 0;
-    }
-
-    .envio-thumb:hover {
-      transform: scale(1.04);
-      transition: 0.15s;
-    }
-
-    .grid-envios {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
-      gap: 16px;
-    }
-
-    .envio-card {
-      border: 1px solid #E5E7EB;
-      border-radius: 16px;
-      padding: 16px;
-      background: #FAFAFC;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-
-    .legal-summary-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      gap: 12px;
-      margin-bottom: 18px;
-    }
-
-    .legal-stat {
-      background: #F8FAFC;
-      border: 1px solid #E2E8F0;
-      border-radius: 14px;
-      padding: 14px 16px;
-    }
-
-    .legal-stat .label {
-      font-size: 11px;
-      color: #64748B;
-      font-weight: 700;
-      text-transform: uppercase;
-    }
-
-    .legal-stat .val {
-      font-size: 20px;
-      font-weight: 800;
-      color: var(--azul);
-      margin-top: 4px;
-    }
-
-    .table-wrap {
-      overflow-x: auto;
-      border: 1px solid #E5E7EB;
-      border-radius: 12px;
-    }
-
-    table.legal-table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 12px;
-      background: #FFF;
-    }
-
-    table.legal-table th {
-      background: var(--azul);
-      color: #FFF;
-      text-align: left;
-      padding: 10px 12px;
-      font-size: 11px;
-      text-transform: uppercase;
-    }
-
-    table.legal-table td {
-      padding: 10px 12px;
-      border-bottom: 1px solid #F1F5F9;
-      vertical-align: top;
-    }
+    .chat-msg.cliente { background: #DBEAFE; color: #1E3A8A; }
+    .chat-msg.repartidor, .chat-msg.conductor { background: #FFEDD5; color: #9A3412; }
 
     .lightbox-overlay {
       position: fixed;
       inset: 0;
-      background: rgba(0, 0, 0, 0.85);
+      background: rgba(0, 0, 0, 0.88);
       display: none;
       justify-content: center;
       align-items: center;
@@ -544,131 +669,232 @@
       z-index: 10050;
     }
 
-    .lightbox-overlay.open {
-      display: flex;
+    .lightbox-overlay.open { display: flex; }
+    .lightbox-overlay img { max-width: 92vw; max-height: 78vh; border-radius: 12px; background: #FFF; }
+    .lightbox-caption { color: #FFF; font-size: 13px; font-weight: 600; text-align: center; max-width: 720px; }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+      margin-bottom: 14px;
     }
 
-    .lightbox-overlay img {
-      max-width: 92vw;
-      max-height: 78vh;
-      border-radius: 12px;
-      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
-      background: #FFF;
+    .form-group { display: flex; flex-direction: column; gap: 5px; }
+    .form-group label { font-size: 11.5px; font-weight: 700; color: var(--azul); }
+    .form-group input, .form-group textarea {
+      padding: 9px 11px;
+      border: 1.5px solid #CBD5E1;
+      border-radius: 10px;
+      font-size: 12.5px;
     }
 
-    .lightbox-caption {
-      color: #FFF;
-      font-size: 13px;
-      font-weight: 600;
+    .empty-msg {
       text-align: center;
-      max-width: 720px;
+      padding: 32px 16px;
+      color: #64748B;
+      font-weight: 600;
+      font-size: 13px;
     }
 
-    @media (max-width: 520px) {
-      .grid-conductores {
-        grid-template-columns: 1fr;
-      }
-      .vehiculos-panel {
-        grid-template-columns: 1fr;
-      }
+    #toast-container {
+      position: fixed;
+      bottom: 18px;
+      right: 18px;
+      z-index: 9900;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: 360px;
+    }
+
+    .toast-item {
+      background: var(--azul-oscuro);
+      color: #FFF;
+      border-left: 4px solid var(--naranja);
+      padding: 11px 14px;
+      border-radius: 12px;
+      font-size: 12px;
+      font-weight: 600;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.28);
+      animation: slideIn 0.2s ease;
+    }
+
+    @keyframes slideIn {
+      from { opacity: 0; transform: translateY(10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    @media (max-width: 600px) {
+      .grid-cards { grid-template-columns: 1fr; }
+      .participants-grid { grid-template-columns: 1fr; }
+      .search-input { min-width: 100%; }
     }
   </style>
 </head>
 <body>
 
   <header>
-    <div>
-      <h1>Panel Administrativo Maestro • Jaydi</h1>
-      <p style="font-size: 12px; opacity: 0.9;">Control de Conductores (Moto/Carro + Cascos S3), Envíos (Fotos S3), Auditoría Legal (T&amp;C), Retiros y Chats</p>
+    <div class="brand-block">
+      <h1>
+        Centro de Comando Maestro • Jaydi
+        <span id="live-status-pill" class="live-pill offline">
+          <span class="live-dot"></span>
+          <span id="live-status-text">Conectando...</span>
+        </span>
+      </h1>
+      <p id="header-meta">THE JAYDI'S C.A. (J-50836065-6) • Control Total en Vivo: Carreras, Conductores, BNC SNP, Apelaciones, Retiros, Usuarios y Legal</p>
     </div>
     <div class="header-actions">
-      <button class="btn btn-blanco" onclick="sincronizarYLimpiarBD()">🔄 Sincronizar BD Neon</button>
+      <button class="btn btn-blanco" onclick="sincronizarYLimpiarBD()">🔄 Sincronizar BD</button>
       <button class="btn btn-rojo" onclick="limpiarCarrerasViejas()">🧹 Limpiar Carreras Viejas</button>
-      <button class="btn btn-naranja" onclick="cargarTodo()">🔃 Recargar Panel</button>
+      <button class="btn btn-naranja" onclick="recargarTodo()">🔃 Actualizar Todo</button>
     </div>
   </header>
 
   <div class="container">
-    <div class="tabs">
-      <button class="tab-btn active" onclick="cambiarTab('conductores', this)">🏍️🚗 Conductores, Cascos y Chats</button>
-      <button class="tab-btn" onclick="cambiarTab('envios', this)">📦 Auditoría de Envíos (Fotos S3)</button>
-      <button class="tab-btn" onclick="cambiarTab('legal', this)">⚖️ Auditoría Legal (T&amp;C)</button>
-      <button class="tab-btn" onclick="cambiarTab('retiros', this)">🏦 Retiros de Conductores</button>
-      <button class="tab-btn" onclick="cambiarTab('pagos', this)">💳 Pagos por Verificar</button>
-      <button class="tab-btn" onclick="cambiarTab('productos', this)">🛍️ Subir Productos (Express)</button>
+    <!-- BARRA DE KPIs EJECUTIVOS EN VIVO -->
+    <div id="kpi-bar" class="kpi-grid">
+      <div class="kpi-card accent-blue"><div class="kpi-label">Cargando...</div><div class="kpi-value">--</div></div>
     </div>
 
-    <!-- SECCIÓN 1: CONDUCTORES + MOTO/CARRO + CASCOS AWS S3 + HISTORIAL -->
-    <div id="sec-conductores" class="section active">
+    <!-- PESTAÑAS DE NAVEGACIÓN -->
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="carreras" onclick="cambiarTab('carreras', this)">
+        📡 Carreras en Vivo <span id="badge-tab-carreras" class="tab-count green">0</span>
+      </button>
+      <button class="tab-btn" data-tab="conductores" onclick="cambiarTab('conductores', this)">
+        🏍️🚗 Conductores (KYC) <span id="badge-tab-conductores" class="tab-count">0</span>
+      </button>
+      <button class="tab-btn" data-tab="apelaciones" onclick="cambiarTab('apelaciones', this)">
+        ⚖️ Apelaciones <span id="badge-tab-apelaciones" class="tab-count">0</span>
+      </button>
+      <button class="tab-btn" data-tab="bnc" onclick="cambiarTab('bnc', this)">
+        💳 Conciliación BNC <span id="badge-tab-bnc" class="tab-count">0</span>
+      </button>
+      <button class="tab-btn" data-tab="retiros" onclick="cambiarTab('retiros', this)">
+        🏦 Retiros <span id="badge-tab-retiros" class="tab-count">0</span>
+      </button>
+      <button class="tab-btn" data-tab="envios" onclick="cambiarTab('envios', this)">
+        📦 Envíos (S3)
+      </button>
+      <button class="tab-btn" data-tab="usuarios" onclick="cambiarTab('usuarios', this)">
+        👥 Usuarios y Bloqueos <span id="badge-tab-usuarios" class="tab-count">0</span>
+      </button>
+      <button class="tab-btn" data-tab="legal" onclick="cambiarTab('legal', this)">
+        📜 Legal (T&amp;C)
+      </button>
+      <button class="tab-btn" data-tab="mapa_productos" onclick="cambiarTab('mapa_productos', this)">
+        🗺️ Mapa &amp; Express <span id="badge-tab-mapa" class="tab-count">0</span>
+      </button>
+    </div>
+
+    <!-- 1. CARRERAS EN VIVO (MONITOR MAESTRO) -->
+    <div id="sec-carreras" class="section active">
       <div class="card">
         <div class="card-header">
-          <span class="card-title">Conductores Registrados (KYC AWS S3 • Moto y Carro)</span>
-          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <div>
+            <span class="card-title">📡 Monitor Maestro de Carreras (Tiempo Real)</span>
+            <p style="font-size:11.5px; color:#64748B; margin-top:2px;">Quién la pidió, qué conductor la tomó, ruta, negociación de precio, estado del Pago Móvil BNC y chat en vivo.</p>
+          </div>
+          <div class="filter-bar">
+            <input id="busqueda-carreras" class="search-input" type="text" placeholder="🔍 Buscar por #ID, cliente, chofer, destino o ref BNC..." oninput="filtrarCarrerasDebounce()" />
+          </div>
+        </div>
+        <div class="filter-bar" style="margin-bottom:14px;">
+          <button class="btn btn-verde" onclick="cargarCarreras('activas')">🟢 Activas (Live)</button>
+          <button class="btn btn-naranja" onclick="cargarCarreras('pendiente')">🔎 Buscando</button>
+          <button class="btn btn-naranja" style="background:#EA580C;" onclick="cargarCarreras('esperando_pago')">⏳ Esperando BNC</button>
+          <button class="btn btn-azul" onclick="cargarCarreras('en_camino')">🚗 En Camino</button>
+          <button class="btn btn-teal" onclick="cargarCarreras('agendado')">📅 Agendadas</button>
+          <button class="btn btn-gris" onclick="cargarCarreras('entregado')">✅ Entregadas</button>
+          <button class="btn btn-rojo" onclick="cargarCarreras('cancelado')">❌ Canceladas</button>
+          <button class="btn btn-outline" onclick="cargarCarreras('todas')">📋 Todas</button>
+        </div>
+        <div id="lista-carreras" class="grid-cards">
+          <p class="empty-msg">Cargando carreras en tiempo real desde Neon...</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- 2. CONDUCTORES (KYC LIMPIO SIN VACÍOS NI BOTONES REDUNDANTES) -->
+    <div id="sec-conductores" class="section">
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">🏍️🚗 Conductores Registrados (KYC AWS S3 • Estado En Vivo)</span>
+          <div class="filter-bar">
             <button class="btn btn-azul" onclick="cargarConductores('')">Todos</button>
             <button class="btn btn-naranja" onclick="cargarConductores('pending')">Pendientes</button>
             <button class="btn btn-verde" onclick="cargarConductores('approved')">Aprobados</button>
             <button class="btn btn-rojo" onclick="cargarConductores('suspended')">Suspendidos</button>
           </div>
         </div>
-        <div id="lista-conductores" class="grid-conductores">
-          <p class="empty-msg">Cargando conductores desde Neon...</p>
+        <div id="lista-conductores" class="grid-cards">
+          <p class="empty-msg">Cargando conductores...</p>
         </div>
       </div>
     </div>
 
-
-    <!-- SECCIÓN 1B: AUDITORÍA DE ENVÍOS (DESCRIPCIÓN + FOTO AWS S3 + VERIFICACIÓN CONDUCTOR) -->
-    <div id="sec-envios" class="section">
+    <!-- 3. APELACIONES Y REEMBOLSOS -->
+    <div id="sec-apelaciones" class="section">
       <div class="card">
         <div class="card-header">
-          <span class="card-title">Auditoría de Envíos • Descripción de Objeto y Fotos (AWS S3)</span>
-          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-            <button class="btn btn-azul" onclick="cargarEnvios('')">Todos</button>
-            <button class="btn btn-naranja" onclick="cargarEnvios('pendiente')">Pendientes</button>
-            <button class="btn btn-teal" onclick="cargarEnvios('en camino')">En camino</button>
-            <button class="btn btn-verde" onclick="cargarEnvios('entregado')">Entregados</button>
-            <button class="btn btn-rojo" onclick="cargarEnvios('cancelado')">Cancelados</button>
+          <div>
+            <span class="card-title">⚖️ Apelaciones, Cancelaciones y Reembolsos</span>
+            <p style="font-size:11.5px; color:#64748B; margin-top:2px;">Revisa distancia al destino, chat con fotos S3 y decide si procede reembolso (descuento -100% al conductor).</p>
+          </div>
+          <div class="filter-bar">
+            <button class="btn btn-naranja" onclick="cargarApelaciones('pendiente')">⏳ Pendientes</button>
+            <button class="btn btn-azul" onclick="cargarApelaciones('aprobada_por_pagar')">💸 Por Pagar</button>
+            <button class="btn btn-verde" onclick="cargarApelaciones('reembolso_pagado')">✅ Pagadas</button>
+            <button class="btn btn-rojo" onclick="cargarApelaciones('rechazada')">✕ Rechazadas</button>
+            <button class="btn btn-outline" onclick="cargarApelaciones('')">Todas</button>
           </div>
         </div>
-        <div id="lista-envios" class="grid-envios">
-          <p class="empty-msg">Cargando envíos registrados...</p>
+        <div id="lista-apelaciones" class="grid-cards">
+          <p class="empty-msg">Cargando apelaciones...</p>
         </div>
       </div>
     </div>
 
-    <!-- SECCIÓN 1C: AUDITORÍA LEGAL (TÉRMINOS Y CONDICIONES CLIENTES Y CONDUCTORES) -->
-    <div id="sec-legal" class="section">
+    <!-- 4. CONCILIACIÓN BANCARIA BNC (WEBHOOK SNP EN VIVO + PAGOS TIENDA) -->
+    <div id="sec-bnc" class="section">
       <div class="card">
         <div class="card-header">
-          <span class="card-title">Auditoría Legal • Términos y Condiciones (THE JAYDI'S C.A.)</span>
-          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-            <a class="btn btn-azul" href="/terminos/cliente" target="_blank">📄 Ver / Imprimir T&amp;C Clientes</a>
-            <a class="btn btn-naranja" href="/terminos/conductor" target="_blank">📄 Ver / Imprimir T&amp;C Conductores</a>
-            <button class="btn btn-teal" onclick="cargarAuditoriaLegal(filtroLegalActual)">🔃 Actualizar</button>
+          <div>
+            <span class="card-title">💳 Conciliación Bancaria BNC (Webhook Push SNP)</span>
+            <p style="font-size:11.5px; color:#64748B; margin-top:2px;">Todos los Pago Móvil que llegan en vivo desde BNC. Si alguno quedó sin asignar, concílialo manualmente aquí.</p>
+          </div>
+          <div class="filter-bar">
+            <button class="btn btn-naranja" onclick="cargarTransaccionesBnc('PROD', 'false')">⚠️ Sin Conciliar</button>
+            <button class="btn btn-verde" onclick="cargarTransaccionesBnc('PROD', 'true')">✅ Conciliados</button>
+            <button class="btn btn-azul" onclick="cargarTransaccionesBnc('PROD', '')">PROD (Todos)</button>
+            <button class="btn btn-gris" onclick="cargarTransaccionesBnc('DEV', '')">DEV</button>
+            <button class="btn btn-teal" onclick="verificarIpQuotaGuard()">🌐 Verificar IP Estática</button>
           </div>
         </div>
-
-        <div id="resumen-legal-stats" class="legal-summary-grid"></div>
-
-        <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px;">
-          <button class="btn btn-azul" onclick="cargarAuditoriaLegal('')">Todos</button>
-          <button class="btn btn-teal" onclick="cargarAuditoriaLegal('clientes')">Solo Clientes</button>
-          <button class="btn btn-naranja" onclick="cargarAuditoriaLegal('conductores')">Solo Conductores</button>
-          <button class="btn btn-rojo" onclick="cargarAuditoriaLegal('pendientes')">Pendientes de Aceptar</button>
+        <div id="lista-bnc-tx">
+          <p class="empty-msg">Consultando transacciones BNC...</p>
         </div>
+      </div>
 
-        <div id="tabla-legal-contenedor">
-          <p class="empty-msg">Consultando auditoría legal en Neon...</p>
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">🛍️ Pagos de Tienda Express por Verificar</span>
+          <button class="btn btn-azul btn-sm" onclick="cargarPagosPendientes()">Actualizar</button>
+        </div>
+        <div id="lista-pagos">
+          <p class="empty-msg">Consultando pagos de tienda...</p>
         </div>
       </div>
     </div>
 
-    <!-- SECCIÓN 2: SOLICITUDES DE RETIRO (PAGO MÓVIL) -->
+    <!-- 5. RETIROS DE CONDUCTORES -->
     <div id="sec-retiros" class="section">
       <div class="card">
         <div class="card-header">
-          <span class="card-title">Solicitudes de Retiro de Conductores (Pago Móvil)</span>
-          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <span class="card-title">🏦 Solicitudes de Retiro de Conductores (Pago Móvil)</span>
+          <div class="filter-bar">
             <button class="btn btn-naranja" onclick="cargarRetiros('pendiente')">Pendientes</button>
             <button class="btn btn-verde" onclick="cargarRetiros('pagado')">Pagados</button>
             <button class="btn btn-rojo" onclick="cargarRetiros('rechazado')">Rechazados</button>
@@ -681,24 +907,98 @@
       </div>
     </div>
 
-    <!-- SECCIÓN 3: PAGOS PENDIENTES -->
-    <div id="sec-pagos" class="section">
+    <!-- 6. AUDITORÍA DE ENVÍOS (FOTOS S3) -->
+    <div id="sec-envios" class="section">
       <div class="card">
         <div class="card-header">
-          <span class="card-title">Pagos Pendientes de Verificación</span>
-          <button class="btn btn-azul" onclick="cargarPagosPendientes()">Actualizar Lista</button>
+          <span class="card-title">📦 Auditoría de Envíos • Objeto Declarado y Fotos (AWS S3)</span>
+          <div class="filter-bar">
+            <button class="btn btn-azul" onclick="cargarEnvios('')">Todos</button>
+            <button class="btn btn-naranja" onclick="cargarEnvios('pendiente')">Pendientes</button>
+            <button class="btn btn-teal" onclick="cargarEnvios('en camino')">En camino</button>
+            <button class="btn btn-verde" onclick="cargarEnvios('entregado')">Entregados</button>
+            <button class="btn btn-rojo" onclick="cargarEnvios('cancelado')">Cancelados</button>
+          </div>
         </div>
-        <div id="lista-pagos">
-          <p class="empty-msg">Cargando pagos pendientes...</p>
+        <div id="lista-envios" class="grid-cards">
+          <p class="empty-msg">Cargando envíos registrados...</p>
         </div>
       </div>
     </div>
 
-    <!-- SECCIÓN 4: SUBIR PRODUCTOS EXPRESS -->
-    <div id="sec-productos" class="section">
+    <!-- 7. USUARIOS, SUSPENSIONES Y BLOQUEOS MUTUOS -->
+    <div id="sec-usuarios" class="section">
       <div class="card">
         <div class="card-header">
-          <span class="card-title">Publicar Nuevo Artículo en Jaydi Express</span>
+          <span class="card-title">👥 Directorio Total de Usuarios (Clientes y Conductores)</span>
+          <div class="filter-bar">
+            <input id="busqueda-usuarios" class="search-input" type="text" placeholder="🔍 Nombre, correo o teléfono..." oninput="filtrarUsuariosDebounce()" />
+            <button class="btn btn-azul" onclick="cargarUsuarios('')">Todos</button>
+            <button class="btn btn-verde" onclick="cargarUsuarios('false')">Activos</button>
+            <button class="btn btn-rojo" onclick="cargarUsuarios('true')">Suspendidos</button>
+          </div>
+        </div>
+        <div id="lista-usuarios">
+          <p class="empty-msg">Cargando directorio de usuarios...</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">🚫 Bloqueos Reportados entre Clientes y Conductores</span>
+          <div class="filter-bar">
+            <button class="btn btn-rojo btn-sm" onclick="cargarBloqueos('true')">Activos</button>
+            <button class="btn btn-outline btn-sm" onclick="cargarBloqueos('')">Todos</button>
+          </div>
+        </div>
+        <div id="lista-bloqueos">
+          <p class="empty-msg">Cargando reportes de bloqueos...</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- 8. AUDITORÍA LEGAL (T&C) -->
+    <div id="sec-legal" class="section">
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">📜 Auditoría Legal • Términos y Condiciones (THE JAYDI'S C.A.)</span>
+          <div class="filter-bar">
+            <a class="btn btn-azul" href="/terminos/cliente" target="_blank">📄 T&amp;C Clientes</a>
+            <a class="btn btn-naranja" href="/terminos/conductor" target="_blank">📄 T&amp;C Conductores</a>
+            <button class="btn btn-teal" onclick="cargarAuditoriaLegal(filtroLegalActual)">🔃 Actualizar</button>
+          </div>
+        </div>
+        <div id="resumen-legal-stats" class="kpi-grid"></div>
+        <div class="filter-bar" style="margin-bottom:14px;">
+          <button class="btn btn-azul btn-sm" onclick="cargarAuditoriaLegal('')">Todos</button>
+          <button class="btn btn-teal btn-sm" onclick="cargarAuditoriaLegal('clientes')">Clientes</button>
+          <button class="btn btn-naranja btn-sm" onclick="cargarAuditoriaLegal('conductores')">Conductores</button>
+          <button class="btn btn-rojo btn-sm" onclick="cargarAuditoriaLegal('pendientes')">Pendientes</button>
+        </div>
+        <div id="tabla-legal-contenedor">
+          <p class="empty-msg">Consultando auditoría legal...</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- 9. MAPA (MEMORIA VIVA) & PRODUCTOS EXPRESS -->
+    <div id="sec-mapa_productos" class="section">
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">🗺️ Correcciones de Mapa y Caché de Ubicaciones</span>
+          <div class="filter-bar">
+            <button class="btn btn-azul btn-sm" onclick="cargarCorreccionesMapa()">🔃 Actualizar</button>
+            <button class="btn btn-rojo btn-sm" onclick="limpiarCacheMapa()">🧹 Limpiar Caché Mapa</button>
+          </div>
+        </div>
+        <div id="lista-mapa-correcciones">
+          <p class="empty-msg">Cargando correcciones de mapa...</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">🛍️ Publicar Nuevo Artículo en Jaydi Express</span>
         </div>
         <form id="form-producto" onsubmit="subirProducto(event)">
           <div class="form-grid">
@@ -719,7 +1019,7 @@
               <input type="file" name="imagen" accept="image/*" required />
             </div>
           </div>
-          <div class="form-group" style="margin-bottom: 16px;">
+          <div class="form-group" style="margin-bottom: 14px;">
             <label>Descripción</label>
             <textarea name="descripcion" rows="2" placeholder="Detalles del producto..."></textarea>
           </div>
@@ -729,35 +1029,48 @@
     </div>
   </div>
 
-  <!-- MODAL DE HISTORIAL DE VIAJES, RESEÑAS PERMANENTES Y CHATS DEL CONDUCTOR -->
-  <div id="modal-historial" class="modal-overlay">
+  <!-- MODAL DE HISTORIAL, RESEÑAS Y CHATS -->
+  <div id="modal-historial" class="modal-overlay" onclick="if(event.target.id==='modal-historial') cerrarModalHistorial()">
     <div class="modal-content">
       <div class="modal-header">
-        <h3 id="modal-titulo">Historial de Carreras, Reseñas y Chats</h3>
-        <button class="btn btn-rojo" onclick="cerrarModalHistorial()">✕ Cerrar</button>
+        <h3 id="modal-titulo" style="font-size:15px;">Auditoría</h3>
+        <button class="btn btn-rojo btn-sm" onclick="cerrarModalHistorial()">✕ Cerrar</button>
       </div>
       <div id="modal-cuerpo" class="modal-body">
-        <p class="empty-msg">Consultando historial en Neon...</p>
+        <p class="empty-msg">Consultando en Neon...</p>
       </div>
     </div>
   </div>
 
-
-  <!-- LIGHTBOX DE ZOOM PARA FOTOS DE ENVÍOS Y CHAT (AWS S3) -->
+  <!-- LIGHTBOX DE ZOOM FOTOS S3 -->
   <div id="modal-foto-zoom" class="lightbox-overlay" onclick="cerrarFotoZoom(event)">
-    <img id="zoom-img" src="" alt="Foto del paquete" />
+    <img id="zoom-img" src="" alt="Foto S3" />
     <div id="zoom-caption" class="lightbox-caption"></div>
     <div style="display:flex; gap:10px; flex-wrap:wrap;">
-      <a id="zoom-link" class="btn btn-naranja" href="#" target="_blank">🔗 Abrir original en nueva pestaña</a>
+      <a id="zoom-link" class="btn btn-naranja" href="#" target="_blank">🔗 Abrir original</a>
       <button class="btn btn-rojo" onclick="cerrarFotoZoom()">✕ Cerrar</button>
     </div>
   </div>
 
+  <!-- TOAST EN VIVO -->
+  <div id="toast-container"></div>
+
   <script>
+    let tabActiva = 'carreras';
+    let filtroCarrerasActual = 'activas';
     let filtroConductoresActual = '';
+    let filtroApelacionesActual = 'pendiente';
+    let filtroBncAmb = 'PROD';
+    let filtroBncConc = 'false';
     let filtroRetirosActual = 'pendiente';
     let filtroEnviosActual = '';
+    let filtroUsuariosSusp = '';
+    let filtroBloqueosActivo = 'true';
     let filtroLegalActual = '';
+
+    let timerDebounceCarreras = null;
+    let timerDebounceUsuarios = null;
+    let timerDebounceLiveRefresh = null;
 
     function escapeHtml(texto) {
       return String(texto ?? '')
@@ -768,48 +1081,12 @@
         .replace(/'/g, '&#39;');
     }
 
-    function cambiarTab(tabId, btn) {
-      document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
-      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-      document.getElementById('sec-' + tabId).classList.add('active');
-      btn.classList.add('active');
-
-      if (tabId === 'envios') cargarEnvios(filtroEnviosActual);
-      if (tabId === 'legal') cargarAuditoriaLegal(filtroLegalActual);
-      if (tabId === 'retiros') cargarRetiros(filtroRetirosActual);
-      if (tabId === 'pagos') cargarPagosPendientes();
+    function fmtUsd(v) {
+      return '$' + Number(v || 0).toFixed(2);
     }
 
-    async function limpiarCarrerasViejas() {
-      const ok = confirm(
-        '¿Deseas eliminar TODAS las carreras viejas y de prueba de la base de datos Neon?\n\n' +
-        '• Se borrarán pedidos antiguos, chats y pruebas previas para que entren solo pedidos nuevos limpios.\n' +
-        '• Tus usuarios, conductores aprobados, documentos KYC y comercios NO se borran.'
-      );
-      if (!ok) return;
-      try {
-        const res = await fetch('/api/admin/pedidos/limpiar_viejos', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ modo: 'todos' })
-        });
-        const data = await res.json();
-        alert(data.mensaje || 'Limpieza completada.');
-        cargarTodo();
-      } catch (e) {
-        alert('Error limpiando carreras viejas: ' + e);
-      }
-    }
-
-    async function sincronizarYLimpiarBD() {
-      try {
-        const res = await fetch('/actualizar_bd_perfil');
-        const data = await res.json();
-        alert(data.mensaje || 'Base de datos sincronizada y limpiada.');
-        cargarTodo();
-      } catch (e) {
-        alert('Error sincronizando BD: ' + e);
-      }
+    function fmtBs(v) {
+      return 'Bs. ' + Number(v || 0).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
 
     function renderEstrellas(cantidad) {
@@ -818,24 +1095,375 @@
       return '★'.repeat(n) + '☆'.repeat(5 - n) + ` (${n}/5)`;
     }
 
-    // 1. CARGAR CONDUCTORES (CON MOTO/CARRO Y FOTOS DE CASCOS EN AWS S3)
+    function mostrarToast(texto) {
+      const cont = document.getElementById('toast-container');
+      const el = document.createElement('div');
+      el.className = 'toast-item';
+      el.textContent = texto;
+      cont.appendChild(el);
+      setTimeout(() => { el.remove(); }, 5000);
+    }
+
+    function setBadge(id, count) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      const n = Number(count || 0);
+      el.textContent = n;
+      if (n > 0) el.classList.add('show');
+      else el.classList.remove('show');
+    }
+
+    function cambiarTab(tabId, btn) {
+      tabActiva = tabId;
+      document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.getElementById('sec-' + tabId).classList.add('active');
+      if (btn) btn.classList.add('active');
+      cargarTabActiva();
+    }
+
+    function cargarTabActiva() {
+      if (tabActiva === 'carreras') cargarCarreras(filtroCarrerasActual);
+      else if (tabActiva === 'conductores') cargarConductores(filtroConductoresActual);
+      else if (tabActiva === 'apelaciones') cargarApelaciones(filtroApelacionesActual);
+      else if (tabActiva === 'bnc') {
+        cargarTransaccionesBnc(filtroBncAmb, filtroBncConc);
+        cargarPagosPendientes();
+      }
+      else if (tabActiva === 'retiros') cargarRetiros(filtroRetirosActual);
+      else if (tabActiva === 'envios') cargarEnvios(filtroEnviosActual);
+      else if (tabActiva === 'usuarios') {
+        cargarUsuarios(filtroUsuariosSusp);
+        cargarBloqueos(filtroBloqueosActivo);
+      }
+      else if (tabActiva === 'legal') cargarAuditoriaLegal(filtroLegalActual);
+      else if (tabActiva === 'mapa_productos') cargarCorreccionesMapa();
+    }
+
+    function programarRefrescoLive(mensajeToast = '') {
+      if (mensajeToast) mostrarToast(mensajeToast);
+      clearTimeout(timerDebounceLiveRefresh);
+      timerDebounceLiveRefresh = setTimeout(() => {
+        cargarResumenEjecutivo();
+        cargarTabActiva();
+      }, 350);
+    }
+
+    function iniciarSocketAdminVivo() {
+      const pill = document.getElementById('live-status-pill');
+      const txt = document.getElementById('live-status-text');
+
+      if (typeof io === 'undefined') {
+        pill.classList.add('offline');
+        txt.textContent = 'Auto-refresh 15s';
+        return;
+      }
+      try {
+        const socket = io({ transports: ['websocket', 'polling'], reconnection: true });
+        socket.on('connect', () => {
+          pill.classList.remove('offline');
+          txt.textContent = 'EN VIVO';
+        });
+        socket.on('disconnect', () => {
+          pill.classList.add('offline');
+          txt.textContent = 'Reconectando...';
+        });
+
+        socket.on('nuevo_viaje_disponible', (d) => {
+          const id = d && d.id ? `#${d.id}` : '';
+          const total = d && d.total_usd ? ` (${fmtUsd(d.total_usd)})` : '';
+          programarRefrescoLive(`📡 Nueva carrera ${id}${total} solicitada`);
+        });
+        socket.on('pedido_tomado', (d) => {
+          programarRefrescoLive(`🚗 Carrera #${d?.pedido_id || ''} aceptada por conductor`);
+        });
+        socket.on('viaje_esperando_pago', (d) => {
+          programarRefrescoLive(`⏳ Carrera #${d?.pedido_id || ''} esperando Pago Móvil BNC`);
+        });
+        socket.on('nueva_oferta_precio', (d) => {
+          programarRefrescoLive(`🤝 Propuesta de precio ${fmtUsd(d?.monto_ofertado_usd)} en orden #${d?.pedido_id || ''}`);
+        });
+        socket.on('pago_bnc_aprobado', (d) => {
+          programarRefrescoLive(`✅ Pago BNC aprobado (${fmtBs(d?.monto)}) • Pedido #${d?.pedido_id || ''}`);
+        });
+        socket.on('pago_bnc_recibido_sin_asignar', (d) => {
+          programarRefrescoLive(`💳 Pago BNC recibido SIN asignar (${fmtBs(d?.monto)} • Ref ${d?.referencia || ''})`);
+        });
+        socket.on('viaje_cancelado', (d) => {
+          programarRefrescoLive(`⚠️ Carrera #${d?.pedido_id || ''} cancelada (${d?.rol || 'usuario'})`);
+        });
+        socket.on('viaje_culminado', (d) => {
+          programarRefrescoLive(`🏁 Carrera #${d?.pedido_id || ''} culminada con éxito`);
+        });
+        socket.on('propina_recibida', (d) => {
+          programarRefrescoLive(`🎁 Propina ${fmtUsd(d?.propina_usd)} en viaje #${d?.pedido_id || ''}`);
+        });
+        socket.on('paquete_verificado', (d) => {
+          programarRefrescoLive(`📦 Paquete verificado en envío #${d?.pedido_id || ''}`);
+        });
+      } catch (e) {
+        pill.classList.add('offline');
+        txt.textContent = 'Auto-refresh 15s';
+      }
+    }
+
+    async function cargarResumenEjecutivo() {
+      try {
+        const res = await fetch('/api/admin/dashboard/resumen');
+        const d = await res.json();
+        if (d.status !== 'success') return;
+
+        const op = d.operaciones || {};
+        const fl = d.flota || {};
+        const fi = d.finanzas || {};
+        const al = d.alertas || {};
+
+        document.getElementById('header-meta').textContent =
+          `THE JAYDI'S C.A. (J-50836065-6) • Hora VE: ${d.hora_ve} • BCV: ${fmtBs(d.tasa_bcv)} • Push FCM: ${d.fcm_activo ? 'ACTIVO' : 'INACTIVO'}`;
+
+        document.getElementById('kpi-bar').innerHTML = `
+          <div class="kpi-card accent-blue">
+            <div class="kpi-label">📡 Carreras Activas Ahora</div>
+            <div class="kpi-value">${op.activas_total || 0}</div>
+            <div class="kpi-sub">
+              🔎 Buscando: <strong>${op.buscando_conductor || 0}</strong> •
+              ⏳ BNC: <strong>${op.esperando_pago_bnc || 0}</strong><br/>
+              🚗 En camino: <strong>${op.en_camino || 0}</strong> •
+              📅 Agendadas: <strong>${op.agendados || 0}</strong>
+              ${op.ofertas_precio_pendientes ? `<br/>🤝 Ofertas activas: <strong>${op.ofertas_precio_pendientes}</strong>` : ''}
+            </div>
+          </div>
+
+          <div class="kpi-card accent-green">
+            <div class="kpi-label">🏍️ Flota en Vivo</div>
+            <div class="kpi-value">${fl.conductores_en_linea || 0} <span style="font-size:13px; color:#15803D;">en línea</span></div>
+            <div class="kpi-sub">
+              🚗 En carrera: <strong>${fl.conductores_ocupados || 0}</strong> •
+              ✅ Aprobados: <strong>${fl.conductores_aprobados || 0}</strong><br/>
+              ⏳ KYC Pendientes: <strong>${fl.conductores_kyc_pendientes || 0}</strong> •
+              👥 Usuarios: <strong>${fl.total_usuarios || 0}</strong>
+            </div>
+          </div>
+
+          <div class="kpi-card accent-orange">
+            <div class="kpi-label">📈 Operación de Hoy</div>
+            <div class="kpi-value">${fmtUsd(fi.volumen_hoy_usd)}</div>
+            <div class="kpi-sub">
+              Comisión Jaydi (${fi.comision_pct}%): <strong style="color:var(--verde);">${fmtUsd(fi.comision_hoy_usd)}</strong><br/>
+              ✅ Entregadas hoy: <strong>${op.carreras_hoy_entregadas || 0}</strong> •
+              ❌ Canceladas: <strong>${op.carreras_hoy_canceladas || 0}</strong>
+            </div>
+          </div>
+
+          <div class="kpi-card accent-teal">
+            <div class="kpi-label">💰 Acumulado Histórico</div>
+            <div class="kpi-value">${fmtUsd(fi.comision_total_usd)} <span style="font-size:11.5px; color:#0F766E;">Jaydi</span></div>
+            <div class="kpi-sub">
+              Bruto total: <strong>${fmtUsd(fi.volumen_total_usd)}</strong><br/>
+              Choferes: <strong>${fmtUsd(fi.neto_conductores_total_usd)}</strong> •
+              Propinas: <strong>${fmtUsd(fi.propinas_total_usd)}</strong>
+            </div>
+          </div>
+
+          <div class="kpi-card accent-red">
+            <div class="kpi-label">🚨 Alertas Pendientes</div>
+            <div class="kpi-value">${(al.apelaciones_pendientes || 0) + (al.retiros_pendientes || 0) + (al.bnc_sin_conciliar || 0)}</div>
+            <div class="kpi-sub">
+              ⚖️ Apelaciones: <strong>${al.apelaciones_pendientes || 0}</strong> (${al.apelaciones_por_pagar || 0} por pagar: ${fmtUsd(al.reembolsos_por_pagar_usd)})<br/>
+              🏦 Retiros: <strong>${al.retiros_pendientes || 0}</strong> (${fmtUsd(al.retiros_pendientes_usd)}) •
+              💳 BNC sueltos: <strong>${al.bnc_sin_conciliar || 0}</strong>
+            </div>
+          </div>
+
+          <div class="kpi-card accent-blue">
+            <div class="kpi-label">🏛️ Tasa BCV y Sistema</div>
+            <div class="kpi-value" style="font-size:19px;">${fmtBs(d.tasa_bcv)}</div>
+            <div class="kpi-sub">
+              Push FCM: <strong style="color:${d.fcm_activo ? 'var(--verde)' : 'var(--rojo)'};">${d.fcm_activo ? 'ACTIVO' : 'INACTIVO'}</strong><br/>
+              🚫 Suspendidos: <strong>${fl.usuarios_suspendidos || 0}</strong> •
+              Bloqueos: <strong>${al.bloqueos_activos || 0}</strong>
+            </div>
+          </div>
+        `;
+
+        setBadge('badge-tab-carreras', op.activas_total);
+        setBadge('badge-tab-conductores', al.kyc_pendientes);
+        setBadge('badge-tab-apelaciones', (al.apelaciones_pendientes || 0) + (al.apelaciones_por_pagar || 0));
+        setBadge('badge-tab-bnc', (al.bnc_sin_conciliar || 0) + (al.pagos_tienda_pendientes || 0));
+        setBadge('badge-tab-retiros', al.retiros_pendientes);
+        setBadge('badge-tab-usuarios', al.bloqueos_activos);
+        setBadge('badge-tab-mapa', al.mapa_correcciones_pendientes);
+      } catch (e) {
+        console.warn('Error cargando resumen KPI:', e);
+      }
+    }
+
+    function filtrarCarrerasDebounce() {
+      clearTimeout(timerDebounceCarreras);
+      timerDebounceCarreras = setTimeout(() => cargarCarreras(filtroCarrerasActual), 280);
+    }
+
+    async function cargarCarreras(filtro = 'activas') {
+      filtroCarrerasActual = filtro;
+      const cont = document.getElementById('lista-carreras');
+      const q = (document.getElementById('busqueda-carreras')?.value || '').trim();
+      try {
+        const url = `/api/admin/carreras?filtro=${encodeURIComponent(filtro)}&q=${encodeURIComponent(q)}`;
+        const res = await fetch(url);
+        const lista = await res.json();
+
+        if (!Array.isArray(lista) || lista.length === 0) {
+          cont.innerHTML = '<p class="empty-msg">No hay carreras en este filtro ahora mismo.</p>';
+          return;
+        }
+
+        cont.innerHTML = lista.map(r => {
+          const estSlug = (r.estado || '').replace(/\s+/g, '-');
+          const esActiva = !['entregado', 'cancelado'].includes(r.estado);
+          const vehTag = r.tipo_vehiculo === 'carro' ? '🚗 CARRO' : '🏍️ MOTO';
+          const srvTag = r.es_envio ? '📦 ENVÍO' : '🚕 VIAJE';
+          const mapLat = r.lat_actual || r.lat_origen;
+          const mapLng = r.lng_actual || r.lng_origen;
+          const mapsUrl = (mapLat && mapLng)
+            ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(mapLat + ',' + mapLng)}`
+            : '';
+
+          const ofertasHtml = (r.ofertas_pendientes && r.ofertas_pendientes.length > 0)
+            ? `<div class="offers-box">
+                <strong>🤝 Contraofertas activas (${r.ofertas_pendientes.length}):</strong>
+                ${r.ofertas_pendientes.map(o =>
+                  `<div style="margin-top:3px;">• ${escapeHtml(o.conductor_nombre)} propone <strong>${fmtUsd(o.monto_ofertado_usd)}</strong> (Tab: ${fmtUsd(o.monto_tabulador_usd)}) ${o.distancia_conductor_km ? `• a ${o.distancia_conductor_km} km` : ''}</div>`
+                ).join('')}
+               </div>`
+            : '';
+
+          const capEnv = escapeHtml(`Envío #${r.id} — ${r.objeto_descripcion || 'Paquete'}`);
+          const envioHtml = r.es_envio
+            ? `<div class="envio-box">
+                ${r.foto_paquete_url
+                  ? `<img class="envio-thumb" src="${escapeHtml(r.foto_paquete_url)}" data-url="${escapeHtml(r.foto_paquete_url)}" data-caption="${capEnv}" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" />`
+                  : ''
+                }
+                <div style="flex:1; min-width:170px; font-size:11.5px;">
+                  <strong>📦 Objeto:</strong> ${escapeHtml(r.objeto_descripcion || 'Sin descripción')}<br/>
+                  <span class="badge ${r.paquete_verificado_conductor ? 'badge-approved' : 'badge-pending'}" style="margin-top:4px;">
+                    ${r.paquete_verificado_conductor ? '✓ Verificado por conductor' : '⏳ Verificación pendiente'}
+                  </span>
+                </div>
+               </div>`
+            : '';
+
+          return `
+            <div class="ride-card st-${escapeHtml(estSlug)}">
+              <div class="ride-top">
+                <div>
+                  <div class="ride-id">Orden #${r.id} • ${srvTag} • ${vehTag}</div>
+                  <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:4px;">
+                    <span class="badge badge-${escapeHtml(estSlug)}">${escapeHtml(r.estado)}</span>
+                    <span class="badge badge-offline">🕒 ${escapeHtml(r.fecha_ve)} ${esActiva ? `(${r.minutos_activo} min)` : ''}</span>
+                    ${r.fecha_programada ? `<span class="badge badge-agendado">📅 ${escapeHtml(r.fecha_programada)} ${escapeHtml(r.hora_programada)}</span>` : ''}
+                  </div>
+                </div>
+                <div>
+                  <div class="ride-price">${fmtUsd(r.total_usd)}</div>
+                  <div style="font-size:10.5px; color:#64748B; text-align:right;">
+                    ${r.monto_ves > 0 ? fmtBs(r.monto_ves) : ''}
+                    ${r.es_oferta_cliente ? `<br/><strong style="color:var(--teal);">Oferta (Tab: ${fmtUsd(r.tarifa_tabulador_usd)})</strong>` : ''}
+                  </div>
+                </div>
+              </div>
+
+              <div class="participants-grid">
+                <div class="participant-box">
+                  <span class="role-tag">👤 Cliente (Solicitante)</span>
+                  <strong>${escapeHtml(r.cliente_nombre)}</strong> (#${r.cliente_id})<br/>
+                  ${r.cliente_telefono ? `📱 ${escapeHtml(r.cliente_telefono)}<br/>` : ''}
+                  <span style="color:#64748B; font-size:10.5px;">${escapeHtml(r.cliente_email)}</span>
+                </div>
+                <div class="participant-box">
+                  <span class="role-tag">🏍️ Conductor Asignado</span>
+                  ${r.repartidor_id
+                    ? `<strong>${escapeHtml(r.repartidor_nombre)}</strong> (#${r.repartidor_id})
+                       ${r.repartidor_placa ? `<br/>Placa: <strong>${escapeHtml(r.repartidor_placa)}</strong>` : ''}
+                       ${r.repartidor_telefono ? `<br/>📱 ${escapeHtml(r.repartidor_telefono)}` : ''}
+                       ${r.distancia_conductor_km ? `<br/><span style="color:var(--teal); font-weight:700;">A ${r.distancia_conductor_km} km (~${r.eta_conductor_min || 0} min)</span>` : ''}`
+                    : `<span style="color:#D97706; font-weight:700;">🔎 Esperando que un conductor acepte...</span>`
+                  }
+                </div>
+              </div>
+
+              <div class="route-box">
+                <div>🟢 <strong>Origen:</strong> ${escapeHtml(r.origen)}</div>
+                <div style="margin-top:3px;">🔴 <strong>Destino:</strong> ${escapeHtml(r.destino)}</div>
+                <div style="margin-top:4px; font-size:11px; color:#475569;">
+                  Distancia: <strong>${escapeHtml(r.distancia_km)} km</strong>
+                  ${r.duracion_min ? ` • ETA: <strong>~${r.duracion_min} min</strong>` : ''}
+                </div>
+              </div>
+
+              <div class="finance-strip">
+                <span>💳 <strong>${escapeHtml(r.metodo_pago)}</strong></span>
+                <span>Estado pago: <strong>${escapeHtml(r.pago_estado)}</strong></span>
+                ${r.estado === 'esperando_pago' && r.pago_segundos_restantes > 0
+                  ? `<span style="color:var(--rojo); font-weight:800;">⏱️ Expira en ${Math.ceil(r.pago_segundos_restantes / 60)} min</span>`
+                  : ''
+                }
+                ${r.pago_referencia ? `<span>Ref BNC: <strong>${escapeHtml(r.pago_referencia)}</strong></span>` : ''}
+                ${r.estado === 'entregado'
+                  ? `<span>Comisión: <strong>${fmtUsd(r.comision_usd)}</strong> • Neto chofer: <strong>${fmtUsd(r.neto_conductor_usd)}</strong>${r.propina_usd > 0 ? ` • Propina: <strong style="color:var(--teal);">+${fmtUsd(r.propina_usd)}</strong>` : ''}</span>`
+                  : ''
+                }
+              </div>
+
+              ${ofertasHtml}
+              ${envioHtml}
+
+              ${r.razon_cancelacion ? `<div style="font-size:11.5px; color:var(--rojo); background:#FEF2F2; padding:7px 10px; border-radius:8px;"><strong>Motivo cancelación:</strong> ${escapeHtml(r.razon_cancelacion)}</div>` : ''}
+              ${r.calificacion_conductor ? `<div style="font-size:11.5px; color:#1E40AF;">⭐ Cliente calificó: <span class="stars">${renderEstrellas(r.calificacion_conductor)}</span> ${r.resena_conductor ? `"${escapeHtml(r.resena_conductor)}"` : ''}</div>` : ''}
+
+              <div class="card-actions">
+                <button class="btn btn-azul btn-sm" onclick="verChatPedidoAdmin(${r.id})">💬 Chat (${r.cantidad_mensajes || 0})</button>
+                ${mapsUrl ? `<a class="btn btn-teal btn-sm" href="${mapsUrl}" target="_blank">🗺️ Ubicación GPS</a>` : ''}
+                ${esActiva ? `<button class="btn btn-rojo btn-sm" onclick="forzarCancelarCarrera(${r.id})">⚠️ Forzar Cancelación</button>` : ''}
+              </div>
+            </div>
+          `;
+        }).join('');
+      } catch (e) {
+        cont.innerHTML = '<p class="empty-msg">Error consultando carreras en vivo.</p>';
+      }
+    }
+
+    async function forzarCancelarCarrera(pedidoId) {
+      const motivo = prompt(`Motivo para cancelar y liberar la carrera #${pedidoId} desde Administración:`, 'Liberada por soporte técnico');
+      if (motivo === null) return;
+      const res = await fetch(`/api/admin/carreras/${pedidoId}/forzar_cancelar`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ motivo: motivo.trim() || 'Liberada por administración' })
+      });
+      const data = await res.json();
+      mostrarToast(data.mensaje || 'Carrera actualizada');
+      cargarResumenEjecutivo();
+      cargarCarreras(filtroCarrerasActual);
+    }
+
     async function cargarConductores(estado = '') {
       filtroConductoresActual = estado;
       const contenedor = document.getElementById('lista-conductores');
-      contenedor.innerHTML = '<p class="empty-msg">Cargando conductores...</p>';
       try {
         const url = estado ? `/api/admin/conductores?estado=${encodeURIComponent(estado)}` : '/api/admin/conductores';
         const res = await fetch(url);
         const lista = await res.json();
 
         if (!Array.isArray(lista) || lista.length === 0) {
-          contenedor.innerHTML = '<p class="empty-msg">No hay conductores registrados en este filtro.</p>';
+          contenedor.innerHTML = '<p class="empty-msg">No hay conductores en este filtro.</p>';
           return;
         }
 
         contenedor.innerHTML = lista.map(c => {
           const docs = c.documentos || {};
-          const videoUrl = c.video_vehiculo || docs.video_vehiculo || c.video || docs.video || c.video_inspeccion || docs.video_inspeccion;
+          const videoUrl = c.video_vehiculo || docs.video_vehiculo;
           const cascoConductorUrl = docs.casco_conductor || null;
           const cascoPasajeroUrl = docs.casco_pasajero || null;
 
@@ -843,122 +1471,137 @@
           const nombreSeguroHtml = escapeHtml(nombreCompleto);
           const vehiculoActivo = (c.vehiculo_activo || c.tipo_vehiculo || 'moto').toLowerCase();
 
-          const motoEstadoClase = c.moto_aprobada ? 'aprobado' : (c.moto_pendiente ? 'pendiente' : '');
-          const carroEstadoClase = c.carro_aprobado ? 'aprobado' : (c.carro_pendiente ? 'pendiente' : '');
+          const estaAprobadoTotal = (c.estado === 'approved') && !c.moto_pendiente && !c.carro_pendiente;
+          const estaSuspendido = (c.estado === 'suspended') || c.cuenta_suspendida;
+          const claseEstadoCard = estaSuspendido ? 'is-suspended' : (estaAprobadoTotal ? 'is-approved' : 'is-pending');
 
-          const motoBadge = c.moto_aprobada
-            ? '<span class="badge badge-approved">Aprobada</span>'
-            : (c.moto_pendiente
-                ? '<span class="badge badge-pending">Pendiente</span>'
-                : '<span class="badge badge-suspended">No reg.</span>');
+          const tienePagoMovil = Boolean(c.banco_pago || c.cedula_pago || c.telefono_pago);
+          const pagoMovilHtml = tienePagoMovil
+            ? `<p><strong>Pago Móvil:</strong> ${escapeHtml([c.banco_pago, c.cedula_pago ? 'CI ' + c.cedula_pago : '', c.telefono_pago].filter(Boolean).join(' • '))}</p>`
+            : `<p><strong>Pago Móvil:</strong> <span class="badge badge-pending">Sin configurar aún</span></p>`;
 
-          const carroBadge = c.carro_aprobado
-            ? '<span class="badge badge-approved">Aprobado</span>'
-            : (c.carro_pendiente
-                ? '<span class="badge badge-pending">Pendiente</span>'
-                : '<span class="badge badge-suspended">No reg.</span>');
+          const mostrarMoto = c.moto_aprobada || c.moto_pendiente || (!c.carro_aprobado && !c.carro_pendiente && c.tipo_vehiculo === 'moto');
+          const mostrarCarro = c.carro_aprobado || c.carro_pendiente || (!c.moto_aprobada && !c.moto_pendiente && c.tipo_vehiculo === 'carro');
 
-          const mostrarBloqueCascos =
-            (c.tipo_vehiculo === 'moto') ||
-            c.moto_aprobada ||
-            c.moto_pendiente ||
-            cascoConductorUrl ||
-            cascoPasajeroUrl;
+          let vehiculosHtml = '';
+          if (mostrarMoto) {
+            vehiculosHtml += `
+              <div class="vehiculo-card ${c.moto_aprobada ? 'aprobado' : 'pendiente'}">
+                <div class="vehiculo-title">
+                  <span>🏍️ Moto</span>
+                  <span class="badge ${c.moto_aprobada ? 'badge-approved' : 'badge-pending'}">${c.moto_aprobada ? '✓ Aprobada' : 'Pendiente'}</span>
+                </div>
+                ${c.placa_moto ? `<div class="vehiculo-meta">Placa: <strong>${escapeHtml(c.placa_moto)}</strong></div>` : ''}
+                <div style="display:flex; gap:6px; margin-top:2px;">
+                  ${c.moto_aprobada
+                    ? `<button class="btn btn-gris btn-sm" onclick="revocarVehiculo(${c.conductor_id}, 'moto')">Revocar Moto</button>`
+                    : `<button class="btn btn-verde btn-sm" onclick="aprobarVehiculo(${c.conductor_id}, 'moto')">✓ Aprobar Moto</button>`
+                  }
+                </div>
+              </div>`;
+          }
+          if (mostrarCarro) {
+            vehiculosHtml += `
+              <div class="vehiculo-card ${c.carro_aprobado ? 'aprobado' : 'pendiente'}">
+                <div class="vehiculo-title">
+                  <span>🚗 Carro</span>
+                  <span class="badge ${c.carro_aprobado ? 'badge-approved' : 'badge-pending'}">${c.carro_aprobado ? '✓ Aprobado' : 'Pendiente'}</span>
+                </div>
+                ${c.placa_carro ? `<div class="vehiculo-meta">Placa: <strong>${escapeHtml(c.placa_carro)}</strong></div>` : ''}
+                <div style="display:flex; gap:6px; margin-top:2px;">
+                  ${c.carro_aprobado
+                    ? `<button class="btn btn-gris btn-sm" onclick="revocarVehiculo(${c.conductor_id}, 'carro')">Revocar Carro</button>`
+                    : `<button class="btn btn-verde btn-sm" onclick="aprobarVehiculo(${c.conductor_id}, 'carro')">✓ Aprobar Carro</button>`
+                  }
+                </div>
+              </div>`;
+          }
 
-          const bloqueCascosHtml = mostrarBloqueCascos ? `
+          const tieneCascosInfo = Boolean(cascoConductorUrl || cascoPasajeroUrl || c.tipo_casco || c.moto_pendiente);
+          const bloqueCascosHtml = (mostrarMoto && tieneCascosInfo) ? `
             <div class="cascos-box">
-              <div class="casco-header">
-                <span>🪖 Cascos Moto: ${escapeHtml(c.tipo_casco || 'Sin especificar')}</span>
-                <span class="badge ${c.cascos_buen_estado ? 'badge-approved' : 'badge-pending'}">
-                  ${c.cascos_buen_estado ? '✓ Buen estado confirmado' : 'Sin confirmar'}
-                </span>
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; font-weight:800; color:var(--azul);">
+                <span>🪖 Cascos${c.tipo_casco ? ': ' + escapeHtml(c.tipo_casco) : ''}</span>
+                ${c.cascos_buen_estado ? `<span class="badge badge-approved">✓ Buen estado</span>` : (c.moto_pendiente ? `<span class="badge badge-pending">Pendiente confirmar</span>` : '')}
               </div>
-              <div class="docs-links" style="margin: 4px 0 0 0;">
-                ${cascoConductorUrl
-                  ? `<a class="doc-chip casco-chip" href="${cascoConductorUrl}" target="_blank">🪖 Casco Conductor (S3)</a>`
-                  : `<span class="doc-chip" style="background:#EEEEEE; color:#888; border:1px dashed #CCC;">🪖 Casco Conductor pendiente</span>`
-                }
-                ${cascoPasajeroUrl
-                  ? `<a class="doc-chip casco-chip" href="${cascoPasajeroUrl}" target="_blank">🪖 Casco Pasajero (S3)</a>`
-                  : `<span class="doc-chip" style="background:#EEEEEE; color:#888; border:1px dashed #CCC;">🪖 Casco Pasajero pendiente</span>`
-                }
-              </div>
-            </div>
-          ` : '';
+              ${(cascoConductorUrl || cascoPasajeroUrl) ? `
+                <div class="docs-links" style="margin-top:5px;">
+                  ${cascoConductorUrl ? `<a class="doc-chip casco-chip" href="${cascoConductorUrl}" target="_blank">🪖 Casco Conductor</a>` : ''}
+                  ${cascoPasajeroUrl ? `<a class="doc-chip casco-chip" href="${cascoPasajeroUrl}" target="_blank">🪖 Casco Pasajero</a>` : ''}
+                </div>` : ''
+              }
+            </div>` : '';
+
+          const chipsDocs = [
+            docs.cedula_img ? `<a class="doc-chip" href="${docs.cedula_img}" target="_blank">🪪 Cédula</a>` : '',
+            docs.licencia ? `<a class="doc-chip" href="${docs.licencia}" target="_blank">🪪 Licencia</a>` : '',
+            docs.cert_medico ? `<a class="doc-chip" href="${docs.cert_medico}" target="_blank">🩺 Cert. Médico</a>` : '',
+            docs.seguro ? `<a class="doc-chip" href="${docs.seguro}" target="_blank">🛡️ RCV</a>` : '',
+            docs.carnet_circulacion ? `<a class="doc-chip" href="${docs.carnet_circulacion}" target="_blank">📄 Carnet Circ.</a>` : '',
+            videoUrl ? `<a class="doc-chip video-chip" href="${videoUrl}" target="_blank">🎥 Video Vehículo</a>` : (c.estado === 'pending' ? `<span class="badge badge-pending">🎥 Video faltante</span>` : ''),
+          ].filter(Boolean).join('');
+
+          const saldoNum = Number(c.saldo_wallet_usd || 0);
+          const saldoColor = saldoNum < 0 ? 'var(--rojo)' : 'var(--verde)';
+
+          const badgeEstadoVivo = estaSuspendido
+            ? '<span class="badge badge-suspended">🚫 Suspendido</span>'
+            : (c.carrera_activa_id
+                ? `<span class="badge badge-en-camino">🚗 En carrera #${c.carrera_activa_id}</span>`
+                : (c.en_linea
+                    ? '<span class="badge badge-online">🟢 En línea</span>'
+                    : '<span class="badge badge-offline">⚫ Fuera de línea</span>'));
 
           return `
-            <div class="driver-box">
+            <div class="driver-box ${claseEstadoCard}">
               <div class="driver-info">
-                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; flex-wrap:wrap;">
-                  <strong style="font-size:15px;">${nombreSeguroHtml} (ID #${c.user_id})</strong>
-                  <div style="display:flex; gap:6px; align-items:center;">
-                    <span class="badge badge-activo">${vehiculoActivo === 'carro' ? '🚗 Activo: Carro' : '🏍️ Activo: Moto'}</span>
-                    <span class="badge badge-${escapeHtml(c.estado)}">${escapeHtml(c.estado)}</span>
+                <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; margin-bottom:8px; flex-wrap:wrap;">
+                  <div>
+                    <strong style="font-size:15px;">${nombreSeguroHtml}</strong> <span style="font-size:11px; color:#64748B;">(#${c.user_id})</span>
+                    ${c.email ? `<div style="font-size:11px; color:#64748B;">${escapeHtml(c.email)}</div>` : ''}
+                  </div>
+                  <div style="display:flex; gap:5px; align-items:center; flex-wrap:wrap;">
+                    ${badgeEstadoVivo}
+                    ${estaAprobadoTotal ? '<span class="badge badge-approved">✅ Aprobado</span>' : `<span class="badge badge-${escapeHtml(c.estado)}">${escapeHtml(c.estado)}</span>`}
                   </div>
                 </div>
-                <p><strong>Cédula:</strong> ${escapeHtml(c.cedula_texto)} • <strong>Tel:</strong> ${escapeHtml(c.telefono)}</p>
-                <p><strong>Dirección:</strong> ${escapeHtml(c.direccion)}</p>
-                ${c.anio_vehiculo ? `<p><strong>Año del Vehículo:</strong> ${escapeHtml(c.anio_vehiculo)}</p>` : ''}
-                <p><strong>Viajes Culminados:</strong> ${c.viajes_completados || 0} • <strong>Monedero:</strong> $${Number(c.saldo_wallet_usd || 0).toFixed(2)}</p>
-                <p><strong>Pago Móvil:</strong> ${escapeHtml(c.banco_pago)} | CI: ${escapeHtml(c.cedula_pago)} | Tel: ${escapeHtml(c.telefono_pago)}</p>
+
+                <p><strong>CI:</strong> ${escapeHtml(c.cedula_texto)} • <strong>Tel:</strong> ${escapeHtml(c.telefono)}</p>
+                ${c.direccion ? `<p><strong>Dirección:</strong> ${escapeHtml(c.direccion)}</p>` : ''}
+                ${c.anio_vehiculo ? `<p><strong>Año Vehículo:</strong> ${escapeHtml(c.anio_vehiculo)}</p>` : ''}
+                <p>
+                  <strong>Rating:</strong> <span class="stars">★ ${Number(c.promedio_estrellas || 5).toFixed(2)}</span> (${c.total_calificaciones || 0}) •
+                  <strong>Viajes:</strong> ${c.viajes_completados || 0} •
+                  <strong>Monedero:</strong> <strong style="color:${saldoColor};">${fmtUsd(saldoNum)}</strong>
+                </p>
+                ${pagoMovilHtml}
                 <p>
                   <strong>T&amp;C Conductor:</strong>
                   ${c.acepto_terminos_conductor
-                    ? `<span class="badge badge-approved">✓ Aceptado v${escapeHtml(c.terminos_conductor_version || '1.1')} (${escapeHtml(c.terminos_conductor_aceptados_at || '')})</span>`
-                    : `<span class="badge badge-pending">⏳ Pendiente de aceptación</span>`
+                    ? `<span class="badge badge-approved">✓ v${escapeHtml(c.terminos_conductor_version || '1.1')}</span>`
+                    : `<span class="badge badge-pending">Pendiente</span>`
                   }
+                  <span class="badge badge-activo" style="margin-left:4px;">${vehiculoActivo === 'carro' ? '🚗 Activo: Carro' : '🏍️ Activo: Moto'}</span>
                 </p>
 
-                <!-- CONTROL DE VEHÍCULOS MOTO Y CARRO -->
-                <div class="vehiculos-panel">
-                  <div class="vehiculo-card ${motoEstadoClase}">
-                    <div class="vehiculo-title">
-                      <span>🏍️ Moto</span>
-                      ${motoBadge}
-                    </div>
-                    <div class="vehiculo-meta">Placa: <strong>${escapeHtml(c.placa_moto || 'N/A')}</strong></div>
-                    <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:2px;">
-                      ${!c.moto_aprobada
-                        ? `<button class="btn btn-verde" style="padding:5px 9px; font-size:10.5px;" onclick="aprobarVehiculo(${c.conductor_id}, 'moto')">✓ Aprobar Moto</button>`
-                        : `<button class="btn btn-gris" style="padding:5px 9px; font-size:10.5px;" onclick="revocarVehiculo(${c.conductor_id}, 'moto')">Revocar Moto</button>`
-                      }
-                    </div>
-                  </div>
-
-                  <div class="vehiculo-card ${carroEstadoClase}">
-                    <div class="vehiculo-title">
-                      <span>🚗 Carro</span>
-                      ${carroBadge}
-                    </div>
-                    <div class="vehiculo-meta">Placa: <strong>${escapeHtml(c.placa_carro || 'N/A')}</strong></div>
-                    <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:2px;">
-                      ${!c.carro_aprobado
-                        ? `<button class="btn btn-verde" style="padding:5px 9px; font-size:10.5px;" onclick="aprobarVehiculo(${c.conductor_id}, 'carro')">✓ Aprobar Carro</button>`
-                        : `<button class="btn btn-gris" style="padding:5px 9px; font-size:10.5px;" onclick="revocarVehiculo(${c.conductor_id}, 'carro')">Revocar Carro</button>`
-                      }
-                    </div>
-                  </div>
-                </div>
-
+                <div class="vehiculos-panel">${vehiculosHtml}</div>
                 ${bloqueCascosHtml}
-
-                <div class="docs-links">
-                  ${docs.cedula_img ? `<a class="doc-chip" href="${docs.cedula_img}" target="_blank">🪪 Cédula</a>` : ''}
-                  ${docs.licencia ? `<a class="doc-chip" href="${docs.licencia}" target="_blank">🪪 Licencia</a>` : ''}
-                  ${docs.cert_medico ? `<a class="doc-chip" href="${docs.cert_medico}" target="_blank">🩺 Cert. Médico</a>` : ''}
-                  ${docs.seguro ? `<a class="doc-chip" href="${docs.seguro}" target="_blank">🛡️ RCV</a>` : ''}
-                  ${docs.carnet_circulacion ? `<a class="doc-chip" href="${docs.carnet_circulacion}" target="_blank">📄 Carnet Circ.</a>` : ''}
-                  ${videoUrl
-                    ? `<a class="doc-chip" href="${videoUrl}" target="_blank" style="background:var(--naranja); color:var(--blanco); box-shadow: 0 2px 4px rgba(240,125,0,0.3);">🎥 Video del Vehículo</a>`
-                    : `<span class="doc-chip" style="background:#EEEEEE; color:#999; border: 1px dashed #CCC;">🎥 Video no registrado</span>`
-                  }
-                </div>
+                ${chipsDocs ? `<div class="docs-links">${chipsDocs}</div>` : ''}
               </div>
-              <div class="driver-actions">
-                <button class="btn btn-verde" onclick="aprobarConductor(${c.conductor_id})">✓ Aprobar Solicitud</button>
-                <button class="btn btn-rojo" onclick="suspenderConductor(${c.conductor_id})">✕ Suspender</button>
-                <button class="btn btn-azul" data-userid="${c.user_id}" data-nombre="${nombreSeguroHtml}" onclick="verHistorialConductor(Number(this.dataset.userid), this.dataset.nombre)">
-                  📜 Historial, Reseñas y Chats
+
+              <div class="card-actions">
+                ${!estaAprobadoTotal && !estaSuspendido
+                  ? `<button class="btn btn-verde btn-sm" onclick="aprobarConductor(${c.conductor_id})">✓ Aprobar Solicitud</button>`
+                  : ''
+                }
+                ${estaSuspendido
+                  ? `<button class="btn btn-verde btn-sm" onclick="reactivarUsuario(${c.user_id})">♻️ Reactivar Cuenta</button>`
+                  : `<button class="btn btn-rojo btn-sm" onclick="suspenderConductor(${c.conductor_id})">🚫 Suspender</button>`
+                }
+                ${!mostrarCarro ? `<button class="btn btn-outline btn-sm" onclick="aprobarVehiculo(${c.conductor_id}, 'carro')">+ Habilitar Carro</button>` : ''}
+                ${!mostrarMoto ? `<button class="btn btn-outline btn-sm" onclick="aprobarVehiculo(${c.conductor_id}, 'moto')">+ Habilitar Moto</button>` : ''}
+                <button class="btn btn-azul btn-sm" data-userid="${c.user_id}" data-nombre="${nombreSeguroHtml}" onclick="verHistorialConductor(Number(this.dataset.userid), this.dataset.nombre)">
+                  📜 Historial y Chats
                 </button>
               </div>
             </div>
@@ -971,6 +1614,8 @@
 
     async function aprobarConductor(id) {
       await fetch(`/api/admin/aprobar_conductor/${id}`, { method: 'POST' });
+      mostrarToast('✅ Conductor aprobado');
+      cargarResumenEjecutivo();
       cargarConductores(filtroConductoresActual);
     }
 
@@ -978,131 +1623,250 @@
       const res = await fetch(`/api/admin/aprobar_vehiculo/${conductorId}/${vehiculo}`, { method: 'POST' });
       const data = await res.json();
       if (!res.ok) alert(data.error || data.mensaje || 'Error aprobando vehículo');
+      else mostrarToast(`✅ ${vehiculo.toUpperCase()} habilitado`);
+      cargarResumenEjecutivo();
       cargarConductores(filtroConductoresActual);
     }
 
     async function revocarVehiculo(conductorId, vehiculo) {
-      if (!confirm(`¿Seguro que deseas revocar el permiso de ${vehiculo.toUpperCase()} para este conductor?`)) return;
+      if (!confirm(`¿Seguro que deseas revocar el permiso de ${vehiculo.toUpperCase()}?`)) return;
       const res = await fetch(`/api/admin/revocar_vehiculo/${conductorId}/${vehiculo}`, { method: 'POST' });
       const data = await res.json();
       if (!res.ok) alert(data.error || data.mensaje || 'Error revocando vehículo');
+      cargarResumenEjecutivo();
       cargarConductores(filtroConductoresActual);
     }
 
     async function suspenderConductor(id) {
       if (!confirm('¿Seguro que deseas suspender a este conductor?')) return;
       await fetch(`/api/admin/suspender_conductor/${id}`, { method: 'POST' });
+      mostrarToast('🚫 Conductor suspendido');
+      cargarResumenEjecutivo();
       cargarConductores(filtroConductoresActual);
     }
 
-    // 2. VER HISTORIAL DE VIAJES CULMINADOS, RESEÑAS PERMANENTES Y CHATS
-    async function verHistorialConductor(userId, nombreConductor) {
-      const modal = document.getElementById('modal-historial');
-      const titulo = document.getElementById('modal-titulo');
-      const cuerpo = document.getElementById('modal-cuerpo');
-
-      titulo.textContent = `Historial Permanente y Auditoría: ${nombreConductor} (ID #${userId})`;
-      cuerpo.innerHTML = '<p class="empty-msg">Cargando carreras, valoraciones y chats desde Neon...</p>';
-      modal.classList.add('open');
-
+    async function cargarApelaciones(estado = 'pendiente') {
+      filtroApelacionesActual = estado;
+      const cont = document.getElementById('lista-apelaciones');
       try {
-        const res = await fetch(`/api/admin/conductor_chats/${userId}`);
-        const viajes = await res.json();
+        const url = estado ? `/api/admin/apelaciones?estado=${encodeURIComponent(estado)}` : '/api/admin/apelaciones';
+        const res = await fetch(url);
+        const lista = await res.json();
 
-        if (!Array.isArray(viajes) || viajes.length === 0) {
-          cuerpo.innerHTML = '<p class="empty-msg">Este conductor aún no tiene carreras registradas en el historial.</p>';
+        if (!Array.isArray(lista) || lista.length === 0) {
+          cont.innerHTML = '<p class="empty-msg">No hay apelaciones en este filtro.</p>';
           return;
         }
 
-        cuerpo.innerHTML = viajes.map(v => {
-          const nombreCli = escapeHtml(v.cliente_nombre || `Cliente #${v.cliente_id}`);
-          const tieneResenaConductor = v.calificacion_conductor || (v.resena_conductor && v.resena_conductor.trim() !== '');
-          const tieneResenaCliente = v.calificacion_cliente || (v.resena_cliente && v.resena_cliente.trim() !== '');
-          const capEnvioHist = escapeHtml(`Envío #${v.pedido_id} — ${v.objeto_descripcion || 'Paquete'}`);
-          const envioHtml = (v.es_envio || v.objeto_descripcion || v.foto_paquete_url)
-            ? `<div class="envio-box">
-                ${v.foto_paquete_url
-                  ? `<img class="envio-thumb" src="${escapeHtml(v.foto_paquete_url)}" data-url="${escapeHtml(v.foto_paquete_url)}" data-caption="${capEnvioHist}" alt="Foto del paquete" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" />`
-                  : `<div class="envio-thumb" style="display:flex;align-items:center;justify-content:center;font-size:11px;color:#999;text-align:center;padding:6px;cursor:default;">Sin foto S3</div>`
-                }
-                <div style="flex:1; min-width:200px;">
-                  <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:6px;">
-                    <span class="badge badge-pending">📦 MODO ENVÍO</span>
-                    ${v.paquete_verificado_conductor
-                      ? `<span class="badge badge-approved">✓ Verificado por conductor (${escapeHtml(v.paquete_verificado_at || '')})</span>`
-                      : `<span class="badge badge-suspended">⏳ Sin verificación visual del conductor</span>`
-                    }
-                  </div>
-                  <p style="font-size:12.5px; color:#1E293B;"><strong>Objeto declarado:</strong> ${escapeHtml(v.objeto_descripcion || 'No especificado')}</p>
-                </div>
-               </div>`
-            : '';
-
-          const mensajesHtml = (v.mensajes && v.mensajes.length > 0)
-            ? `<div class="chat-box">
-                <strong style="font-size:11px; color:#555; display:block; margin-bottom:6px;">💬 Historial de Mensajes (${v.mensajes.length}):</strong>
-                ${v.mensajes.map(m => `
-                  <div class="chat-msg ${escapeHtml(m.remitente)}">
-                    <strong>[${escapeHtml(m.hora)}] ${escapeHtml((m.remitente || '').toUpperCase())}:</strong> ${escapeHtml(m.texto)}
-                    ${m.imagen_url ? `<div style="margin-top:6px;"><img src="${escapeHtml(m.imagen_url)}" data-url="${escapeHtml(m.imagen_url)}" data-caption="${escapeHtml('Foto en chat — Orden #' + v.pedido_id)}" style="max-width:160px; max-height:120px; border-radius:8px; cursor:zoom-in;" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" /></div>` : ''}
-                  </div>
-                `).join('')}
-               </div>`
-            : `<p style="font-size:11px; color:#888; margin-top:8px;">Sin mensajes de chat en esta carrera.</p>`;
-
-          const totalUsd = Number(v.total_usd || 0).toFixed(2);
-          const netoUsd = Number(v.neto_conductor_usd || 0).toFixed(2);
-          const comisionUsd = Number(v.comision_usd || 0).toFixed(2);
-          const propinaUsd = Number(v.propina_usd || 0).toFixed(2);
-
+        cont.innerHTML = lista.map(a => {
+          const pm = a.pago_movil_cliente || {};
           return `
-            <div class="trip-item">
-              <div class="trip-top">
-                <strong>Orden #${v.pedido_id} • Fecha: ${escapeHtml(v.fecha)} • Cliente: ${nombreCli}</strong>
-                <span class="badge badge-${escapeHtml((v.estado_carrera || '').replace(' ', '-'))}">${escapeHtml(v.estado_carrera)} • $${totalUsd}</span>
+            <div class="ride-card">
+              <div class="ride-top">
+                <div>
+                  <div class="ride-id">Apelación #${a.id} • Orden #${a.pedido_id}</div>
+                  <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:4px;">
+                    <span class="badge badge-${escapeHtml(a.estado)}">${escapeHtml(a.estado.replace(/_/g, ' '))}</span>
+                    <span class="badge badge-offline">${escapeHtml(a.tipo_evento.replace(/_/g, ' '))}</span>
+                    <span class="badge badge-offline">🕒 ${escapeHtml(a.fecha_ve)}</span>
+                  </div>
+                </div>
+                <div class="ride-price">
+                  ${fmtUsd(a.monto_viaje_usd)}
+                  <div style="font-size:10.5px; color:#475569;">${fmtBs(a.monto_reembolso_ves)}</div>
+                </div>
               </div>
-              <p style="font-size:13px; margin-bottom:6px;"><strong>Ruta / Destino:</strong> ${escapeHtml(v.destino)}</p>
-              <p style="font-size:11.5px; color:#475569; margin-bottom:6px;">
-                <strong>Liquidación interna:</strong> Bruto $${totalUsd} • Comisión $${comisionUsd} • Neto Conductor $${netoUsd}
-                ${Number(v.propina_usd || 0) > 0 ? ` • <strong style="color:#0F766E;">Propina (100%): +$${propinaUsd}</strong>` : ''}
-              </p>
-              ${v.razon_cancelacion ? `<p style="font-size:12px; color:#D32F2F;"><strong>Motivo cancelación:</strong> ${escapeHtml(v.razon_cancelacion)}</p>` : ''}
-              ${envioHtml}
 
-              ${tieneResenaConductor ? `
-                <div class="review-box cliente-review">
-                  <strong>⭐ Valoración dejada por el cliente (${nombreCli}) al conductor:</strong>
-                  <span class="stars">${renderEstrellas(v.calificacion_conductor || 5)}</span>
-                  ${v.resena_conductor ? `<p style="margin-top:4px; font-style:italic;">"${escapeHtml(v.resena_conductor)}"</p>` : ''}
+              <div class="participants-grid">
+                <div class="participant-box">
+                  <span class="role-tag">👤 Cliente</span>
+                  <strong>${escapeHtml(a.cliente_nombre)}</strong> (#${a.cliente_id})<br/>
+                  ${a.cliente_telefono ? `📱 ${escapeHtml(a.cliente_telefono)}<br/>` : ''}
+                  ${pm.completo
+                    ? `<span style="color:var(--verde); font-weight:700;">PM: ${escapeHtml(pm.banco)} • ${escapeHtml(pm.cedula)} • ${escapeHtml(pm.telefono)}</span>`
+                    : `<span style="color:var(--amber);">Sin Pago Móvil guardado</span>`
+                  }
                 </div>
-              ` : ''}
-
-              ${tieneResenaCliente ? `
-                <div class="review-box">
-                  <strong>🚗 Valoración dejada por el conductor hacia ${nombreCli}:</strong>
-                  <span class="stars">${renderEstrellas(v.calificacion_cliente || 5)}</span>
-                  ${v.resena_cliente ? `<p style="margin-top:4px; font-style:italic;">"${escapeHtml(v.resena_cliente)}"</p>` : ''}
+                <div class="participant-box">
+                  <span class="role-tag">🏍️ Conductor</span>
+                  <strong>${escapeHtml(a.conductor_nombre)}</strong>${a.conductor_id ? ` (#${a.conductor_id})` : ''}<br/>
+                  ${a.conductor_id ? `Saldo actual: <strong>${fmtUsd(a.conductor_saldo_contable_usd)}</strong>` : ''}
+                  ${a.distancia_al_destino_m !== null ? `<br/>Dist. al destino al cancelar: <strong>${Math.round(a.distancia_al_destino_m)} m</strong>` : ''}
                 </div>
-              ` : ''}
+              </div>
 
-              ${mensajesHtml}
+              <div class="route-box">
+                <div><strong>Motivo (${escapeHtml(a.rol_iniciador)}):</strong> "${escapeHtml(a.motivo)}"</div>
+                <div style="margin-top:4px; font-size:11px; color:#475569;">Ruta: ${escapeHtml(a.origen)} → ${escapeHtml(a.destino)}</div>
+                ${a.nota_admin ? `<div style="margin-top:4px; font-size:11px; color:var(--azul);"><strong>Nota Admin:</strong> ${escapeHtml(a.nota_admin)}</div>` : ''}
+                ${a.referencia_reembolso ? `<div style="margin-top:4px; font-size:11px; color:var(--verde);"><strong>Ref. Reembolso:</strong> ${escapeHtml(a.referencia_reembolso)}</div>` : ''}
+              </div>
+
+              <div class="card-actions">
+                <button class="btn btn-azul btn-sm" onclick="verChatPedidoAdmin(${a.pedido_id})">💬 Chat (${a.cantidad_mensajes_chat || 0} • 📷 ${a.cantidad_fotos_chat || 0})</button>
+                ${a.estado === 'pendiente' ? `
+                  <button class="btn btn-verde btn-sm" onclick="resolverApelacion(${a.id}, 'aprobar')">✅ Aprobar (Desc. 100% Chofer)</button>
+                  <button class="btn btn-rojo btn-sm" onclick="resolverApelacion(${a.id}, 'rechazar')">✕ Rechazar</button>
+                ` : ''}
+                ${a.estado === 'aprobada_por_pagar' ? `
+                  <button class="btn btn-teal btn-sm" onclick="marcarReembolsoPagado(${a.id})">💸 Marcar Reembolso Pagado</button>
+                ` : ''}
+              </div>
             </div>
           `;
         }).join('');
       } catch (e) {
-        cuerpo.innerHTML = '<p class="empty-msg">Error cargando el historial del conductor.</p>';
+        cont.innerHTML = '<p class="empty-msg">Error cargando apelaciones.</p>';
       }
     }
 
-    function cerrarModalHistorial() {
-      document.getElementById('modal-historial').classList.remove('open');
+    async function resolverApelacion(id, decision) {
+      const textoDefault = decision === 'aprobar'
+        ? 'Reembolso aprobado tras revisión del recorrido y chat.'
+        : 'Servicio cumplido correctamente; no procede devolución.';
+      const nota = prompt(`Nota de resolución para apelación #${id} (${decision.toUpperCase()}):`, textoDefault);
+      if (nota === null) return;
+      const res = await fetch(`/api/admin/apelaciones/${id}/resolver`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision, nota_admin: nota.trim(), descontar_conductor: true })
+      });
+      const data = await res.json();
+      alert(data.mensaje || 'Apelación actualizada');
+      cargarResumenEjecutivo();
+      cargarApelaciones(filtroApelacionesActual);
     }
 
-    // 3. SOLICITUDES DE RETIRO DE CONDUCTORES
+    async function marcarReembolsoPagado(id) {
+      const ref = prompt(`Ingresa la referencia del Pago Móvil enviado al cliente para la apelación #${id}:`, '');
+      if (ref === null) return;
+      const res = await fetch(`/api/admin/apelaciones/${id}/marcar_pagado`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ referencia_reembolso: ref.trim() })
+      });
+      const data = await res.json();
+      alert(data.mensaje || 'Reembolso marcado como pagado');
+      cargarResumenEjecutivo();
+      cargarApelaciones(filtroApelacionesActual);
+    }
+
+    async function cargarTransaccionesBnc(ambiente = 'PROD', conciliado = 'false') {
+      filtroBncAmb = ambiente;
+      filtroBncConc = conciliado;
+      const cont = document.getElementById('lista-bnc-tx');
+      try {
+        const qs = new URLSearchParams();
+        if (ambiente) qs.set('ambiente', ambiente);
+        if (conciliado) qs.set('conciliado', conciliado);
+        const res = await fetch(`/api/admin/bnc/transacciones?${qs.toString()}`);
+        const lista = await res.json();
+
+        if (!Array.isArray(lista) || lista.length === 0) {
+          cont.innerHTML = '<p class="empty-msg">No hay transacciones BNC en este filtro.</p>';
+          return;
+        }
+
+        cont.innerHTML = `
+          <div class="table-wrap">
+            <table class="admin-table">
+              <thead>
+                <tr>
+                  <th>Fecha VE</th>
+                  <th>Ambiente / Tipo</th>
+                  <th>Referencia</th>
+                  <th>Monto</th>
+                  <th>Emisor</th>
+                  <th>Estado / Pedido</th>
+                  <th>Acción</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${lista.map(t => `
+                  <tr>
+                    <td>${escapeHtml(t.fecha_ve)}</td>
+                    <td><span class="badge ${t.ambiente === 'PROD' ? 'badge-approved' : 'badge-pending'}">${escapeHtml(t.ambiente)}</span> ${escapeHtml(t.tipo_operacion)}</td>
+                    <td><strong>${escapeHtml(t.referencia)}</strong></td>
+                    <td><strong style="color:var(--verde);">${fmtBs(t.monto_ves)}</strong></td>
+                    <td>${escapeHtml(t.banco_emisor || 'N/D')} • ${escapeHtml(t.telefono_emisor || 'N/D')}</td>
+                    <td>
+                      ${t.conciliado
+                        ? `<span class="badge badge-approved">✓ Conciliado • Pedido #${t.pedido_id}</span>`
+                        : `<span class="badge badge-pending">⚠️ Sin asignar</span>`
+                      }
+                    </td>
+                    <td>
+                      ${!t.conciliado
+                        ? `<button class="btn btn-azul btn-sm" onclick="conciliarBncManual(${t.id}, '${escapeHtml(t.referencia)}')">🔗 Conciliar</button>`
+                        : `<button class="btn btn-outline btn-sm" onclick="verChatPedidoAdmin(${t.pedido_id})">Ver Orden</button>`
+                      }
+                    </td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>`;
+      } catch (e) {
+        cont.innerHTML = '<p class="empty-msg">Error cargando transacciones BNC.</p>';
+      }
+    }
+
+    async function conciliarBncManual(txId, referencia) {
+      const pid = prompt(`Ingresa el #ID del Pedido al que deseas asignar la transacción BNC Ref ${referencia}:`, '');
+      if (!pid || !pid.trim()) return;
+      const res = await fetch('/api/admin/bnc/conciliar_manual', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transaccion_id: txId, pedido_id: Number(pid.trim()) })
+      });
+      const data = await res.json();
+      alert(data.mensaje || 'Conciliación procesada');
+      cargarResumenEjecutivo();
+      cargarTransaccionesBnc(filtroBncAmb, filtroBncConc);
+    }
+
+    async function verificarIpQuotaGuard() {
+      try {
+        const res = await fetch('/api/bnc/verificar_ip_salida');
+        const data = await res.json();
+        alert(`IP de salida actual: ${data.ip_salida_actual || 'Error'}\nQuotaGuard activo: ${data.proxy_quotaguard_configurado ? 'SÍ' : 'NO'}\nIPs autorizadas BNC: ${(data.ips_autorizadas_bnc || []).join(', ')}`);
+      } catch (e) {
+        alert('Error consultando IP de salida: ' + e);
+      }
+    }
+
+    async function cargarPagosPendientes() {
+      const cont = document.getElementById('lista-pagos');
+      try {
+        const res = await fetch('/admin/api/pagos_pendientes');
+        const lista = await res.json();
+        if (!Array.isArray(lista) || lista.length === 0) {
+          cont.innerHTML = '<p class="empty-msg">No hay pagos de tienda pendientes por aprobar.</p>';
+          return;
+        }
+        cont.innerHTML = lista.map(p => `
+          <div class="trip-item" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+            <div>
+              <strong>Pedido #${p.id} • Total: ${fmtUsd(p.total)}</strong>
+              <p style="font-size:11.5px; color:#475569;">${escapeHtml(JSON.stringify(p.datos_pago))}</p>
+            </div>
+            <button class="btn btn-verde btn-sm" onclick="aprobarPago(${p.id})">✓ Aprobar Pago</button>
+          </div>
+        `).join('');
+      } catch (e) {
+        cont.innerHTML = '<p class="empty-msg">Error cargando pagos.</p>';
+      }
+    }
+
+    async function aprobarPago(id) {
+      await fetch(`/admin/aprobar_pago/${id}`);
+      cargarResumenEjecutivo();
+      cargarPagosPendientes();
+    }
+
     async function cargarRetiros(estado = 'pendiente') {
       filtroRetirosActual = estado;
       const cont = document.getElementById('lista-retiros');
-      cont.innerHTML = '<p class="empty-msg">Consultando solicitudes de retiro...</p>';
       try {
         const url = estado ? `/api/admin/retiros?estado=${encodeURIComponent(estado)}` : '/api/admin/retiros';
         const res = await fetch(url);
@@ -1117,21 +1881,21 @@
           <div class="trip-item" style="margin-bottom:12px;">
             <div class="trip-top">
               <strong>${escapeHtml(r.numero_recibo)} • ${escapeHtml(r.conductor_nombre || 'Conductor #' + r.conductor_user_id)}</strong>
-              <span class="badge badge-${escapeHtml(r.estado)}">${escapeHtml(r.estado)} • $${Number(r.monto_usd || 0).toFixed(2)}</span>
+              <span class="badge badge-${escapeHtml(r.estado)}">${escapeHtml(r.estado)} • ${fmtUsd(r.monto_usd)}</span>
             </div>
-            <p style="font-size:12.5px; margin-bottom:4px;">
-              <strong>Monto a pagar:</strong> $${Number(r.monto_usd || 0).toFixed(2)} USD • <strong>Bs. ${Number(r.monto_ves || 0).toFixed(2)}</strong> (BCV: ${Number(r.tasa_bcv || 0).toFixed(2)})
+            <p style="font-size:12px; margin-bottom:4px;">
+              <strong>Monto:</strong> ${fmtUsd(r.monto_usd)} • <strong>${fmtBs(r.monto_ves)}</strong> (BCV: ${Number(r.tasa_bcv || 0).toFixed(2)})
             </p>
-            <p style="font-size:12.5px; margin-bottom:4px;">
+            <p style="font-size:12px; margin-bottom:4px;">
               <strong>Pago Móvil Destino:</strong> ${escapeHtml(r.banco_pago)} • CI: ${escapeHtml(r.cedula_pago)} • Tel: ${escapeHtml(r.telefono_pago)}
             </p>
-            <p style="font-size:11.5px; color:#666;">
+            <p style="font-size:11px; color:#64748B;">
               Solicitado: ${escapeHtml(r.fecha_ve)} ${r.referencia_pago ? `• Ref: <strong>${escapeHtml(r.referencia_pago)}</strong>` : ''}
             </p>
             ${r.estado === 'pendiente' ? `
               <div style="display:flex; gap:8px; margin-top:10px; flex-wrap:wrap;">
-                <button class="btn btn-verde" onclick="aprobarRetiro(${r.id})">✓ Marcar como Pagado</button>
-                <button class="btn btn-rojo" onclick="rechazarRetiro(${r.id})">✕ Rechazar y Devolver Saldo</button>
+                <button class="btn btn-verde btn-sm" onclick="aprobarRetiro(${r.id})">✓ Marcar como Pagado</button>
+                <button class="btn btn-rojo btn-sm" onclick="rechazarRetiro(${r.id})">✕ Rechazar y Devolver Saldo</button>
               </div>
             ` : ''}
           </div>
@@ -1150,7 +1914,8 @@
         body: JSON.stringify({ referencia_pago: ref.trim() })
       });
       const data = await res.json();
-      alert(data.mensaje || 'Retiro actualizado');
+      mostrarToast(data.mensaje || 'Retiro actualizado');
+      cargarResumenEjecutivo();
       cargarRetiros(filtroRetirosActual);
     }
 
@@ -1163,79 +1928,14 @@
         body: JSON.stringify({ nota_admin: motivo.trim() })
       });
       const data = await res.json();
-      alert(data.mensaje || 'Retiro rechazado');
+      mostrarToast(data.mensaje || 'Retiro rechazado');
+      cargarResumenEjecutivo();
       cargarRetiros(filtroRetirosActual);
     }
 
-    // 4. PAGOS PENDIENTES
-    async function cargarPagosPendientes() {
-      const cont = document.getElementById('lista-pagos');
-      cont.innerHTML = '<p class="empty-msg">Consultando pagos...</p>';
-      try {
-        const res = await fetch('/admin/api/pagos_pendientes');
-        const lista = await res.json();
-        if (!Array.isArray(lista) || lista.length === 0) {
-          cont.innerHTML = '<p class="empty-msg">No hay pagos pendientes por aprobar.</p>';
-          return;
-        }
-        cont.innerHTML = lista.map(p => `
-          <div class="trip-item" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
-            <div>
-              <strong>Pedido #${p.id} • Total: $${Number(p.total).toFixed(2)}</strong>
-              <p style="font-size:12px; color:#555;">Datos de pago: ${escapeHtml(JSON.stringify(p.datos_pago))}</p>
-            </div>
-            <button class="btn btn-verde" onclick="aprobarPago(${p.id})">✓ Aprobar Pago</button>
-          </div>
-        `).join('');
-      } catch (e) {
-        cont.innerHTML = '<p class="empty-msg">Error cargando pagos.</p>';
-      }
-    }
-
-    async function aprobarPago(id) {
-      await fetch(`/admin/aprobar_pago/${id}`);
-      cargarPagosPendientes();
-    }
-
-    // 5. SUBIR PRODUCTO
-    async function subirProducto(e) {
-      e.preventDefault();
-      const form = document.getElementById('form-producto');
-      const formData = new FormData(form);
-      try {
-        const res = await fetch('/api/admin/productos', {
-          method: 'POST',
-          body: formData
-        });
-        const data = await res.json();
-        alert(data.mensaje || 'Producto procesado');
-        if (res.ok) form.reset();
-      } catch (err) {
-        alert('Error subiendo producto: ' + err);
-      }
-    }
-
-
-    // LIGHTBOX ZOOM FOTOS S3
-    function abrirFotoZoom(url, caption) {
-      if (!url) return;
-      document.getElementById('zoom-img').src = url;
-      document.getElementById('zoom-caption').textContent = caption || '';
-      document.getElementById('zoom-link').href = url;
-      document.getElementById('modal-foto-zoom').classList.add('open');
-    }
-
-    function cerrarFotoZoom(ev) {
-      if (ev && ev.target && ev.target.id !== 'modal-foto-zoom') return;
-      document.getElementById('modal-foto-zoom').classList.remove('open');
-      document.getElementById('zoom-img').src = '';
-    }
-
-    // 1B. AUDITORÍA DE ENVÍOS (DESCRIPCIÓN + FOTOS AWS S3)
     async function cargarEnvios(estado = '') {
       filtroEnviosActual = estado;
       const cont = document.getElementById('lista-envios');
-      cont.innerHTML = '<p class="empty-msg">Consultando envíos y fotos firmadas en AWS S3...</p>';
       try {
         const url = estado ? `/api/admin/envios?estado=${encodeURIComponent(estado)}` : '/api/admin/envios';
         const res = await fetch(url);
@@ -1251,46 +1951,344 @@
           const capAttr = escapeHtml(`Envío #${e.pedido_id} — ${e.objeto_descripcion || 'Sin descripción'}`);
           const fotoUrlAttr = escapeHtml(e.foto_paquete_url || '');
           return `
-            <div class="envio-card">
-              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <div class="ride-card">
+              <div class="ride-top">
                 <strong style="color:var(--azul); font-size:14px;">📦 Envío #${e.pedido_id} (${e.tipo_vehiculo === 'carro' ? '🚗 Carro' : '🏍️ Moto'})</strong>
-                <span class="badge badge-${escapeHtml(estadoSlug)}">${escapeHtml(e.estado)} • $${Number(e.total_usd || 0).toFixed(2)}</span>
+                <span class="badge badge-${escapeHtml(estadoSlug)}">${escapeHtml(e.estado)} • ${fmtUsd(e.total_usd)}</span>
               </div>
-
-              <div class="envio-box" style="margin-top:0;">
+              <div class="envio-box">
                 ${e.foto_paquete_url
-                  ? `<img class="envio-thumb" src="${fotoUrlAttr}" data-url="${fotoUrlAttr}" data-caption="${capAttr}" alt="Foto del paquete" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" />`
-                  : `<div class="envio-thumb" style="display:flex;align-items:center;justify-content:center;font-size:11px;color:#999;text-align:center;padding:6px;cursor:default;">Sin foto adjunta</div>`
-                }
-                <div style="flex:1; min-width:190px;">
-                  <p style="font-size:12.5px; margin-bottom:6px;"><strong>Objeto declarado:</strong><br/>${escapeHtml(e.objeto_descripcion || 'Sin descripción registrada')}</p>
-                  ${e.paquete_verificado_conductor
-                    ? `<span class="badge badge-approved">✓ Verificado por conductor (${escapeHtml(e.paquete_verificado_at || '')})</span>`
-                    : `<span class="badge badge-pending">⏳ Verificación en sitio pendiente</span>`
-                  }
-                </div>
-              </div>
-
-              <div style="font-size:12px; color:#444; display:flex; flex-direction:column; gap:4px;">
-                <p><strong>Fecha:</strong> ${escapeHtml(e.fecha_ve)} • <strong>Pago:</strong> ${escapeHtml(e.metodo_pago)}</p>
-                <p><strong>Cliente:</strong> ${escapeHtml(e.cliente_nombre)} ${e.cliente_telefono ? `(${escapeHtml(e.cliente_telefono)})` : ''}</p>
-                <p><strong>Conductor:</strong> ${escapeHtml(e.repartidor_nombre)}</p>
-                <p><strong>Ruta:</strong> ${escapeHtml(e.origen)} → ${escapeHtml(e.destino)}</p>
-                ${e.razon_cancelacion ? `<p style="color:var(--rojo);"><strong>Cancelación:</strong> ${escapeHtml(e.razon_cancelacion)}</p>` : ''}
-              </div>
-
-              <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:4px;">
-                ${e.foto_paquete_url
-                  ? `<button class="btn btn-naranja" data-url="${fotoUrlAttr}" data-caption="${capAttr}" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)">🔍 Ampliar Foto S3</button>`
+                  ? `<img class="envio-thumb" src="${fotoUrlAttr}" data-url="${fotoUrlAttr}" data-caption="${capAttr}" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" />`
                   : ''
                 }
-                <button class="btn btn-azul" onclick="verChatPedidoAdmin(${e.pedido_id})">💬 Ver Chat (${e.cantidad_mensajes || 0})</button>
+                <div style="flex:1; min-width:180px; font-size:12px;">
+                  <strong>Objeto:</strong> ${escapeHtml(e.objeto_descripcion || 'Sin descripción')}<br/>
+                  <span class="badge ${e.paquete_verificado_conductor ? 'badge-approved' : 'badge-pending'}" style="margin-top:5px;">
+                    ${e.paquete_verificado_conductor ? `✓ Verificado (${escapeHtml(e.paquete_verificado_at || '')})` : '⏳ Verificación pendiente'}
+                  </span>
+                </div>
+              </div>
+              <div style="font-size:11.5px; color:#334155; line-height:1.45;">
+                <strong>Fecha:</strong> ${escapeHtml(e.fecha_ve)} • <strong>Pago:</strong> ${escapeHtml(e.metodo_pago)}<br/>
+                <strong>Cliente:</strong> ${escapeHtml(e.cliente_nombre)} ${e.cliente_telefono ? `(${escapeHtml(e.cliente_telefono)})` : ''}<br/>
+                <strong>Conductor:</strong> ${escapeHtml(e.repartidor_nombre)}<br/>
+                <strong>Ruta:</strong> ${escapeHtml(e.origen)} → ${escapeHtml(e.destino)}
+              </div>
+              <div class="card-actions">
+                ${e.foto_paquete_url ? `<button class="btn btn-naranja btn-sm" data-url="${fotoUrlAttr}" data-caption="${capAttr}" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)">🔍 Ampliar Foto</button>` : ''}
+                <button class="btn btn-azul btn-sm" onclick="verChatPedidoAdmin(${e.pedido_id})">💬 Chat (${e.cantidad_mensajes || 0})</button>
               </div>
             </div>
           `;
         }).join('');
       } catch (err) {
-        cont.innerHTML = '<p class="empty-msg">Error consultando auditoría de envíos.</p>';
+        cont.innerHTML = '<p class="empty-msg">Error consultando envíos.</p>';
+      }
+    }
+
+    function filtrarUsuariosDebounce() {
+      clearTimeout(timerDebounceUsuarios);
+      timerDebounceUsuarios = setTimeout(() => cargarUsuarios(filtroUsuariosSusp), 280);
+    }
+
+    async function cargarUsuarios(suspendidos = '') {
+      filtroUsuariosSusp = suspendidos;
+      const cont = document.getElementById('lista-usuarios');
+      const q = (document.getElementById('busqueda-usuarios')?.value || '').trim();
+      try {
+        const qs = new URLSearchParams();
+        if (suspendidos) qs.set('suspendidos', suspendidos);
+        if (q) qs.set('q', q);
+        const res = await fetch(`/api/admin/usuarios?${qs.toString()}`);
+        const lista = await res.json();
+
+        if (!Array.isArray(lista) || lista.length === 0) {
+          cont.innerHTML = '<p class="empty-msg">No se encontraron usuarios.</p>';
+          return;
+        }
+
+        cont.innerHTML = `
+          <div class="table-wrap">
+            <table class="admin-table">
+              <thead>
+                <tr>
+                  <th>Usuario</th>
+                  <th>Rol / Estado</th>
+                  <th>Saldo / Pago Móvil</th>
+                  <th>Acciones</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${lista.map(u => {
+                  const pm = u.pago_movil_cliente || {};
+                  const saldoColor = Number(u.saldo_contable_usd || 0) < 0 ? 'var(--rojo)' : 'var(--verde)';
+                  return `
+                    <tr>
+                      <td>
+                        <strong>${escapeHtml(u.nombre)}</strong> (#${u.id})<br/>
+                        <span style="color:#64748B;">${escapeHtml(u.email)}</span>
+                        ${u.telefono ? `<br/><span style="color:#64748B;">📱 ${escapeHtml(u.telefono)}</span>` : ''}
+                      </td>
+                      <td>
+                        <span class="badge ${u.rol === 'conductor' ? 'badge-activo' : 'badge-approved'}">${escapeHtml(u.rol)}</span>
+                        ${u.cuenta_suspendida
+                          ? `<br/><span class="badge badge-suspended" style="margin-top:4px;">🚫 Suspendido</span><div style="font-size:10.5px; color:var(--rojo); margin-top:2px;">${escapeHtml(u.motivo_suspension)}</div>`
+                          : ''
+                        }
+                      </td>
+                      <td>
+                        ${u.rol === 'conductor' ? `Monedero: <strong style="color:${saldoColor};">${fmtUsd(u.saldo_contable_usd)}</strong><br/>` : ''}
+                        ${pm.completo ? `<span style="font-size:11px;">PM Cliente: ${escapeHtml(pm.banco)} • ${escapeHtml(pm.telefono)}</span>` : '<span style="font-size:11px; color:#94A3B8;">—</span>'}
+                      </td>
+                      <td>
+                        ${u.cuenta_suspendida
+                          ? `<button class="btn btn-verde btn-sm" onclick="reactivarUsuario(${u.id})">♻️ Reactivar</button>`
+                          : `<button class="btn btn-rojo btn-sm" onclick="suspenderUsuario(${u.id}, '${escapeHtml(u.nombre)}')">🚫 Suspender</button>`
+                        }
+                      </td>
+                    </tr>`;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>`;
+      } catch (e) {
+        cont.innerHTML = '<p class="empty-msg">Error cargando usuarios.</p>';
+      }
+    }
+
+    async function suspenderUsuario(userId, nombre) {
+      const motivo = prompt(`Motivo para suspender la cuenta de ${nombre} (#${userId}):`, 'Incumplimiento de normas de seguridad de Jaydi.');
+      if (motivo === null) return;
+      const res = await fetch(`/api/admin/usuario/${userId}/suspender`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ motivo: motivo.trim() })
+      });
+      const data = await res.json();
+      mostrarToast(data.mensaje || 'Usuario suspendido');
+      cargarResumenEjecutivo();
+      cargarUsuarios(filtroUsuariosSusp);
+      if (tabActiva === 'conductores') cargarConductores(filtroConductoresActual);
+    }
+
+    async function reactivarUsuario(userId) {
+      const res = await fetch(`/api/admin/usuario/${userId}/reactivar`, { method: 'POST' });
+      const data = await res.json();
+      mostrarToast(data.mensaje || 'Cuenta reactivada');
+      cargarResumenEjecutivo();
+      cargarTabActiva();
+    }
+
+    async function cargarBloqueos(activo = 'true') {
+      filtroBloqueosActivo = activo;
+      const cont = document.getElementById('lista-bloqueos');
+      try {
+        const url = activo ? `/api/admin/bloqueos?activo=${encodeURIComponent(activo)}` : '/api/admin/bloqueos';
+        const res = await fetch(url);
+        const lista = await res.json();
+
+        if (!Array.isArray(lista) || lista.length === 0) {
+          cont.innerHTML = '<p class="empty-msg">No hay bloqueos reportados en este filtro.</p>';
+          return;
+        }
+
+        cont.innerHTML = `
+          <div class="table-wrap">
+            <table class="admin-table">
+              <thead>
+                <tr>
+                  <th>Fecha</th>
+                  <th>Quien Bloqueó</th>
+                  <th>Usuario Reportado</th>
+                  <th>Motivo / Orden</th>
+                  <th>Acción</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${lista.map(b => `
+                  <tr>
+                    <td>${escapeHtml(b.fecha_ve)}<br/><span class="badge ${b.activo ? 'badge-suspended' : 'badge-offline'}">${b.activo ? 'Activo' : 'Desbloqueado'}</span></td>
+                    <td><strong>${escapeHtml(b.bloqueador_nombre)}</strong> (#${b.bloqueador_id})<br/><small>${escapeHtml(b.rol_bloqueador)}</small></td>
+                    <td><strong>${escapeHtml(b.bloqueado_nombre)}</strong> (#${b.bloqueado_id})<br/>${b.bloqueado_suspendido ? '<span class="badge badge-suspended">Suspendido</span>' : ''}</td>
+                    <td>"${escapeHtml(b.motivo)}"${b.pedido_id ? `<br/><small>Orden #${b.pedido_id}</small>` : ''}</td>
+                    <td>
+                      <div style="display:flex; gap:5px; flex-wrap:wrap;">
+                        ${b.pedido_id ? `<button class="btn btn-azul btn-sm" onclick="verChatPedidoAdmin(${b.pedido_id})">💬 Chat</button>` : ''}
+                        ${!b.bloqueado_suspendido
+                          ? `<button class="btn btn-rojo btn-sm" onclick="suspenderUsuario(${b.bloqueado_id}, '${escapeHtml(b.bloqueado_nombre)}')">🚫 Suspender</button>`
+                          : `<button class="btn btn-verde btn-sm" onclick="reactivarUsuario(${b.bloqueado_id})">♻️ Reactivar</button>`
+                        }
+                      </div>
+                    </td>
+                  </tr>`).join('')}
+              </tbody>
+            </table>
+          </div>`;
+      } catch (e) {
+        cont.innerHTML = '<p class="empty-msg">Error cargando bloqueos.</p>';
+      }
+    }
+
+    async function cargarAuditoriaLegal(filtro = '') {
+      filtroLegalActual = filtro;
+      const statsDiv = document.getElementById('resumen-legal-stats');
+      const tablaDiv = document.getElementById('tabla-legal-contenedor');
+      try {
+        const url = filtro ? `/api/admin/legal/resumen?filtro=${encodeURIComponent(filtro)}` : '/api/admin/legal/resumen';
+        const res = await fetch(url);
+        const data = await res.json();
+
+        statsDiv.innerHTML = `
+          <div class="kpi-card accent-blue"><div class="kpi-label">Versión Vigente</div><div class="kpi-value">v${escapeHtml(data.version_vigente || '1.1')}</div></div>
+          <div class="kpi-card accent-green"><div class="kpi-label">T&amp;C Clientes</div><div class="kpi-value">${data.total_clientes_aceptados || 0} / ${data.total_usuarios || 0}</div></div>
+          <div class="kpi-card accent-orange"><div class="kpi-label">T&amp;C Conductores</div><div class="kpi-value">${data.total_conductores_aceptados || 0} / ${data.total_conductores || 0}</div></div>
+          <div class="kpi-card accent-teal"><div class="kpi-label">Modo Legal</div><div class="kpi-value" style="font-size:15px;">${data.strict_compliance_activo ? '🔒 ESTRICTO' : '🟡 COMPATIBLE'}</div></div>
+        `;
+
+        const filas = data.registros || [];
+        if (filas.length === 0) {
+          tablaDiv.innerHTML = '<p class="empty-msg">No hay usuarios en este filtro.</p>';
+          return;
+        }
+
+        tablaDiv.innerHTML = `
+          <div class="table-wrap">
+            <table class="admin-table">
+              <thead>
+                <tr>
+                  <th>Usuario</th>
+                  <th>Rol</th>
+                  <th>T&amp;C Cliente</th>
+                  <th>T&amp;C Conductor</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${filas.map(r => `
+                  <tr>
+                    <td><strong>${escapeHtml(r.nombre)} (#${r.user_id})</strong><br/><span style="color:#64748B;">${escapeHtml(r.email)}</span></td>
+                    <td>${r.es_conductor ? `<span class="badge badge-activo">Conductor</span>` : `<span class="badge badge-approved">Cliente</span>`}</td>
+                    <td>${r.acepto_terminos_cliente ? `<span class="badge badge-approved">✓ v${escapeHtml(r.terminos_cliente_version || '1.1')}</span><br/><small>${escapeHtml(r.terminos_cliente_aceptados_at || '')}</small>` : `<span class="badge badge-pending">Pendiente</span>`}</td>
+                    <td>${r.es_conductor ? (r.acepto_terminos_conductor ? `<span class="badge badge-approved">✓ v${escapeHtml(r.terminos_conductor_version || '1.1')}</span><br/><small>${escapeHtml(r.terminos_conductor_aceptados_at || '')}</small>` : `<span class="badge badge-pending">Pendiente</span>`) : `<span style="color:#94A3B8;">—</span>`}</td>
+                  </tr>`).join('')}
+              </tbody>
+            </table>
+          </div>`;
+      } catch (err) {
+        tablaDiv.innerHTML = '<p class="empty-msg">Error cargando auditoría legal.</p>';
+      }
+    }
+
+    async function cargarCorreccionesMapa() {
+      const cont = document.getElementById('lista-mapa-correcciones');
+      try {
+        const res = await fetch('/api/admin/mapa/correcciones');
+        const lista = await res.json();
+        if (!Array.isArray(lista) || lista.length === 0) {
+          cont.innerHTML = '<p class="empty-msg">No hay correcciones de sectores reportadas.</p>';
+          return;
+        }
+        cont.innerHTML = `
+          <div class="table-wrap">
+            <table class="admin-table">
+              <thead>
+                <tr><th>Sector / Lugar</th><th>Ciudad / Estado</th><th>Coordenadas</th><th>Estado</th><th>Acción</th></tr>
+              </thead>
+              <tbody>
+                ${lista.map(c => `
+                  <tr>
+                    <td><strong>${escapeHtml(c.sector)}</strong>${c.nombre_lugar ? `<br/><small>${escapeHtml(c.nombre_lugar)}</small>` : ''}</td>
+                    <td>${escapeHtml(c.ciudad)}, ${escapeHtml(c.estado)}</td>
+                    <td>${Number(c.lat).toFixed(5)}, ${Number(c.lng).toFixed(5)}</td>
+                    <td><span class="badge ${c.aprobado ? 'badge-approved' : 'badge-pending'}">${c.aprobado ? '✓ Aprobado' : 'Pendiente'}</span></td>
+                    <td>${!c.aprobado ? `<button class="btn btn-verde btn-sm" onclick="aprobarCorreccionMapa(${c.id})">✓ Aprobar Sector</button>` : '—'}</td>
+                  </tr>`).join('')}
+              </tbody>
+            </table>
+          </div>`;
+      } catch (e) {
+        cont.innerHTML = '<p class="empty-msg">Error cargando correcciones de mapa.</p>';
+      }
+    }
+
+    async function aprobarCorreccionMapa(id) {
+      const res = await fetch(`/api/admin/mapa/correcciones/${id}/aprobar`, { method: 'POST' });
+      const data = await res.json();
+      mostrarToast(data.mensaje || 'Sector aprobado');
+      cargarResumenEjecutivo();
+      cargarCorreccionesMapa();
+    }
+
+    async function limpiarCacheMapa() {
+      if (!confirm('¿Limpiar el caché de direcciones en Neon?')) return;
+      const res = await fetch('/api/admin/mapa/limpiar_cache', { method: 'POST' });
+      const data = await res.json();
+      alert(`Caché de mapa limpiado (${data.eliminados || 0} registros eliminados).`);
+    }
+
+    async function subirProducto(e) {
+      e.preventDefault();
+      const form = document.getElementById('form-producto');
+      const formData = new FormData(form);
+      try {
+        const res = await fetch('/api/admin/productos', { method: 'POST', body: formData });
+        const data = await res.json();
+        alert(data.mensaje || 'Producto procesado');
+        if (res.ok) form.reset();
+      } catch (err) {
+        alert('Error subiendo producto: ' + err);
+      }
+    }
+
+    async function verHistorialConductor(userId, nombreConductor) {
+      const modal = document.getElementById('modal-historial');
+      const titulo = document.getElementById('modal-titulo');
+      const cuerpo = document.getElementById('modal-cuerpo');
+
+      titulo.textContent = `Historial Permanente: ${nombreConductor} (#${userId})`;
+      cuerpo.innerHTML = '<p class="empty-msg">Cargando carreras, valoraciones y chats...</p>';
+      modal.classList.add('open');
+
+      try {
+        const res = await fetch(`/api/admin/conductor_chats/${userId}`);
+        const viajes = await res.json();
+
+        if (!Array.isArray(viajes) || viajes.length === 0) {
+          cuerpo.innerHTML = '<p class="empty-msg">Este conductor aún no tiene carreras registradas.</p>';
+          return;
+        }
+
+        cuerpo.innerHTML = viajes.map(v => {
+          const nombreCli = escapeHtml(v.cliente_nombre || `Cliente #${v.cliente_id}`);
+          const mensajesHtml = (v.mensajes && v.mensajes.length > 0)
+            ? `<div class="chat-box">
+                <strong style="font-size:11px; color:#475569; display:block; margin-bottom:5px;">💬 Chat (${v.mensajes.length}):</strong>
+                ${v.mensajes.map(m => `
+                  <div class="chat-msg ${escapeHtml(m.remitente)}">
+                    <strong>[${escapeHtml(m.hora)}] ${escapeHtml((m.remitente || '').toUpperCase())}:</strong> ${escapeHtml(m.texto)}
+                    ${m.imagen_url ? `<div style="margin-top:5px;"><img src="${escapeHtml(m.imagen_url)}" data-url="${escapeHtml(m.imagen_url)}" data-caption="Foto chat Orden #${v.pedido_id}" style="max-width:160px; max-height:120px; border-radius:8px; cursor:zoom-in;" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" /></div>` : ''}
+                  </div>`).join('')}
+               </div>`
+            : '';
+
+          return `
+            <div class="trip-item">
+              <div class="trip-top">
+                <strong>Orden #${v.pedido_id} • ${escapeHtml(v.fecha)} • ${nombreCli}</strong>
+                <span class="badge badge-${escapeHtml((v.estado_carrera || '').replace(/\s+/g, '-'))}">${escapeHtml(v.estado_carrera)} • ${fmtUsd(v.total_usd)}</span>
+              </div>
+              <p style="font-size:12.5px;"><strong>Ruta:</strong> ${escapeHtml(v.destino)}</p>
+              <p style="font-size:11.5px; color:#475569; margin-top:4px;">
+                Bruto ${fmtUsd(v.total_usd)} • Comisión ${fmtUsd(v.comision_usd)} • Neto ${fmtUsd(v.neto_conductor_usd)}
+                ${Number(v.propina_usd || 0) > 0 ? ` • <strong style="color:var(--teal);">Propina: +${fmtUsd(v.propina_usd)}</strong>` : ''}
+              </p>
+              ${v.razon_cancelacion ? `<p style="font-size:11.5px; color:var(--rojo); margin-top:4px;"><strong>Cancelación:</strong> ${escapeHtml(v.razon_cancelacion)}</p>` : ''}
+              ${v.calificacion_conductor ? `<div class="review-box cliente-review"><strong>⭐ Cliente calificó:</strong> <span class="stars">${renderEstrellas(v.calificacion_conductor)}</span> ${v.resena_conductor ? `"${escapeHtml(v.resena_conductor)}"` : ''}</div>` : ''}
+              ${v.calificacion_cliente ? `<div class="review-box"><strong>🚗 Conductor calificó:</strong> <span class="stars">${renderEstrellas(v.calificacion_cliente)}</span> ${v.resena_cliente ? `"${escapeHtml(v.resena_cliente)}"` : ''}</div>` : ''}
+              ${mensajesHtml}
+            </div>`;
+        }).join('');
+      } catch (e) {
+        cuerpo.innerHTML = '<p class="empty-msg">Error cargando historial.</p>';
       }
     }
 
@@ -1312,129 +2310,91 @@
         const msgs = data.mensajes || [];
         cuerpo.innerHTML = `
           <div class="trip-item">
-            <p style="font-size:13px; margin-bottom:6px;">
+            <p style="font-size:12.5px; margin-bottom:5px;">
               <strong>Cliente:</strong> ${escapeHtml(data.cliente_nombre)} • <strong>Conductor:</strong> ${escapeHtml(data.conductor_nombre)} • <strong>Estado:</strong> ${escapeHtml(data.estado)}
             </p>
-            <p style="font-size:12.5px; color:#555; margin-bottom:10px;"><strong>Ruta:</strong> ${escapeHtml(data.destino)}</p>
+            <p style="font-size:12px; color:#475569; margin-bottom:8px;"><strong>Ruta:</strong> ${escapeHtml(data.destino)}</p>
             ${msgs.length > 0
               ? `<div class="chat-box" style="max-height:420px;">
                   ${msgs.map(m => `
                     <div class="chat-msg ${escapeHtml(m.remitente)}">
                       <strong>[${escapeHtml(m.hora)}] ${escapeHtml((m.remitente || '').toUpperCase())}:</strong> ${escapeHtml(m.texto)}
-                      ${m.imagen_url ? `<div style="margin-top:6px;"><img src="${escapeHtml(m.imagen_url)}" data-url="${escapeHtml(m.imagen_url)}" data-caption="${escapeHtml('Foto chat — Orden #' + pedidoId)}" style="max-width:180px; max-height:140px; border-radius:8px; cursor:zoom-in;" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" /></div>` : ''}
-                    </div>
-                  `).join('')}
+                      ${m.imagen_url ? `<div style="margin-top:5px;"><img src="${escapeHtml(m.imagen_url)}" data-url="${escapeHtml(m.imagen_url)}" data-caption="Foto chat Orden #${pedidoId}" style="max-width:180px; max-height:140px; border-radius:8px; cursor:zoom-in;" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" /></div>` : ''}
+                    </div>`).join('')}
                  </div>`
               : '<p class="empty-msg">Sin mensajes de chat registrados en esta orden.</p>'
             }
-          </div>
-        `;
+          </div>`;
       } catch (e) {
-        cuerpo.innerHTML = '<p class="empty-msg">Error cargando chat de la orden.</p>';
+        cuerpo.innerHTML = '<p class="empty-msg">Error cargando chat.</p>';
       }
     }
 
-    // 1C. AUDITORÍA LEGAL (TÉRMINOS Y CONDICIONES)
-    async function cargarAuditoriaLegal(filtro = '') {
-      filtroLegalActual = filtro;
-      const statsDiv = document.getElementById('resumen-legal-stats');
-      const tablaDiv = document.getElementById('tabla-legal-contenedor');
-      tablaDiv.innerHTML = '<p class="empty-msg">Cargando registros legales desde Neon...</p>';
+    function cerrarModalHistorial() {
+      document.getElementById('modal-historial').classList.remove('open');
+    }
 
+    function abrirFotoZoom(url, caption) {
+      if (!url) return;
+      document.getElementById('zoom-img').src = url;
+      document.getElementById('zoom-caption').textContent = caption || '';
+      document.getElementById('zoom-link').href = url;
+      document.getElementById('modal-foto-zoom').classList.add('open');
+    }
+
+    function cerrarFotoZoom(ev) {
+      if (ev && ev.target && ev.target.id !== 'modal-foto-zoom') return;
+      document.getElementById('modal-foto-zoom').classList.remove('open');
+      document.getElementById('zoom-img').src = '';
+    }
+
+    async function limpiarCarrerasViejas() {
+      const ok = confirm(
+        '¿Deseas eliminar TODAS las carreras viejas y de prueba de Neon?\n\n' +
+        '• Se borran pedidos viejos, chats, ofertas y pruebas previas.\n' +
+        '• Tus usuarios, conductores aprobados, documentos KYC y productos NO se borran.'
+      );
+      if (!ok) return;
       try {
-        const url = filtro ? `/api/admin/legal/resumen?filtro=${encodeURIComponent(filtro)}` : '/api/admin/legal/resumen';
-        const res = await fetch(url);
+        const res = await fetch('/api/admin/pedidos/limpiar_viejos', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ modo: 'todos' })
+        });
         const data = await res.json();
-
-        statsDiv.innerHTML = `
-          <div class="legal-stat">
-            <div class="label">Versión Vigente</div>
-            <div class="val">v${escapeHtml(data.version_vigente || '1.1')}</div>
-          </div>
-          <div class="legal-stat">
-            <div class="label">Clientes con T&amp;C Aceptados</div>
-            <div class="val">${data.total_clientes_aceptados || 0} / ${data.total_usuarios || 0}</div>
-          </div>
-          <div class="legal-stat">
-            <div class="label">Conductores con T&amp;C Aceptados</div>
-            <div class="val">${data.total_conductores_aceptados || 0} / ${data.total_conductores || 0}</div>
-          </div>
-          <div class="legal-stat">
-            <div class="label">Modo Estricto (Render)</div>
-            <div class="val" style="font-size:15px; color:${data.strict_compliance_activo ? 'var(--verde)' : 'var(--naranja)'};">
-              ${data.strict_compliance_activo ? '🔒 ESTRICTO ACTIVO' : '🟡 TRANSICIÓN COMPATIBLE'}
-            </div>
-          </div>
-        `;
-
-        const filas = data.registros || [];
-        if (filas.length === 0) {
-          tablaDiv.innerHTML = '<p class="empty-msg">No hay usuarios para mostrar en este filtro.</p>';
-          return;
-        }
-
-        tablaDiv.innerHTML = `
-          <div class="table-wrap">
-            <table class="legal-table">
-              <thead>
-                <tr>
-                  <th>Usuario</th>
-                  <th>Rol</th>
-                  <th>T&amp;C Cliente (Jaydi Express)</th>
-                  <th>T&amp;C Conductor (Jaydi Drivers)</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${filas.map(r => `
-                  <tr>
-                    <td>
-                      <strong>${escapeHtml(r.nombre)} (#${r.user_id})</strong><br/>
-                      <span style="color:#64748B;">${escapeHtml(r.email)}</span><br/>
-                      <span style="color:#64748B;">${escapeHtml(r.telefono || 'Sin tel.')}</span>
-                    </td>
-                    <td>
-                      ${r.es_conductor
-                        ? `<span class="badge badge-activo">Conductor (${escapeHtml(r.estado_conductor || '')})</span>`
-                        : `<span class="badge badge-approved">Cliente</span>`
-                      }
-                    </td>
-                    <td>
-                      ${r.acepto_terminos_cliente
-                        ? `<span class="badge badge-approved">✓ Aceptado v${escapeHtml(r.terminos_cliente_version || '1.1')}</span><br/><small style="color:#475569;">${escapeHtml(r.terminos_cliente_aceptados_at || '')}</small>`
-                        : `<span class="badge badge-pending">⏳ Pendiente</span>`
-                      }
-                    </td>
-                    <td>
-                      ${r.es_conductor
-                        ? (r.acepto_terminos_conductor
-                            ? `<span class="badge badge-approved">✓ Aceptado v${escapeHtml(r.terminos_conductor_version || '1.1')}</span><br/><small style="color:#475569;">${escapeHtml(r.terminos_conductor_aceptados_at || '')}</small>`
-                            : `<span class="badge badge-pending">⏳ Pendiente</span>`)
-                        : `<span style="color:#94A3B8;">No aplica</span>`
-                      }
-                    </td>
-                  </tr>
-                `).join('')}
-              </tbody>
-            </table>
-          </div>
-          <p style="font-size:11.5px; color:#64748B; margin-top:12px;">
-            <strong>${escapeHtml(data.empresa || "THE JAYDI'S C.A.")}</strong> • RIF ${escapeHtml(data.rif || 'J-50836065-6')} • Teléfonos: ${escapeHtml((data.telefonos || []).join(' / '))}
-          </p>
-        `;
-      } catch (err) {
-        tablaDiv.innerHTML = '<p class="empty-msg">Error cargando auditoría legal.</p>';
+        alert(data.mensaje || 'Limpieza completada.');
+        recargarTodo();
+      } catch (e) {
+        alert('Error limpiando carreras viejas: ' + e);
       }
     }
 
-    function cargarTodo() {
-      cargarConductores(filtroConductoresActual);
-      cargarEnvios(filtroEnviosActual);
-      cargarAuditoriaLegal(filtroLegalActual);
-      cargarRetiros(filtroRetirosActual);
-      cargarPagosPendientes();
+    async function sincronizarYLimpiarBD() {
+      try {
+        const res = await fetch('/actualizar_bd_perfil');
+        const data = await res.json();
+        mostrarToast(data.mensaje || 'Base de datos sincronizada.');
+        recargarTodo();
+      } catch (e) {
+        alert('Error sincronizando BD: ' + e);
+      }
     }
 
-    window.onload = cargarTodo;
+    function recargarTodo() {
+      cargarResumenEjecutivo();
+      cargarTabActiva();
+    }
+
+    window.onload = () => {
+      iniciarSocketAdminVivo();
+      recargarTodo();
+      setInterval(() => {
+        cargarResumenEjecutivo();
+        if (tabActiva === 'carreras' || tabActiva === 'bnc') {
+          cargarTabActiva();
+        }
+      }, 15000);
+    };
   </script>
 </body>
 </html>
