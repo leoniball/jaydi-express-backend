@@ -1,4 +1,4 @@
-# Jaydi Express Backend — Paso 1 (T&C v1.1 + Envíos AWS S3 + Auditoría Admin)
+# Jaydi Express Backend — T&C v1.1 + Envíos AWS S3 + Negociación Libre + Auditoría Admin
 import os
 import re
 import math
@@ -139,7 +139,7 @@ app.config['SESSION_COOKIE_SECURE'] = (
 )
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=12)
 
-ADMIN_SUPREMO_EMAIL = (os.environ.get('ADMIN_SUPREMO_EMAIL') or 'lodavidver@gmail.com').strip().lower()
+ADMIN_SUPREMO_EMAIL = (os.environ.get('ADMIN_SUPREMO_EMAIL') or 'lodavidvera@gmail.com').strip().lower()
 ADMIN_SUPREMO_PASSWORD = (os.environ.get('ADMIN_SUPREMO_PASSWORD') or '30328203').strip()
 
 ADMIN_PERMISOS_CATALOGO = [
@@ -245,10 +245,9 @@ def _calcular_tarifa_tabulador_usd(tipo_vehiculo, distancia_km):
 
 
 def _limites_negociacion_usd(tarifa_tabulador):
-    """Piso: tarifa del tabulador (protege mínimo $2 Moto / $4 Carro). Techo: evita errores de dedo."""
+    """Piso: tarifa oficial del tabulador (protege mínimo $2 Moto / $4 Carro). Sin techo artificial."""
     base = max(TARIFA_MINIMA_MOTO_USD, round(float(tarifa_tabulador or TARIFA_MINIMA_MOTO_USD), 2))
-    techo = round(min(250.0, max(base * 2.5, base + 20.0)), 2)
-    return base, techo
+    return base, None
 
 
 def _serializar_oferta_precio(o):
@@ -5015,13 +5014,13 @@ def solicitar_viaje_o_envio():
         tarifa_tabulador_srv = _calcular_tarifa_tabulador_usd(tipo_vehiculo, distancia_km_num)
         tarifa_tabulador_req = float(datos.get('tarifa_tabulador_usd', 0.0) or 0.0)
         tarifa_tabulador_usd = round(max(tarifa_tabulador_srv, tarifa_tabulador_req), 2)
-        piso_neg_usd, techo_neg_usd = _limites_negociacion_usd(tarifa_tabulador_usd)
+        piso_neg_usd, _ = _limites_negociacion_usd(tarifa_tabulador_usd)
 
         total_req = float(datos.get('total', 0.0) or 0.0)
-        if total_req <= 0:
+        if not math.isfinite(total_req) or total_req <= 0:
             total_usd = tarifa_tabulador_usd
         else:
-            total_usd = round(max(piso_neg_usd, min(techo_neg_usd, total_req)), 2)
+            total_usd = round(max(piso_neg_usd, total_req), 2)
 
         es_oferta_cliente = bool(
             _parsear_bool_estricto(datos.get('es_oferta_cliente'))
@@ -10843,11 +10842,14 @@ def proponer_oferta_precio_conductor():
             float(meta.get('tarifa_tabulador_usd') or _calcular_tarifa_tabulador_usd(veh_pedido, dist_km)),
             2,
         )
-        piso_usd, techo_usd = _limites_negociacion_usd(tarifa_tab)
+        piso_usd, _ = _limites_negociacion_usd(tarifa_tab)
 
         try:
             monto_ofertado = round(float(str(monto_raw).replace(',', '.').strip()), 2)
         except (ValueError, TypeError):
+            return jsonify({"status": "error", "exito": False, "mensaje": "Monto inválido."}), 400
+
+        if not math.isfinite(monto_ofertado):
             return jsonify({"status": "error", "exito": False, "mensaje": "Monto inválido."}), 400
 
         if tipo_propuesta == 'mantener_tabulador':
@@ -10858,12 +10860,6 @@ def proponer_oferta_precio_conductor():
                 "status": "error",
                 "exito": False,
                 "mensaje": f"El monto mínimo permitido para esta ruta es ${piso_usd:.2f} USD."
-            }), 400
-        if monto_ofertado > techo_usd:
-            return jsonify({
-                "status": "error",
-                "exito": False,
-                "mensaje": f"El monto máximo permitido para esta ruta es ${techo_usd:.2f} USD."
             }), 400
 
         # Validar vehículo y tope deuda efectivo
