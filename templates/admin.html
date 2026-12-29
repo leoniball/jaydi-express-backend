@@ -1,4 +1,4 @@
-<!-- Jaydi Panel Administrativo Maestro — Paso 1 (Envíos S3 + Auditoría Legal T&C v1.1) -->
+<!-- Jaydi Panel Administrativo Maestro — v1.0.4+17 (Limpieza BD + Envíos S3 + Auditoría Legal T&C v1.1) -->
 <!DOCTYPE html>
 <html lang="es">
 <head>
@@ -582,7 +582,8 @@
       <p style="font-size: 12px; opacity: 0.9;">Control de Conductores (Moto/Carro + Cascos S3), Envíos (Fotos S3), Auditoría Legal (T&amp;C), Retiros y Chats</p>
     </div>
     <div class="header-actions">
-      <button class="btn btn-blanco" onclick="sincronizarYLimpiarBD()">🔄 Sincronizar y Limpiar BD Neon</button>
+      <button class="btn btn-blanco" onclick="sincronizarYLimpiarBD()">🔄 Sincronizar BD Neon</button>
+      <button class="btn btn-rojo" onclick="limpiarCarrerasViejas()">🧹 Limpiar Carreras Viejas</button>
       <button class="btn btn-naranja" onclick="cargarTodo()">🔃 Recargar Panel</button>
     </div>
   </header>
@@ -777,6 +778,27 @@
       if (tabId === 'legal') cargarAuditoriaLegal(filtroLegalActual);
       if (tabId === 'retiros') cargarRetiros(filtroRetirosActual);
       if (tabId === 'pagos') cargarPagosPendientes();
+    }
+
+    async function limpiarCarrerasViejas() {
+      const ok = confirm(
+        '¿Deseas eliminar TODAS las carreras viejas y de prueba de la base de datos Neon?\n\n' +
+        '• Se borrarán pedidos antiguos, chats y pruebas previas para que entren solo pedidos nuevos limpios.\n' +
+        '• Tus usuarios, conductores aprobados, documentos KYC y comercios NO se borran.'
+      );
+      if (!ok) return;
+      try {
+        const res = await fetch('/api/admin/pedidos/limpiar_viejos', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ modo: 'todos' })
+        });
+        const data = await res.json();
+        alert(data.mensaje || 'Limpieza completada.');
+        cargarTodo();
+      } catch (e) {
+        alert('Error limpiando carreras viejas: ' + e);
+      }
     }
 
     async function sincronizarYLimpiarBD() {

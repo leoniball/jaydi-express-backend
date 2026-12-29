@@ -79,12 +79,17 @@ COMISION_PLATAFORMA_PCT = float(os.environ.get('JAYDI_COMISION_PCT', '15.0'))
 MONTO_MINIMO_RETIRO_USD = float(os.environ.get('JAYDI_MIN_RETIRO_USD', '1.0'))
 TOPE_DEUDA_EFECTIVO_USD = float(os.environ.get('JAYDI_TOPE_DEUDA_EFECTIVO_USD', '10.0'))
 MINUTOS_EXPIRACION_PAGO_BNC = int(os.environ.get('JAYDI_PAGO_EXPIRACION_MIN', '10'))
+MINUTOS_EXPIRACION_PENDIENTE = int(os.environ.get('JAYDI_PENDIENTE_EXPIRACION_MIN', '45'))
+HORAS_EXPIRACION_AGENDADO = int(os.environ.get('JAYDI_AGENDADO_EXPIRACION_HORAS', '2'))
 BNC_TOLERANCIA_VES = float(os.environ.get('BNC_TOLERANCIA_VES', '0.50'))
 BNC_API_C2P_ENABLED = os.environ.get('BNC_API_C2P_ENABLED', 'false').strip().lower() == 'true'
 BNC_API_POS_ENABLED = os.environ.get('BNC_API_POS_ENABLED', 'false').strip().lower() == 'true'
 ALLOW_DEV_SNP_CONCILIATION = os.environ.get('ALLOW_DEV_SNP_CONCILIATION', 'false').strip().lower() == 'true'
 TARIFA_MOTO_KM_USD = 0.65
 TARIFA_CARRO_KM_USD = 0.95
+TARIFA_MINIMA_MOTO_USD = 2.00
+KM_TARIFA_MINIMA_MOTO = 3.0
+TARIFA_MINIMA_CARRO_USD = 4.00
 KM_MINIMO_MOTO = 1.0
 KM_MINIMO_CARRO = 4.0
 EMPRESA_RAZON_SOCIAL = "THE JAYDI'S C.A."
@@ -191,6 +196,71 @@ def _calcular_distancia_vial_aprox_km(lat1, lng1, lat2, lng2):
         return round(max(0.2, r * c * 1.40), 2)
     except (ValueError, TypeError):
         return None
+
+
+
+def _calcular_tarifa_tabulador_usd(tipo_vehiculo, distancia_km):
+    """
+    Tarifas oficiales Jaydi:
+      - Moto (Viajes y Envíos Priority): mínimo $2.00 de 0 a 3 km; > 3 km -> $0.65/km
+      - Carro (> 4 km): mínimo $4.00; tabulador -> $0.95/km
+    """
+    km = max(0.1, float(distancia_km or 1.0))
+    if _normalizar_tipo_vehiculo(tipo_vehiculo) == 'carro':
+        return round(max(TARIFA_MINIMA_CARRO_USD, max(KM_MINIMO_CARRO, km) * TARIFA_CARRO_KM_USD), 2)
+    return round(max(TARIFA_MINIMA_MOTO_USD, km * TARIFA_MOTO_KM_USD), 2)
+
+
+def _limites_negociacion_usd(tarifa_tabulador):
+    """Piso: tarifa del tabulador (protege mínimo $2 Moto / $4 Carro). Techo: evita errores de dedo."""
+    base = max(TARIFA_MINIMA_MOTO_USD, round(float(tarifa_tabulador or TARIFA_MINIMA_MOTO_USD), 2))
+    techo = round(min(250.0, max(base * 2.5, base + 20.0)), 2)
+    return base, techo
+
+
+def _serializar_oferta_precio(o):
+    cond = _get_by_id(Usuario, o.conductor_id)
+    cond_perfil = Conductor.query.filter_by(user_id=o.conductor_id).first() if o.conductor_id else None
+    califs = [
+        int(p.calificacion_conductor)
+        for p in Pedido.query.filter_by(repartidor_id=o.conductor_id, estado='entregado').all()
+        if p.calificacion_conductor is not None
+    ] if o.conductor_id else []
+    promedio = round(sum(califs) / len(califs), 2) if califs else 5.0
+    veh_estado = _estado_vehiculos_conductor(cond_perfil, cond) if cond else {"vehiculo_activo": "moto", "placa_moto": "", "placa_carro": ""}
+    veh_activo = veh_estado.get("vehiculo_activo", "moto")
+    placa = veh_estado.get("placa_carro") if veh_activo == "carro" else veh_estado.get("placa_moto")
+    tasa_actual, _ = obtener_tasa_bcv_actual()
+    monto_ves = round(float(o.monto_ofertado_usd or 0.0) * tasa_actual, 2) if tasa_actual > 0 else 0.0
+    return {
+        "id": o.id,
+        "pedido_id": o.pedido_id,
+        "conductor_id": o.conductor_id,
+        "conductor_nombre": cond.nombre if cond else "Conductor",
+        "conductor_promedio": promedio,
+        "conductor_viajes": int(cond.viajes_completados or 0) if cond else 0,
+        "vehiculo": "Carro" if veh_activo == "carro" else "Moto",
+        "placa": placa or (cond.placa if cond else "") or "",
+        "monto_ofertado_usd": round(float(o.monto_ofertado_usd or 0.0), 2),
+        "monto_ofertado_ves": monto_ves,
+        "monto_tabulador_usd": round(float(o.monto_tabulador_usd or 0.0), 2),
+        "tipo_propuesta": o.tipo_propuesta or "nuevo_precio",
+        "distancia_conductor_km": round(float(o.distancia_conductor_km), 2) if o.distancia_conductor_km is not None else None,
+        "eta_conductor_min": int(o.eta_conductor_min) if o.eta_conductor_min is not None else None,
+        "estado": o.estado or "pendiente",
+        "fecha_ve": utc_a_venezuela_str(o.created_at, "%I:%M %p"),
+    }
+
+
+def _obtener_ofertas_pendientes_pedido(pedido_id):
+    try:
+        ofertas = OfertaPrecio.query.filter_by(
+            pedido_id=int(pedido_id),
+            estado='pendiente'
+        ).order_by(OfertaPrecio.created_at.desc()).limit(10).all()
+        return [_serializar_oferta_precio(o) for o in ofertas]
+    except Exception:
+        return []
 
 
 def _extraer_tipo_vehiculo_pedido(pedido):
@@ -330,6 +400,60 @@ def _expirar_pagos_bnc_vencidos():
                         data_extra={'pedido_id': pid},
                         rol_destino="cliente",
                     )
+        # También expirar solicitudes inmediatas 'pendiente' (>45 min sin conductor)
+        # y carreras 'agendado' cuya fecha/hora ya pasó hace más de 2 horas
+        ahora_utc = datetime.utcnow()
+        limite_pendiente = ahora_utc - timedelta(minutes=MINUTOS_EXPIRACION_PENDIENTE)
+        pendientes_viejos = Pedido.query.filter(
+            Pedido.estado.in_(['pendiente', 'listo_para_entrega']),
+            Pedido.repartidor_id.is_(None),
+            Pedido.fecha_creacion < limite_pendiente
+        ).all()
+
+        hubo_obsoletos = False
+        for pv in pendientes_viejos:
+            meta_pv = dict(pv.datos_pago) if isinstance(pv.datos_pago, dict) else {}
+            if str(meta_pv.get('fecha_programada') or '').strip():
+                continue
+            pv.estado = 'cancelado'
+            pv.razon_cancelacion = f"Solicitud expirada automáticamente ({MINUTOS_EXPIRACION_PENDIENTE} min sin conductor)."
+            meta_pv['pago_estado'] = 'expirado'
+            pv.datos_pago = dict(meta_pv)
+            hubo_obsoletos = True
+
+        ahora_ve_dt = ahora_venezuela()
+        agendados_abiertos = Pedido.query.filter(
+            Pedido.estado == 'agendado'
+        ).all()
+        for ag in agendados_abiertos:
+            meta_ag = dict(ag.datos_pago) if isinstance(ag.datos_pago, dict) else {}
+            f_str = str(meta_ag.get('fecha_programada') or '').strip()
+            h_str = str(meta_ag.get('hora_programada') or '23:59:00').strip()
+            dt_prog_ve = None
+            if f_str:
+                for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M'):
+                    try:
+                        dt_prog_ve = datetime.strptime(f"{f_str} {h_str}", fmt)
+                        break
+                    except ValueError:
+                        continue
+            vencido_ag = False
+            if dt_prog_ve is not None:
+                if ahora_ve_dt > (dt_prog_ve + timedelta(hours=HORAS_EXPIRACION_AGENDADO)):
+                    vencido_ag = True
+            elif ag.fecha_creacion and ag.fecha_creacion < (ahora_utc - timedelta(days=2)):
+                vencido_ag = True
+
+            if vencido_ag:
+                ag.estado = 'cancelado'
+                ag.repartidor_id = None
+                ag.razon_cancelacion = "Viaje agendado expirado automáticamente por fecha/hora vencida."
+                meta_ag['pago_estado'] = 'expirado'
+                ag.datos_pago = dict(meta_ag)
+                hubo_obsoletos = True
+
+        if hubo_obsoletos:
+            db.session.commit()
     except Exception as e:
         db.session.rollback()
         print(f"⚠️ Aviso expirando pagos BNC vencidos: {e}", flush=True)
@@ -1149,6 +1273,22 @@ class Mensaje(db.Model):
     tipo_mensaje = db.Column(db.String(20), default='texto')
     imagen_key = db.Column(db.String(255), nullable=True)
     fecha = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class OfertaPrecio(db.Model):
+    """Contraofertas de precio en tiempo real antes de asignar conductor y congelar pago BNC."""
+    __tablename__ = 'ofertas_precio'
+    id = db.Column(db.Integer, primary_key=True)
+    pedido_id = db.Column(db.Integer, db.ForeignKey('pedidos.id'), nullable=False, index=True)
+    conductor_id = db.Column(db.Integer, db.ForeignKey('usuario.id'), nullable=False, index=True)
+    monto_ofertado_usd = db.Column(db.Float, nullable=False)
+    monto_tabulador_usd = db.Column(db.Float, nullable=False)
+    tipo_propuesta = db.Column(db.String(30), default='nuevo_precio')  # nuevo_precio | mantener_tabulador
+    distancia_conductor_km = db.Column(db.Float, nullable=True)
+    eta_conductor_min = db.Column(db.Integer, nullable=True)
+    estado = db.Column(db.String(20), default='pendiente', index=True)  # pendiente | aceptada | rechazada | expirada
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    resuelto_at = db.Column(db.DateTime, nullable=True)
 
 
 class BloqueoUsuario(db.Model):
@@ -3778,6 +3918,7 @@ def _eliminar_cuenta_usuario(user_id):
 
         email_usuario = usuario.email
 
+        OfertaPrecio.query.filter_by(conductor_id=user_id).delete(synchronize_session=False)
         WalletTransaccion.query.filter_by(user_id=user_id).delete(synchronize_session=False)
         SolicitudRetiro.query.filter_by(conductor_user_id=user_id).delete(synchronize_session=False)
         BloqueoUsuario.query.filter(
@@ -3834,6 +3975,10 @@ def _eliminar_cuenta_usuario(user_id):
             WalletTransaccion.query.filter(
                 WalletTransaccion.pedido_id.in_(ids_pedidos_cliente)
             ).update({'pedido_id': None}, synchronize_session=False)
+
+            OfertaPrecio.query.filter(
+                OfertaPrecio.pedido_id.in_(ids_pedidos_cliente)
+            ).delete(synchronize_session=False)
 
             Mensaje.query.filter(
                 Mensaje.pedido_id.in_(ids_pedidos_cliente)
@@ -4292,12 +4437,21 @@ def solicitar_viaje_o_envio():
                 "mensaje": f"El servicio en Carro solo está disponible para recorridos mayores a {KM_MINIMO_CARRO:.0f} km."
             }), 400
 
-        total_usd = float(datos.get('total', 0.0) or 0.0)
-        if total_usd <= 0:
-            if tipo_vehiculo == 'carro':
-                total_usd = round(max(KM_MINIMO_CARRO, distancia_km_num) * TARIFA_CARRO_KM_USD, 2)
-            else:
-                total_usd = round(max(KM_MINIMO_MOTO, distancia_km_num) * TARIFA_MOTO_KM_USD, 2)
+        tarifa_tabulador_srv = _calcular_tarifa_tabulador_usd(tipo_vehiculo, distancia_km_num)
+        tarifa_tabulador_req = float(datos.get('tarifa_tabulador_usd', 0.0) or 0.0)
+        tarifa_tabulador_usd = round(max(tarifa_tabulador_srv, tarifa_tabulador_req), 2)
+        piso_neg_usd, techo_neg_usd = _limites_negociacion_usd(tarifa_tabulador_usd)
+
+        total_req = float(datos.get('total', 0.0) or 0.0)
+        if total_req <= 0:
+            total_usd = tarifa_tabulador_usd
+        else:
+            total_usd = round(max(piso_neg_usd, min(techo_neg_usd, total_req)), 2)
+
+        es_oferta_cliente = bool(
+            _parsear_bool_estricto(datos.get('es_oferta_cliente'))
+            or (total_usd > tarifa_tabulador_usd + 0.01)
+        )
 
         metodo_pago_req = str(datos.get('metodo_pago') or 'Pago Móvil BNC').strip()
         if es_metodo_c2p(metodo_pago_req) and not BNC_API_C2P_ENABLED:
@@ -4397,6 +4551,9 @@ def solicitar_viaje_o_envio():
             "telefono_pagador": tel_pagador_inicial,
             "tasa_bcv": tasa_bcv_req,
             "monto_ves": monto_ves_req,
+            "tarifa_tabulador_usd": tarifa_tabulador_usd,
+            "es_oferta_cliente": es_oferta_cliente,
+            "oferta_cliente_usd": total_usd if es_oferta_cliente else None,
             "distancia_km": f"{distancia_km_num:.2f}",
             "duracion_min": int(datos.get('duracion_min', 5)),
             "pasajero": datos.get('pasajero', 'Para mí'),
@@ -4543,6 +4700,9 @@ def obtener_mis_viajes_cliente(usuario_id):
                 "distancia_km": meta.get("distancia_km", "--"),
                 "duracion_min": meta.get("duracion_min", 5),
                 "total": float(v.total),
+                "tarifa_tabulador_usd": round(float(meta.get("tarifa_tabulador_usd") or v.total or 0.0), 2),
+                "es_oferta_cliente": bool(meta.get("es_oferta_cliente", False)),
+                "ofertas_pendientes": _obtener_ofertas_pendientes_pedido(v.id) if v.estado == 'pendiente' else [],
                 "monto_ves": float(meta.get("monto_ves", 0.0)),
                 "estado": v.estado,
                 "fecha": v.fecha_creacion.strftime("%d/%m/%Y %H:%M") if v.fecha_creacion else "",
@@ -5063,6 +5223,9 @@ def obtener_pedido(pedido_id):
                 "longitud_origen": float(meta.get("longitud_origen", pedido.longitud_actual or -67.0433)),
                 "estado": pedido.estado,
                 "total": pedido.total,
+                "tarifa_tabulador_usd": round(float(meta.get("tarifa_tabulador_usd") or pedido.total or 0.0), 2),
+                "es_oferta_cliente": bool(meta.get("es_oferta_cliente", False)),
+                "ofertas_pendientes": _obtener_ofertas_pendientes_pedido(pedido.id) if pedido.estado == 'pendiente' else [],
                 "propina_usd": round(float(pedido.propina_usd or 0.0), 2),
                 "latitud_actual": pedido.latitud_actual or 10.3444,
                 "longitud_actual": pedido.longitud_actual or -67.0433,
@@ -5242,6 +5405,26 @@ def pedidos_disponibles():
 
             cliente = _get_by_id(Usuario, p.id_usuario)
             envio_info = _extraer_datos_envio_pedido(p)
+            mi_oferta_pend = None
+            if repartidor_id_q:
+                try:
+                    of_mia = OfertaPrecio.query.filter_by(
+                        pedido_id=p.id,
+                        conductor_id=int(repartidor_id_q),
+                        estado='pendiente'
+                    ).order_by(OfertaPrecio.created_at.desc()).first()
+                    if of_mia:
+                        mi_oferta_pend = {
+                            "id": of_mia.id,
+                            "monto_ofertado_usd": round(float(of_mia.monto_ofertado_usd or 0.0), 2),
+                            "tipo_propuesta": of_mia.tipo_propuesta,
+                        }
+                except Exception:
+                    mi_oferta_pend = None
+            tarifa_tab_p = round(
+                float(meta.get("tarifa_tabulador_usd") or _calcular_tarifa_tabulador_usd(vehiculo_pedido, dist_km or 1.0)),
+                2,
+            )
             resultado.append({
                 "id": p.id,
                 "es_envio": envio_info["es_envio"],
@@ -5266,6 +5449,9 @@ def pedidos_disponibles():
                 "zona_radar": zona_radar,
                 "radio_normal_km": radio_normal_km,
                 "total": p.total,
+                "tarifa_tabulador_usd": tarifa_tab_p,
+                "es_oferta_cliente": bool(meta.get("es_oferta_cliente", False)),
+                "mi_oferta_pendiente": mi_oferta_pend,
                 "estado": p.estado,
                 "fecha_programada": fecha_prog,
                 "hora_programada": hora_prog,
@@ -5436,6 +5622,10 @@ def aceptar_pedido(pedido_id=None):
 
             pedido.repartidor_id = int(repartidor_id)
             pedido.estado = nuevo_estado
+            OfertaPrecio.query.filter_by(pedido_id=pedido.id, estado='pendiente').update(
+                {'estado': 'expirada', 'resuelto_at': datetime.utcnow()},
+                synchronize_session=False
+            )
             db.session.commit()
 
             cliente = _get_by_id(Usuario, pedido.id_usuario)
@@ -5562,6 +5752,9 @@ def estado_pedido(id_pedido):
                 "repartidor_nombre": repartidor.nombre if repartidor else "Conductor",
                 "repartidor_sexo": (repartidor.sexo or "Prefiero no decir") if repartidor else "Prefiero no decir",
                 "total": float(pedido.total or 0.0),
+                "tarifa_tabulador_usd": round(float(meta.get("tarifa_tabulador_usd") or pedido.total or 0.0), 2),
+                "es_oferta_cliente": bool(meta.get("es_oferta_cliente", False)),
+                "ofertas_pendientes": _obtener_ofertas_pendientes_pedido(pedido.id) if pedido.estado == 'pendiente' else [],
                 "propina_usd": round(float(pedido.propina_usd or 0.0), 2),
                 "calificacion_conductor": pedido.calificacion_conductor,
                 "resena_conductor": pedido.resena_conductor or "",
@@ -10008,6 +10201,471 @@ def admin_resumen_auditoria_legal():
     except Exception as e:
         print("ERROR EN /api/admin/legal/resumen:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+
+
+
+# ==============================================================================
+# NEGOCIACIÓN / ACORDAR PRECIO EN TIEMPO REAL (CONDUCTOR <-> CLIENTE)
+# ==============================================================================
+
+@app.route('/api/rides/ofertas/proponer', methods=['POST'])
+def proponer_oferta_precio_conductor():
+    """
+    El conductor propone un nuevo precio (o mantener el tabulador) sobre una carrera 'pendiente'.
+    NO bloquea la carrera para otros conductores; el cliente recibe la oferta en vivo y decide.
+    """
+    try:
+        datos = request.get_json(silent=True) or {}
+        pedido_id = datos.get('pedido_id')
+        repartidor_id = datos.get('repartidor_id') or datos.get('conductor_id') or datos.get('user_id')
+        monto_raw = datos.get('monto_ofertado_usd')
+        tipo_propuesta = str(datos.get('tipo_propuesta') or 'nuevo_precio').strip().lower()
+
+        if not pedido_id or not repartidor_id or monto_raw is None:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Faltan datos de la propuesta."}), 400
+
+        repartidor = _get_by_id(Usuario, repartidor_id)
+        if not repartidor or not repartidor.verificado:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Cuenta de conductor no verificada."}), 403
+        if getattr(repartidor, 'cuenta_suspendida', False):
+            return jsonify({"status": "error", "exito": False, "mensaje": "Tu cuenta está suspendida."}), 403
+        if getattr(repartidor, 'en_linea', True) is False:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Debes estar En línea para enviar propuestas."}), 403
+        if _obtener_carrera_activa_conductor(repartidor.id) is not None:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Ya tienes una carrera en curso."}), 409
+
+        _expirar_pagos_bnc_vencidos()
+        pedido = _get_by_id(Pedido, pedido_id)
+        if not pedido or pedido.estado not in ('pendiente', 'listo_para_entrega') or pedido.repartidor_id is not None:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Esta carrera ya no está disponible para negociar."}), 404
+        if _usuarios_bloqueados_mutuamente(pedido.id_usuario, repartidor.id):
+            return jsonify({"status": "error", "exito": False, "mensaje": "Existe un bloqueo activo con este cliente."}), 403
+
+        meta = pedido.datos_pago if isinstance(pedido.datos_pago, dict) else {}
+        veh_pedido = _extraer_tipo_vehiculo_pedido(pedido)
+        dist_km = _extraer_distancia_km_pedido(pedido) or 1.0
+        tarifa_tab = round(
+            float(meta.get('tarifa_tabulador_usd') or _calcular_tarifa_tabulador_usd(veh_pedido, dist_km)),
+            2,
+        )
+        piso_usd, techo_usd = _limites_negociacion_usd(tarifa_tab)
+
+        try:
+            monto_ofertado = round(float(str(monto_raw).replace(',', '.').strip()), 2)
+        except (ValueError, TypeError):
+            return jsonify({"status": "error", "exito": False, "mensaje": "Monto inválido."}), 400
+
+        if tipo_propuesta == 'mantener_tabulador':
+            monto_ofertado = tarifa_tab
+
+        if monto_ofertado < piso_usd:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": f"El monto mínimo permitido para esta ruta es ${piso_usd:.2f} USD."
+            }), 400
+        if monto_ofertado > techo_usd:
+            return jsonify({
+                "status": "error",
+                "exito": False,
+                "mensaje": f"El monto máximo permitido para esta ruta es ${techo_usd:.2f} USD."
+            }), 400
+
+        # Validar vehículo y tope deuda efectivo
+        cond_perfil = Conductor.query.filter_by(user_id=repartidor.id).first()
+        if cond_perfil:
+            veh_estado = _estado_vehiculos_conductor(cond_perfil, repartidor)
+            if veh_pedido == 'carro' and (not veh_estado['carro_aprobado'] or veh_estado['vehiculo_activo'] != 'carro'):
+                return jsonify({"status": "error", "exito": False, "mensaje": "Debes tener Carro aprobado y activo para esta carrera."}), 403
+            if veh_pedido != 'carro' and (not veh_estado['moto_aprobada'] or veh_estado['vehiculo_activo'] != 'moto'):
+                return jsonify({"status": "error", "exito": False, "mensaje": "Debes tener Moto aprobada y activa para esta carrera."}), 403
+
+        if es_metodo_efectivo(meta.get('metodo') or meta.get('metodo_pago')):
+            if _calcular_saldo_contable_conductor(repartidor.id) <= -TOPE_DEUDA_EFECTIVO_USD:
+                return jsonify({"status": "error", "exito": False, "mensaje": "Tienes saldo negativo pendiente; acepta viajes BNC primero."}), 403
+
+        # Actualizar GPS del conductor y calcular distancia/ETA al cliente
+        lat_c = datos.get('latitud_conductor') or datos.get('latitud')
+        lng_c = datos.get('longitud_conductor') or datos.get('longitud')
+        if _coord_valida(lat_c, lng_c):
+            repartidor.latitud = float(lat_c)
+            repartidor.longitud = float(lng_c)
+            repartidor.ultima_conexion = datetime.utcnow()
+
+        dist_vial_c = None
+        eta_min_c = None
+        lat_o, lng_o = _obtener_coords_origen_pedido(pedido)
+        if lat_o is not None and _coord_valida(repartidor.latitud, repartidor.longitud):
+            est = _estimar_recogida_conductor(repartidor.latitud, repartidor.longitud, lat_o, lng_o)
+            if est:
+                dist_vial_c = est["distancia_vial_km"]
+                eta_min_c = est["eta_min"]
+
+        oferta_existente = OfertaPrecio.query.filter_by(
+            pedido_id=pedido.id,
+            conductor_id=repartidor.id,
+            estado='pendiente'
+        ).first()
+
+        if oferta_existente:
+            oferta_existente.monto_ofertado_usd = monto_ofertado
+            oferta_existente.monto_tabulador_usd = tarifa_tab
+            oferta_existente.tipo_propuesta = tipo_propuesta
+            oferta_existente.distancia_conductor_km = dist_vial_c
+            oferta_existente.eta_conductor_min = eta_min_c
+            oferta_existente.created_at = datetime.utcnow()
+            oferta = oferta_existente
+        else:
+            oferta = OfertaPrecio(
+                pedido_id=pedido.id,
+                conductor_id=repartidor.id,
+                monto_ofertado_usd=monto_ofertado,
+                monto_tabulador_usd=tarifa_tab,
+                tipo_propuesta=tipo_propuesta,
+                distancia_conductor_km=dist_vial_c,
+                eta_conductor_min=eta_min_c,
+                estado='pendiente',
+                created_at=datetime.utcnow(),
+            )
+            db.session.add(oferta)
+
+        db.session.commit()
+
+        oferta_json = _serializar_oferta_precio(oferta)
+        socketio.emit('nueva_oferta_precio', oferta_json)
+        socketio.emit('nueva_oferta_precio', oferta_json, room=f"pedido_{pedido.id}")
+
+        cli = _get_by_id(Usuario, pedido.id_usuario)
+        if cli:
+            nombre_cond = _formatear_nombre_con_genero(repartidor.nombre, repartidor.sexo)
+            dist_txt = f" (a {dist_vial_c:.1f} km • ~{eta_min_c} min)" if (dist_vial_c and eta_min_c) else ""
+            _enviar_push_a_usuario(
+                cli,
+                titulo=f"🤝 Propuesta de precio: ${monto_ofertado:.2f}",
+                cuerpo=f"{nombre_cond}{dist_txt} propone ${monto_ofertado:.2f} para tu viaje #{pedido.id}. Abre Jaydi para aceptar o mantener el tabulador (${tarifa_tab:.2f}).",
+                tipo="nueva_oferta_precio",
+                data_extra={
+                    "pedido_id": pedido.id,
+                    "oferta_id": oferta.id,
+                    "monto_ofertado_usd": f"{monto_ofertado:.2f}",
+                },
+                rol_destino="cliente",
+            )
+
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "oferta": oferta_json,
+            "mensaje": f"Propuesta de ${monto_ofertado:.2f} enviada al cliente. Te avisaremos en cuanto responda."
+        }), 201
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN /api/rides/ofertas/proponer:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+
+@app.route('/api/rides/ofertas/responder', methods=['POST'])
+def responder_oferta_precio_cliente():
+    """
+    El cliente responde a la propuesta del conductor:
+      - 'aceptar_oferta': actualiza el total del pedido al monto acordado, recalcula Bs. a tasa BCV,
+        asigna al conductor y pasa a 'esperando_pago' (BNC) o 'en camino' (Efectivo).
+      - 'mantener_tabulador': rechaza el nuevo precio, mantiene la tarifa del tabulador y sigue buscando.
+    """
+    try:
+        datos = request.get_json(silent=True) or {}
+        oferta_id = datos.get('oferta_id')
+        cliente_id = datos.get('cliente_id') or datos.get('usuario_id') or datos.get('user_id')
+        decision = str(datos.get('decision') or '').strip().lower()
+
+        if not oferta_id or not cliente_id or decision not in ('aceptar_oferta', 'aceptar', 'mantener_tabulador', 'rechazar'):
+            return jsonify({"status": "error", "exito": False, "mensaje": "Parámetros inválidos."}), 400
+
+        _expirar_pagos_bnc_vencidos()
+        oferta = _get_by_id(OfertaPrecio, oferta_id)
+        if not oferta:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Oferta no encontrada."}), 404
+        if oferta.estado != 'pendiente':
+            return jsonify({"status": "error", "exito": False, "mensaje": f"Esta oferta ya fue procesada ({oferta.estado})."}), 409
+
+        pedido = _get_by_id(Pedido, oferta.pedido_id)
+        if not pedido or int(pedido.id_usuario) != int(cliente_id):
+            return jsonify({"status": "error", "exito": False, "mensaje": "No autorizado para responder esta oferta."}), 403
+
+        if pedido.estado not in ('pendiente', 'listo_para_entrega') or pedido.repartidor_id is not None:
+            oferta.estado = 'expirada'
+            oferta.resuelto_at = datetime.utcnow()
+            db.session.commit()
+            return jsonify({"status": "error", "exito": False, "mensaje": "Este viaje ya tiene conductor o fue cerrado."}), 409
+
+        conductor = _get_by_id(Usuario, oferta.conductor_id)
+        meta = dict(pedido.datos_pago) if isinstance(pedido.datos_pago, dict) else {}
+
+        if decision in ('mantener_tabulador', 'rechazar'):
+            oferta.estado = 'rechazada'
+            oferta.resuelto_at = datetime.utcnow()
+
+            # Mantener el precio oficial del tabulador
+            tarifa_tab = round(float(meta.get('tarifa_tabulador_usd') or oferta.monto_tabulador_usd or pedido.total or 2.0), 2)
+            tasa_actual, _ = obtener_tasa_bcv_actual()
+            tasa_usar = tasa_actual if tasa_actual > 0 else float(pedido.tasa_bcv_cierre or meta.get('tasa_bcv') or 0.0)
+            pedido.total = tarifa_tab
+            meta['es_oferta_cliente'] = False
+            meta['tarifa_tabulador_usd'] = tarifa_tab
+            if tasa_usar > 0:
+                meta['tasa_bcv'] = tasa_usar
+                meta['monto_ves'] = round(tarifa_tab * tasa_usar, 2)
+            pedido.datos_pago = dict(meta)
+            db.session.commit()
+
+            socketio.emit('oferta_precio_rechazada', {
+                'oferta_id': oferta.id,
+                'pedido_id': pedido.id,
+                'conductor_id': oferta.conductor_id,
+                'tarifa_tabulador_usd': tarifa_tab,
+            })
+
+            if conductor:
+                _enviar_push_a_usuario(
+                    conductor,
+                    titulo="ℹ️ El cliente mantuvo el tabulador",
+                    cuerpo=f"El cliente del viaje #{pedido.id} prefirió mantener la tarifa de ${tarifa_tab:.2f}. Puedes aceptarla en el Radar si lo deseas.",
+                    tipo="oferta_rechazada",
+                    data_extra={'pedido_id': pedido.id},
+                )
+
+            return jsonify({
+                "status": "success",
+                "exito": True,
+                "decision": "mantener_tabulador",
+                "total_usd": tarifa_tab,
+                "mensaje": f"Mantuviste la tarifa del tabulador (${tarifa_tab:.2f}). Seguimos buscando conductor disponible."
+            }), 200
+
+        # --- ACEPTAR OFERTA DEL CONDUCTOR ---
+        if not conductor or not conductor.verificado or getattr(conductor, 'cuenta_suspendida', False):
+            oferta.estado = 'expirada'
+            oferta.resuelto_at = datetime.utcnow()
+            db.session.commit()
+            return jsonify({"status": "error", "exito": False, "mensaje": "Este conductor ya no está disponible."}), 409
+
+        if _obtener_carrera_activa_conductor(conductor.id) is not None:
+            oferta.estado = 'expirada'
+            oferta.resuelto_at = datetime.utcnow()
+            db.session.commit()
+            return jsonify({"status": "error", "exito": False, "mensaje": "El conductor acaba de tomar otra carrera. Elige otro o espera en el radar."}), 409
+
+        precio_acordado = round(float(oferta.monto_ofertado_usd), 2)
+        metodo_p = str(meta.get("metodo") or meta.get("metodo_pago") or "Pago Móvil BNC").strip()
+        es_efec = es_metodo_efectivo(metodo_p)
+        es_agendado = bool(meta.get("fecha_programada"))
+        requiere_pago_bnc = (not es_agendado) and (not es_efec) and (meta.get("pago_estado") != "pagado")
+
+        tasa_actual, _ = obtener_tasa_bcv_actual()
+        tasa_congelada = tasa_actual if tasa_actual > 0 else float(pedido.tasa_bcv_cierre or meta.get("tasa_bcv") or 0.0)
+        monto_ves_congelado = round(precio_acordado * tasa_congelada, 2) if tasa_congelada > 0 else round(float(meta.get("monto_ves") or 0.0), 2)
+
+        pedido.total = precio_acordado
+        pedido.repartidor_id = conductor.id
+        if _coord_valida(conductor.latitud, conductor.longitud):
+            pedido.latitud_actual = float(conductor.latitud)
+            pedido.longitud_actual = float(conductor.longitud)
+
+        meta["precio_acordado_usd"] = precio_acordado
+        meta["negociacion_acordada"] = True
+        meta["tarifa_tabulador_usd"] = round(float(oferta.monto_tabulador_usd or precio_acordado), 2)
+        if oferta.distancia_conductor_km is not None:
+            meta["distancia_conductor_km"] = round(float(oferta.distancia_conductor_km), 2)
+        if oferta.eta_conductor_min is not None:
+            meta["eta_conductor_min"] = int(oferta.eta_conductor_min)
+
+        if requiere_pago_bnc:
+            expira_dt = datetime.utcnow() + timedelta(minutes=MINUTOS_EXPIRACION_PAGO_BNC)
+            meta["tasa_bcv"] = tasa_congelada
+            meta["monto_ves"] = monto_ves_congelado
+            meta["pago_estado"] = "esperando_pago"
+            meta["pago_expira_ts"] = expira_dt.timestamp()
+            meta["pago_expira_ve"] = utc_a_venezuela_str(expira_dt, "%I:%M %p")
+            pedido.tasa_bcv_cierre = tasa_congelada
+            nuevo_estado = 'esperando_pago'
+        else:
+            meta["tasa_bcv"] = tasa_congelada
+            meta["monto_ves"] = monto_ves_congelado
+            meta["pago_estado"] = "efectivo_al_finalizar" if es_efec else meta.get("pago_estado", "pagado")
+            nuevo_estado = 'agendado' if es_agendado else 'en camino'
+
+        pedido.estado = nuevo_estado
+        pedido.datos_pago = dict(meta)
+
+        ahora_res = datetime.utcnow()
+        oferta.estado = 'aceptada'
+        oferta.resuelto_at = ahora_res
+        OfertaPrecio.query.filter(
+            OfertaPrecio.pedido_id == pedido.id,
+            OfertaPrecio.id != oferta.id,
+            OfertaPrecio.estado == 'pendiente'
+        ).update({'estado': 'expirada', 'resuelto_at': ahora_res}, synchronize_session=False)
+
+        db.session.commit()
+
+        if requiere_pago_bnc:
+            socketio.emit('viaje_esperando_pago', {
+                'pedido_id': pedido.id,
+                'cliente_id': pedido.id_usuario,
+                'repartidor_id': conductor.id,
+                'repartidor_nombre': conductor.nombre,
+                'monto_usd': precio_acordado,
+                'monto_ves': monto_ves_congelado,
+                'tasa_bcv': tasa_congelada,
+                'segundos_restantes': MINUTOS_EXPIRACION_PAGO_BNC * 60,
+                'distancia_conductor_km': oferta.distancia_conductor_km,
+                'eta_conductor_min': oferta.eta_conductor_min,
+            })
+
+        _enviar_push_a_usuario(
+            conductor,
+            titulo=f"✅ ¡Oferta de ${precio_acordado:.2f} aceptada!",
+            cuerpo=(
+                f"El cliente aceptó tu precio de ${precio_acordado:.2f} en el viaje #{pedido.id}. Esperando Pago Móvil BNC (Bs. {monto_ves_congelado:,.2f})."
+                if requiere_pago_bnc
+                else f"El cliente aceptó tu precio de ${precio_acordado:.2f} en el viaje #{pedido.id}. ¡Ya puedes salir a buscarlo!"
+            ),
+            tipo="oferta_aceptada",
+            data_extra={'pedido_id': pedido.id, 'monto_usd': f"{precio_acordado:.2f}"},
+        )
+
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "decision": "aceptar_oferta",
+            "pedido_id": pedido.id,
+            "estado_nuevo": nuevo_estado,
+            "requiere_pago": requiere_pago_bnc,
+            "total_usd": precio_acordado,
+            "monto_ves": monto_ves_congelado,
+            "tasa_bcv": tasa_congelada,
+            "segundos_restantes": MINUTOS_EXPIRACION_PAGO_BNC * 60 if requiere_pago_bnc else 0,
+            "mensaje": (
+                f"Precio acordado en ${precio_acordado:.2f} (Bs. {monto_ves_congelado:,.2f}). Completa tu Pago Móvil BNC."
+                if requiere_pago_bnc
+                else f"Precio acordado en ${precio_acordado:.2f}. ¡{conductor.nombre} va en camino!"
+            )
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN /api/rides/ofertas/responder:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/pedidos/limpiar_viejos', methods=['POST'])
+def admin_limpiar_pedidos_viejos():
+    """
+    Limpia carreras viejas o de prueba respetando integridad referencial en Neon y AWS S3.
+    Preserva al 100% usuarios, conductores aprobados, documentos KYC, comercios y productos.
+    Modos:
+      - 'todos' (por defecto): borra todas las carreras viejas/de prueba existentes para dejar el radar y actividad en cero.
+      - 'solo_obsoletos': borra únicamente pedidos cancelados, entregados o vencidos (>45 min).
+    """
+    try:
+        datos = request.get_json(silent=True) or {}
+        modo = str(datos.get('modo') or 'todos').strip().lower()
+
+        _expirar_pagos_bnc_vencidos()
+
+        if modo == 'solo_obsoletos':
+            limite_pend = datetime.utcnow() - timedelta(minutes=MINUTOS_EXPIRACION_PENDIENTE)
+            pedidos_obj = Pedido.query.filter(
+                or_(
+                    Pedido.estado.in_(['cancelado', 'entregado']),
+                    db.and_(
+                        Pedido.estado.in_(['pendiente', 'listo_para_entrega']),
+                        Pedido.fecha_creacion < limite_pend,
+                    ),
+                )
+            ).all()
+        else:
+            pedidos_obj = Pedido.query.all()
+
+        ids_borrar = [p.id for p in pedidos_obj]
+        if not ids_borrar:
+            return jsonify({
+                "status": "success",
+                "exito": True,
+                "pedidos_eliminados": 0,
+                "mensaje": "No había carreras viejas para eliminar. La base de datos ya está limpia."
+            }), 200
+
+        # Eliminar fotos de paquetes en S3 y mensajes con foto en S3 asociados
+        s3_keys_borrar = []
+        for p in pedidos_obj:
+            fk = getattr(p, 'foto_paquete_key', None)
+            if fk:
+                s3_keys_borrar.append(fk)
+
+        mensajes_fotos = Mensaje.query.filter(
+            Mensaje.pedido_id.in_(ids_borrar),
+            Mensaje.imagen_key.isnot(None)
+        ).all()
+        for mf in mensajes_fotos:
+            if mf.imagen_key:
+                s3_keys_borrar.append(mf.imagen_key)
+
+        # Limpiar dependencias respetando todas las Foreign Keys en Neon
+        TransaccionBNC.query.filter(
+            TransaccionBNC.pedido_id.in_(ids_borrar)
+        ).update({'pedido_id': None}, synchronize_session=False)
+
+        BloqueoUsuario.query.filter(
+            BloqueoUsuario.pedido_id.in_(ids_borrar)
+        ).update({'pedido_id': None}, synchronize_session=False)
+
+        WalletTransaccion.query.filter(
+            WalletTransaccion.pedido_id.in_(ids_borrar)
+        ).delete(synchronize_session=False)
+
+        Apelacion.query.filter(
+            Apelacion.pedido_id.in_(ids_borrar)
+        ).delete(synchronize_session=False)
+
+        OfertaPrecio.query.filter(
+            OfertaPrecio.pedido_id.in_(ids_borrar)
+        ).delete(synchronize_session=False)
+
+        Mensaje.query.filter(
+            Mensaje.pedido_id.in_(ids_borrar)
+        ).delete(synchronize_session=False)
+
+        Pedido.query.filter(
+            Pedido.id.in_(ids_borrar)
+        ).delete(synchronize_session=False)
+
+        # Recalcular saldos y viajes completados de los conductores según lo que quede vigente
+        conductores_u = Usuario.query.filter(Usuario.verificado.is_(True)).all()
+        for u in conductores_u:
+            _recalcular_saldo_conductor(u.id)
+            if modo != 'solo_obsoletos':
+                u.viajes_completados = 0
+
+        db.session.commit()
+
+        for key in s3_keys_borrar:
+            delete_document_from_s3(key)
+
+        print(f"🧹 [ADMIN] Limpieza de BD ejecutada (modo={modo}): {len(ids_borrar)} pedidos eliminados.", flush=True)
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "modo": modo,
+            "pedidos_eliminados": len(ids_borrar),
+            "mensaje": f"¡Listo! Se eliminaron {len(ids_borrar)} carrera(s) vieja(s)/de prueba. Todas tus cuentas de usuarios, conductores aprobados y documentos KYC quedaron intactos."
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN /api/admin/pedidos/limpiar_viejos:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
 
 @app.route('/privacy')
 def privacy():
