@@ -81,18 +81,27 @@ MONTO_MINIMO_RETIRO_USD = float(os.environ.get('JAYDI_MIN_RETIRO_USD', '1.0'))
 TOPE_DEUDA_EFECTIVO_USD = float(os.environ.get('JAYDI_TOPE_DEUDA_EFECTIVO_USD', '10.0'))
 MINUTOS_EXPIRACION_PAGO_BNC = int(os.environ.get('JAYDI_PAGO_EXPIRACION_MIN', '10'))
 MINUTOS_EXPIRACION_PENDIENTE = int(os.environ.get('JAYDI_PENDIENTE_EXPIRACION_MIN', '45'))
-HORAS_EXPIRACION_AGENDADO = int(os.environ.get('JAYDI_AGENDADO_EXPIRACION_HORAS', '2'))
+MINUTOS_EXPIRACION_AGENDADO = int(os.environ.get('JAYDI_AGENDADO_EXPIRACION_MIN', '60'))
+HORAS_EXPIRACION_AGENDADO = max(1, int(round(MINUTOS_EXPIRACION_AGENDADO / 60.0)))
 BNC_TOLERANCIA_VES = float(os.environ.get('BNC_TOLERANCIA_VES', '0.50'))
 BNC_API_C2P_ENABLED = os.environ.get('BNC_API_C2P_ENABLED', 'false').strip().lower() == 'true'
 BNC_API_POS_ENABLED = os.environ.get('BNC_API_POS_ENABLED', 'false').strip().lower() == 'true'
 ALLOW_DEV_SNP_CONCILIATION = os.environ.get('ALLOW_DEV_SNP_CONCILIATION', 'false').strip().lower() == 'true'
 TARIFA_MOTO_KM_USD = 0.65
-TARIFA_CARRO_KM_USD = 0.95
+TARIFA_CARRO_KM_USD = 1.20
 TARIFA_MINIMA_MOTO_USD = 2.00
 KM_TARIFA_MINIMA_MOTO = 3.0
-TARIFA_MINIMA_CARRO_USD = 4.00
-KM_MINIMO_MOTO = 1.0
-KM_MINIMO_CARRO = 4.0
+TARIFA_MINIMA_CARRO_USD = 3.50
+KM_TARIFA_MINIMA_CARRO = 3.0
+KM_MINIMO_MOTO = 0.0
+KM_MINIMO_CARRO = 0.0
+MAX_PASAJEROS_CARRO = 4
+RECARGO_EQUIPAJE_SOLO_USD = 1.50
+RECARGO_EQUIPAJE_GRUPO_USD = 3.00
+HORARIO_NOCTURNO_INICIO_HORA = int(os.environ.get('JAYDI_NOCTURNO_INICIO_H', '18'))
+HORARIO_NOCTURNO_FIN_HORA = int(os.environ.get('JAYDI_NOCTURNO_FIN_H', '6'))
+JAYDI_REQUIRE_CLIENT_KYC = os.environ.get('JAYDI_REQUIRE_CLIENT_KYC', 'false').strip().lower() == 'true'
+AVISO_PRIVACIDAD_KYC_CLIENTE = "Estos datos son recopilados únicamente en Jaydi para la protección del usuario y del conductor, no serán compartidos."
 EMPRESA_RAZON_SOCIAL = "THE JAYDI'S C.A."
 EMPRESA_RIF = os.environ.get('BNC_RIF_COMERCIO', 'J-50836065-6')
 EMPRESA_TELEFONO_BNC = os.environ.get('BNC_TELEFONO_COMERCIO', '0422-3344991')
@@ -236,16 +245,101 @@ def _calcular_tarifa_tabulador_usd(tipo_vehiculo, distancia_km):
     """
     Tarifas oficiales Jaydi:
       - Moto (Viajes y Envíos Priority): mínimo $2.00 de 0 a 3 km; > 3 km -> $0.65/km
-      - Carro (> 4 km): mínimo $4.00; tabulador -> $0.95/km
+      - Carro: mínimo $3.50 de 0 a 3 km; > 3 km -> $1.20/km
     """
     km = max(0.1, float(distancia_km or 1.0))
     if _normalizar_tipo_vehiculo(tipo_vehiculo) == 'carro':
-        return round(max(TARIFA_MINIMA_CARRO_USD, max(KM_MINIMO_CARRO, km) * TARIFA_CARRO_KM_USD), 2)
+        if km <= KM_TARIFA_MINIMA_CARRO:
+            return round(TARIFA_MINIMA_CARRO_USD, 2)
+        return round(max(TARIFA_MINIMA_CARRO_USD, km * TARIFA_CARRO_KM_USD), 2)
+    if km <= KM_TARIFA_MINIMA_MOTO:
+        return round(TARIFA_MINIMA_MOTO_USD, 2)
     return round(max(TARIFA_MINIMA_MOTO_USD, km * TARIFA_MOTO_KM_USD), 2)
 
 
+def _calcular_recargo_equipaje_carro(tipo_vehiculo, cantidad_pasajeros=1, equipaje_pesado=False):
+    """
+    Regla oficial de equipaje en Carro:
+      - Equipaje ligero / sin equipaje: $0.00
+      - 1 pasajero + equipaje pesado: +$1.50
+      - 2 a 4 pasajeros + equipaje pesado: +$3.00
+    """
+    if _normalizar_tipo_vehiculo(tipo_vehiculo) != 'carro' or not equipaje_pesado:
+        return 0.0
+    try:
+        pax = max(1, int(cantidad_pasajeros or 1))
+    except (ValueError, TypeError):
+        pax = 1
+    return RECARGO_EQUIPAJE_SOLO_USD if pax <= 1 else RECARGO_EQUIPAJE_GRUPO_USD
+
+
+def _estado_horario_nocturno():
+    """Determina si Venezuela (UTC-4) está en horario nocturno (6:00 PM a 6:00 AM)."""
+    ahora_ve = ahora_venezuela()
+    h = ahora_ve.hour
+    es_nocturno = (h >= HORARIO_NOCTURNO_INICIO_HORA) or (h < HORARIO_NOCTURNO_FIN_HORA)
+    return {
+        "es_horario_nocturno": es_nocturno,
+        "hora_ve": ahora_ve.strftime("%d/%m/%Y %I:%M:%S %p"),
+        "rango_texto": "6:00 PM a 6:00 AM (Hora Venezuela)",
+        "mensaje_conductor": (
+            "🛡️ Horario Nocturno Activo • Tu ubicación está siendo compartida y auditada en tiempo real por Jaydi GPS."
+            if es_nocturno
+            else "📍 Monitoreo GPS Jaydi activo durante todo tu servicio."
+        ),
+        "mensaje_cliente": (
+            "🛡️ Horario Nocturno Jaydi GPS • Este conductor y su recorrido están siendo auditados y rastreados permanentemente en tiempo real por nuestra central."
+            if es_nocturno
+            else "📍 Recorrido auditado por Jaydi GPS en tiempo real."
+        ),
+    }
+
+
+def _estado_requisitos_cliente(usuario, incluir_urls=False):
+    if not usuario:
+        return {
+            "kyc_cliente_completo": False,
+            "cedula_cliente": "",
+            "direccion_casa_cliente": "",
+            "lat_casa_cliente": None,
+            "lng_casa_cliente": None,
+            "direccion_trabajo_cliente": "",
+            "lat_trabajo_cliente": None,
+            "lng_trabajo_cliente": None,
+            "tiene_foto_cedula": False,
+            "tiene_selfie_cedula": False,
+            "kyc_cliente_completado_at": "",
+            "aviso_privacidad": AVISO_PRIVACIDAD_KYC_CLIENTE,
+        }
+    dir_casa = (getattr(usuario, 'direccion_casa_cliente', None) or '').strip()
+    ced_key = (getattr(usuario, 'cedula_foto_cliente_key', None) or '').strip()
+    selfie_key = (getattr(usuario, 'selfie_cedula_cliente_key', None) or '').strip()
+    completo = bool(dir_casa and ced_key and selfie_key) or bool(getattr(usuario, 'kyc_cliente_completo', False))
+    res = {
+        "kyc_cliente_completo": completo,
+        "cedula_cliente": (getattr(usuario, 'cedula_cliente', None) or '').strip(),
+        "direccion_casa_cliente": dir_casa,
+        "lat_casa_cliente": getattr(usuario, 'lat_casa_cliente', None),
+        "lng_casa_cliente": getattr(usuario, 'lng_casa_cliente', None),
+        "direccion_trabajo_cliente": (getattr(usuario, 'direccion_trabajo_cliente', None) or '').strip(),
+        "lat_trabajo_cliente": getattr(usuario, 'lat_trabajo_cliente', None),
+        "lng_trabajo_cliente": getattr(usuario, 'lng_trabajo_cliente', None),
+        "tiene_foto_cedula": bool(ced_key),
+        "tiene_selfie_cedula": bool(selfie_key),
+        "kyc_cliente_completado_at": (
+            utc_a_venezuela_str(usuario.kyc_cliente_completado_at)
+            if getattr(usuario, 'kyc_cliente_completado_at', None) else ""
+        ),
+        "aviso_privacidad": AVISO_PRIVACIDAD_KYC_CLIENTE,
+    }
+    if incluir_urls:
+        res["cedula_foto_url"] = get_presigned_url(ced_key, expiration=3600) if ced_key else ""
+        res["selfie_cedula_url"] = get_presigned_url(selfie_key, expiration=3600) if selfie_key else ""
+    return res
+
+
 def _limites_negociacion_usd(tarifa_tabulador):
-    """Piso: tarifa oficial del tabulador (protege mínimo $2 Moto / $4 Carro). Sin techo artificial."""
+    """Piso: tarifa oficial del tabulador (protege mínimo $2 Moto / $3.50 Carro + equipaje). Sin techo artificial."""
     base = max(TARIFA_MINIMA_MOTO_USD, round(float(tarifa_tabulador or TARIFA_MINIMA_MOTO_USD), 2))
     return base, None
 
@@ -441,8 +535,9 @@ def _expirar_pagos_bnc_vencidos(forzar=False):
                         data_extra={'pedido_id': pid},
                         rol_destino="cliente",
                     )
-        # También expirar solicitudes inmediatas 'pendiente' (>45 min sin conductor)
-        # y carreras 'agendado' cuya fecha/hora ya pasó hace más de 2 horas
+        # Expirar solicitudes inmediatas 'pendiente' (>45 min sin conductor)
+        # y carreras 'agendado' tras >1 hora sin ser aceptadas o >1 hora tras su hora programada,
+        # notificando por Push FCM + Socket.IO al cliente para que pida otro viaje.
         ahora_utc = datetime.utcnow()
         limite_pendiente = ahora_utc - timedelta(minutes=MINUTOS_EXPIRACION_PENDIENTE)
         pendientes_viejos = Pedido.query.filter(
@@ -451,18 +546,19 @@ def _expirar_pagos_bnc_vencidos(forzar=False):
             Pedido.fecha_creacion < limite_pendiente
         ).all()
 
-        hubo_obsoletos = False
+        cancelados_notif = []
         for pv in pendientes_viejos:
             meta_pv = dict(pv.datos_pago) if isinstance(pv.datos_pago, dict) else {}
             if str(meta_pv.get('fecha_programada') or '').strip():
                 continue
             pv.estado = 'cancelado'
-            pv.razon_cancelacion = f"Solicitud expirada automáticamente ({MINUTOS_EXPIRACION_PENDIENTE} min sin conductor)."
+            pv.razon_cancelacion = f"Solicitud cancelada automáticamente ({MINUTOS_EXPIRACION_PENDIENTE} min sin conductor). Por favor solicita otro viaje."
             meta_pv['pago_estado'] = 'expirado'
             pv.datos_pago = dict(meta_pv)
-            hubo_obsoletos = True
+            cancelados_notif.append((pv.id, pv.id_usuario, None, False, pv.razon_cancelacion))
 
         ahora_ve_dt = ahora_venezuela()
+        limite_agendado_creacion = ahora_utc - timedelta(minutes=MINUTOS_EXPIRACION_AGENDADO)
         agendados_abiertos = Pedido.query.filter(
             Pedido.estado == 'agendado'
         ).all()
@@ -478,23 +574,46 @@ def _expirar_pagos_bnc_vencidos(forzar=False):
                         break
                     except ValueError:
                         continue
+
             vencido_ag = False
-            if dt_prog_ve is not None:
-                if ahora_ve_dt > (dt_prog_ve + timedelta(hours=HORAS_EXPIRACION_AGENDADO)):
-                    vencido_ag = True
-            elif ag.fecha_creacion and ag.fecha_creacion < (ahora_utc - timedelta(days=2)):
+            razon_ag = "Tu viaje agendado fue cancelado porque nadie lo aceptó tras 1 hora. Por favor solicita otro viaje."
+            if ag.repartidor_id is None and ag.fecha_creacion and ag.fecha_creacion <= limite_agendado_creacion:
+                vencido_ag = True
+            elif dt_prog_ve is not None and ahora_ve_dt > (dt_prog_ve + timedelta(minutes=MINUTOS_EXPIRACION_AGENDADO)):
+                vencido_ag = True
+                razon_ag = "Tu viaje agendado expiró tras pasar 1 hora de la hora programada. Por favor solicita un nuevo viaje."
+            elif ag.fecha_creacion and ag.fecha_creacion < (ahora_utc - timedelta(days=1)):
                 vencido_ag = True
 
             if vencido_ag:
+                rep_ag_prev = ag.repartidor_id
                 ag.estado = 'cancelado'
                 ag.repartidor_id = None
-                ag.razon_cancelacion = "Viaje agendado expirado automáticamente por fecha/hora vencida."
+                ag.razon_cancelacion = razon_ag
                 meta_ag['pago_estado'] = 'expirado'
                 ag.datos_pago = dict(meta_ag)
-                hubo_obsoletos = True
+                cancelados_notif.append((ag.id, ag.id_usuario, rep_ag_prev, True, razon_ag))
 
-        if hubo_obsoletos:
+        if cancelados_notif:
             db.session.commit()
+            for pid, cli_id, rep_id, es_ag, razon_txt in cancelados_notif:
+                socketio.emit('viaje_cancelado', {
+                    'pedido_id': pid,
+                    'rol': 'sistema',
+                    'razon': razon_txt,
+                    'repartidor_id': rep_id,
+                    'cliente_id': cli_id,
+                    'estado': 'cancelado',
+                })
+                if cli_id:
+                    _despachar_push_async(
+                        cli_id,
+                        titulo="⏱️ Viaje agendado cancelado" if es_ag else "⏱️ Solicitud cancelada sin conductor",
+                        cuerpo=f"Tu viaje #{pid} fue cancelado porque ningún conductor lo aceptó a tiempo. Por favor pide otro viaje.",
+                        tipo="viaje_cancelado",
+                        data_extra={'pedido_id': pid},
+                        rol_destino="cliente",
+                    )
     except Exception as e:
         db.session.rollback()
         print(f"⚠️ Aviso expirando pagos BNC vencidos: {e}", flush=True)
@@ -722,8 +841,11 @@ def _despachar_push_async(user_id, titulo, cuerpo, tipo='aviso', data_extra=None
         pass
 
 
-def _despachar_nueva_carrera_fcm_async(pedido_id, tipo_vehiculo, distancia_km, origen, destino, total_usd):
-    """Despacha notificaciones Push FCM de nueva carrera en segundo plano (HTTP 201 responde en <150ms)."""
+def _despachar_nueva_carrera_fcm_async(
+    pedido_id, tipo_vehiculo, distancia_km, origen, destino, total_usd,
+    es_agendado=False, fecha_programada='', hora_programada=''
+):
+    """Despacha notificaciones Push FCM de nueva carrera (inmediata o agendada) en segundo plano."""
     if not FCM_ACTIVO or not pedido_id:
         return
 
@@ -739,6 +861,9 @@ def _despachar_nueva_carrera_fcm_async(pedido_id, tipo_vehiculo, distancia_km, o
                         origen=origen,
                         destino=destino,
                         total_usd=total_usd,
+                        es_agendado=es_agendado,
+                        fecha_programada=fecha_programada,
+                        hora_programada=hora_programada,
                     )
             except Exception as exc:
                 print(f"⚠️ Error en push async nueva carrera #{pedido_id}: {exc}", flush=True)
@@ -864,14 +989,14 @@ def _extraer_info_cercania_conductor_pedido(pedido, repartidor=None):
     }
 
 
-def _notificar_conductores_nueva_carrera(pedido, tipo_vehiculo, distancia_km, origen, destino, total_usd):
-    """Notifica por FCM solo a conductores verificados libres (sin carrera en curso) con vehículo compatible."""
+def _notificar_conductores_nueva_carrera(
+    pedido, tipo_vehiculo, distancia_km, origen, destino, total_usd,
+    es_agendado=False, fecha_programada='', hora_programada=''
+):
+    """Notifica por FCM a conductores verificados con vehículo compatible (inmediatas y agendadas)."""
     if not FCM_ACTIVO:
         return
     try:
-        if tipo_vehiculo == 'carro' and distancia_km <= KM_MINIMO_CARRO:
-            return
-
         conductores_usuarios = Usuario.query.filter(
             Usuario.verificado.is_(True),
             Usuario.fcm_token.isnot(None),
@@ -882,14 +1007,24 @@ def _notificar_conductores_nueva_carrera(pedido, tipo_vehiculo, distancia_km, or
         es_efectivo_viaje = es_metodo_efectivo(meta_p.get('metodo') or meta_p.get('metodo_pago'))
         etiqueta = 'CARRO' if tipo_vehiculo == 'carro' else 'MOTO'
         metodo_tag = 'EFECTIVO' if es_efectivo_viaje else 'PAGO MÓVIL BNC'
+        pax = int(meta_p.get('cantidad_pasajeros') or 1)
+        eq_pesado = bool(meta_p.get('equipaje_pesado', False))
+        extra_carro = ""
+        if tipo_vehiculo == 'carro':
+            extra_carro = f" | {pax} pasaj." + (" + Equip. pesado" if eq_pesado else "")
+
         envio_info = _extraer_datos_envio_pedido(pedido)
-        if envio_info["es_envio"]:
+        if es_agendado:
+            fh = f"{fecha_programada} {hora_programada}".strip()
+            titulo = f"📅 ¡Viaje Agendado {etiqueta} • ${float(total_usd):.2f}!"
+            cuerpo = f"Hora: {fh}{extra_carro} | Ruta: {origen} -> {destino}"
+        elif envio_info["es_envio"]:
             titulo = f"📦 ¡Nuevo Envío {etiqueta} • ${float(total_usd):.2f} ({metodo_tag})!"
             desc_corta = (envio_info["objeto_descripcion"] or "Paquete con foto")[:60]
             cuerpo = f"Objeto: {desc_corta} | Ruta: {origen} -> {destino}"
         else:
             titulo = f"¡Nueva carrera {etiqueta} • ${float(total_usd):.2f} ({metodo_tag})!"
-            cuerpo = f"Ruta: {origen} -> {destino}"
+            cuerpo = f"Ruta: {origen} -> {destino}{extra_carro}"
 
         lat_orig_ped, lng_orig_ped = _obtener_coords_origen_pedido(pedido)
         enviados = 0
@@ -929,7 +1064,8 @@ def _notificar_conductores_nueva_carrera(pedido, tipo_vehiculo, distancia_km, or
                     u.latitud, u.longitud, lat_orig_ped, lng_orig_ped
                 )
                 if est_rec:
-                    if est_rec["distancia_lineal_km"] > radio_pref_u:
+                    radio_limite_push = RADIO_AGENDADOS_MAX_KM if es_agendado else radio_pref_u
+                    if est_rec["distancia_lineal_km"] > radio_limite_push:
                         omitidos_radio += 1
                         continue
                     dist_txt_extra = f"{est_rec['distancia_vial_km']:.1f}"
@@ -1271,6 +1407,17 @@ class Usuario(db.Model):
     acepto_terminos_cliente = db.Column(db.Boolean, default=False)
     terminos_cliente_version = db.Column(db.String(20), nullable=True)
     terminos_cliente_aceptados_at = db.Column(db.DateTime, nullable=True)
+    cedula_cliente = db.Column(db.String(30), nullable=True)
+    direccion_casa_cliente = db.Column(db.Text, nullable=True)
+    lat_casa_cliente = db.Column(db.Float, nullable=True)
+    lng_casa_cliente = db.Column(db.Float, nullable=True)
+    cedula_foto_cliente_key = db.Column(db.String(255), nullable=True)
+    selfie_cedula_cliente_key = db.Column(db.String(255), nullable=True)
+    kyc_cliente_completo = db.Column(db.Boolean, default=False)
+    kyc_cliente_completado_at = db.Column(db.DateTime, nullable=True)
+    direccion_trabajo_cliente = db.Column(db.Text, nullable=True)
+    lat_trabajo_cliente = db.Column(db.Float, nullable=True)
+    lng_trabajo_cliente = db.Column(db.Float, nullable=True)
     perfil_conductor = db.relationship('Conductor', backref='usuario_relacion', uselist=False, lazy=True)
 
 
@@ -1305,6 +1452,15 @@ class Conductor(db.Model):
     cascos_buen_estado = db.Column(db.Boolean, default=False)
     casco_conductor_key = db.Column(db.String(255), nullable=True)
     casco_pasajero_key = db.Column(db.String(255), nullable=True)
+    # Documentos independientes de Carro (nunca sobrescriben los de Moto)
+    licencia_carro_key = db.Column(db.String(255), nullable=True)
+    seguro_carro_key = db.Column(db.String(255), nullable=True)
+    carnet_circulacion_carro_key = db.Column(db.String(255), nullable=True)
+    video_carro_key = db.Column(db.String(255), nullable=True)
+    anio_carro = db.Column(db.Integer, nullable=True)
+    modelo_carro = db.Column(db.String(80), nullable=True)
+    color_carro = db.Column(db.String(40), nullable=True)
+    estado_carro_observaciones = db.Column(db.Text, nullable=True)
 
     banco_pago = db.Column(db.String(100), nullable=True)
     cedula_pago = db.Column(db.String(50), nullable=True)
@@ -1704,7 +1860,12 @@ def _resolver_permiso_ruta_admin(path):
     if p == '/api/admin/dashboard/resumen':
         return 'CUALQUIER_ADMIN'
 
-    if p == '/api/admin/carreras' or p.startswith('/api/admin/carreras/'):
+    if (
+        p == '/api/admin/carreras'
+        or p.startswith('/api/admin/carreras/')
+        or p.startswith('/api/admin/carrera_detalle/')
+        or p.startswith('/api/admin/monitoreo/')
+    ):
         return 'carreras'
 
     if p.startswith('/api/admin/pedido_chat/'):
@@ -1865,6 +2026,25 @@ def sincronizar_columnas_bd():
         "ALTER TABLE transacciones_bnc ADD COLUMN IF NOT EXISTS nota_consumo JSON;",
         "UPDATE transacciones_bnc SET ambiente = 'PROD' WHERE ambiente IS NULL;",
         "DELETE FROM mensajes WHERE pedido_id IN (SELECT id FROM pedidos WHERE direccion_entrega ILIKE '%Dirección no registrada%' OR direccion_entrega ILIKE '%Direccion no registrada%');",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS cedula_cliente VARCHAR(30);",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS direccion_casa_cliente TEXT;",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS lat_casa_cliente FLOAT;",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS lng_casa_cliente FLOAT;",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS cedula_foto_cliente_key VARCHAR(255);",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS selfie_cedula_cliente_key VARCHAR(255);",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS kyc_cliente_completo BOOLEAN DEFAULT FALSE;",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS kyc_cliente_completado_at TIMESTAMP;",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS direccion_trabajo_cliente TEXT;",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS lat_trabajo_cliente FLOAT;",
+        "ALTER TABLE usuario ADD COLUMN IF NOT EXISTS lng_trabajo_cliente FLOAT;",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS licencia_carro_key VARCHAR(255);",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS seguro_carro_key VARCHAR(255);",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS carnet_circulacion_carro_key VARCHAR(255);",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS video_carro_key VARCHAR(255);",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS anio_carro INTEGER;",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS modelo_carro VARCHAR(80);",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS color_carro VARCHAR(40);",
+        "ALTER TABLE conductores ADD COLUMN IF NOT EXISTS estado_carro_observaciones TEXT;",
         "DELETE FROM pedidos WHERE direccion_entrega ILIKE '%Dirección no registrada%' OR direccion_entrega ILIKE '%Direccion no registrada%';"
     ]
     for cmd in comandos_sql:
@@ -3429,15 +3609,28 @@ def registrar_conductor_s3():
                 "mensaje": "Debes leer hasta el final y aceptar los Términos y Condiciones para Conductores Independientes antes de continuar."
             }), 400
 
-        archivos_requeridos = ['cert_medico', 'licencia', 'cedula_img', 'seguro', 'carnet_circulacion']
-        for doc in archivos_requeridos:
-            if doc not in request.files or request.files[doc].filename == '':
-                return jsonify({"status": "error", "mensaje": f"Falta el documento: {doc}"}), 400
+        conductor_existente = Conductor.query.filter_by(user_id=user_id).first()
 
         tipo_vehiculo_enviado = request.form.get('tipo_vehiculo')
         es_cliente_nuevo = tipo_vehiculo_enviado is not None and str(tipo_vehiculo_enviado).strip() != ''
         tipo_vehiculo = _normalizar_tipo_vehiculo(tipo_vehiculo_enviado, default='moto')
         placa_vehiculo = str(request.form.get('placa_vehiculo') or '').strip().upper()[:20]
+        modelo_carro_in = str(request.form.get('modelo_carro') or request.form.get('modelo_vehiculo') or '').strip()[:80]
+        color_carro_in = str(request.form.get('color_carro') or request.form.get('color_vehiculo') or '').strip()[:40]
+        obs_carro_in = str(request.form.get('estado_carro_observaciones') or '').strip()
+
+        es_segundo_vehiculo = conductor_existente is not None and (
+            (tipo_vehiculo == 'carro' and conductor_existente.moto_aprobada)
+            or (tipo_vehiculo == 'moto' and conductor_existente.carro_aprobado)
+        )
+        archivos_obligatorios = (
+            ['licencia', 'seguro', 'carnet_circulacion']
+            if es_segundo_vehiculo
+            else ['cert_medico', 'licencia', 'cedula_img', 'seguro', 'carnet_circulacion']
+        )
+        for doc in archivos_obligatorios:
+            if doc not in request.files or request.files[doc].filename == '':
+                return jsonify({"status": "error", "mensaje": f"Falta el documento obligatorio del vehículo: {doc}"}), 400
 
         tipo_casco = str(request.form.get('tipo_casco') or '').strip()
         cascos_buen_estado_raw = str(request.form.get('cascos_buen_estado') or '').strip().lower()
@@ -3457,16 +3650,17 @@ def registrar_conductor_s3():
                 tipo_casco = 'Integral'
 
         keys = {}
-        for doc in archivos_requeridos:
-            file_obj = request.files[doc]
-            s3_key = upload_document_to_s3(file_obj, file_obj.filename)
-            if not s3_key:
-                return jsonify({"status": "error", "mensaje": f"Error subiendo {doc} a la nube AWS S3"}), 500
-            keys[doc] = s3_key
+        for doc in ['cert_medico', 'licencia', 'cedula_img', 'seguro', 'carnet_circulacion']:
+            if doc in request.files and request.files[doc].filename != '':
+                file_obj = request.files[doc]
+                s3_key = upload_document_to_s3(file_obj, file_obj.filename)
+                if not s3_key:
+                    return jsonify({"status": "error", "mensaje": f"Error subiendo {doc} a la nube AWS S3"}), 500
+                keys[doc] = s3_key
 
         video_obj = request.files.get('video_vehiculo') or request.files.get('videoVehiculo')
         if not video_obj or video_obj.filename == '':
-            return jsonify({"status": "error", "mensaje": "Falta el video de inspección del vehículo"}), 400
+            return jsonify({"status": "error", "mensaje": "Falta el video de inspección del estado del vehículo"}), 400
 
         video_s3_key = upload_document_to_s3(video_obj, video_obj.filename)
         if not video_s3_key:
@@ -3487,24 +3681,55 @@ def registrar_conductor_s3():
         anio_vehiculo_raw = request.form.get('anio_vehiculo') or request.form.get('anioVehiculo')
         anio_vehiculo = int(anio_vehiculo_raw) if (anio_vehiculo_raw and str(anio_vehiculo_raw).isdigit()) else None
 
-        conductor_existente = Conductor.query.filter_by(user_id=user_id).first()
-
         if conductor_existente:
             conductor_existente.nombres = request.form.get('nombres') or conductor_existente.nombres
             conductor_existente.apellidos = request.form.get('apellidos') or conductor_existente.apellidos
             conductor_existente.cedula_texto = request.form.get('cedula_texto') or conductor_existente.cedula_texto
             conductor_existente.telefono = request.form.get('telefono') or conductor_existente.telefono
             conductor_existente.direccion = request.form.get('direccion') or conductor_existente.direccion
-            conductor_existente.anio_vehiculo = anio_vehiculo or conductor_existente.anio_vehiculo
-            conductor_existente.cert_medico_key = keys['cert_medico']
-            conductor_existente.licencia_key = keys['licencia']
-            conductor_existente.cedula_img_key = keys['cedula_img']
-            conductor_existente.seguro_key = keys['seguro']
-            conductor_existente.carnet_circulacion_key = keys['carnet_circulacion']
-            conductor_existente.video_vehiculo_key = video_s3_key
-            conductor_existente.tipo_vehiculo = tipo_vehiculo
+            if keys.get('cert_medico'):
+                conductor_existente.cert_medico_key = keys['cert_medico']
+            if keys.get('cedula_img'):
+                conductor_existente.cedula_img_key = keys['cedula_img']
 
-            if tipo_vehiculo == 'moto':
+            if tipo_vehiculo == 'carro':
+                if keys.get('licencia'):
+                    conductor_existente.licencia_carro_key = keys['licencia']
+                if keys.get('seguro'):
+                    conductor_existente.seguro_carro_key = keys['seguro']
+                if keys.get('carnet_circulacion'):
+                    conductor_existente.carnet_circulacion_carro_key = keys['carnet_circulacion']
+                conductor_existente.video_carro_key = video_s3_key
+                conductor_existente.anio_carro = anio_vehiculo or conductor_existente.anio_carro
+                if modelo_carro_in:
+                    conductor_existente.modelo_carro = modelo_carro_in
+                if color_carro_in:
+                    conductor_existente.color_carro = color_carro_in
+                if obs_carro_in:
+                    conductor_existente.estado_carro_observaciones = obs_carro_in
+                if placa_vehiculo:
+                    conductor_existente.placa_carro = placa_vehiculo
+                conductor_existente.carro_aprobado = False
+                conductor_existente.carro_pendiente = True
+                if not conductor_existente.moto_aprobada:
+                    conductor_existente.tipo_vehiculo = 'carro'
+                    conductor_existente.anio_vehiculo = anio_vehiculo or conductor_existente.anio_vehiculo
+                    if keys.get('licencia'):
+                        conductor_existente.licencia_key = keys['licencia']
+                    if keys.get('seguro'):
+                        conductor_existente.seguro_key = keys['seguro']
+                    if keys.get('carnet_circulacion'):
+                        conductor_existente.carnet_circulacion_key = keys['carnet_circulacion']
+                    conductor_existente.video_vehiculo_key = video_s3_key
+            else:
+                conductor_existente.anio_vehiculo = anio_vehiculo or conductor_existente.anio_vehiculo
+                if keys.get('licencia'):
+                    conductor_existente.licencia_key = keys['licencia']
+                if keys.get('seguro'):
+                    conductor_existente.seguro_key = keys['seguro']
+                if keys.get('carnet_circulacion'):
+                    conductor_existente.carnet_circulacion_key = keys['carnet_circulacion']
+                conductor_existente.video_vehiculo_key = video_s3_key
                 if placa_vehiculo:
                     conductor_existente.placa_moto = placa_vehiculo
                 if casco_conductor_s3_key:
@@ -3514,11 +3739,8 @@ def registrar_conductor_s3():
                 if tipo_casco:
                     conductor_existente.tipo_casco = tipo_casco
                 conductor_existente.cascos_buen_estado = cascos_buen_estado
+                conductor_existente.moto_aprobada = False
                 conductor_existente.moto_pendiente = True
-            else:
-                if placa_vehiculo:
-                    conductor_existente.placa_carro = placa_vehiculo
-                conductor_existente.carro_pendiente = True
 
             if acepto_tc_cond is True:
                 conductor_existente.acepto_terminos_conductor = True
@@ -3542,6 +3764,14 @@ def registrar_conductor_s3():
                 seguro_key=keys['seguro'],
                 carnet_circulacion_key=keys['carnet_circulacion'],
                 video_vehiculo_key=video_s3_key,
+                licencia_carro_key=keys['licencia'] if tipo_vehiculo == 'carro' else None,
+                seguro_carro_key=keys['seguro'] if tipo_vehiculo == 'carro' else None,
+                carnet_circulacion_carro_key=keys['carnet_circulacion'] if tipo_vehiculo == 'carro' else None,
+                video_carro_key=video_s3_key if tipo_vehiculo == 'carro' else None,
+                anio_carro=anio_vehiculo if tipo_vehiculo == 'carro' else None,
+                modelo_carro=modelo_carro_in if tipo_vehiculo == 'carro' else None,
+                color_carro=color_carro_in if tipo_vehiculo == 'carro' else None,
+                estado_carro_observaciones=obs_carro_in if tipo_vehiculo == 'carro' else None,
                 tipo_vehiculo=tipo_vehiculo,
                 vehiculo_activo=tipo_vehiculo,
                 placa_moto=placa_vehiculo if tipo_vehiculo == 'moto' else None,
@@ -3759,17 +3989,31 @@ def cambiar_vehiculo_activo():
         veh_estado = _estado_vehiculos_conductor(conductor, usuario)
 
         if nuevo_vehiculo == 'carro' and not veh_estado["carro_aprobado"]:
+            en_rev = bool(veh_estado.get("carro_pendiente"))
             return jsonify({
                 "status": "error",
                 "exito": False,
-                "mensaje": "No puedes cambiar a Carro hasta que el administrador apruebe tu registro de Carro."
+                "codigo": "CARRO_EN_REVISION" if en_rev else "CARRO_NO_REGISTRADO",
+                "carro_pendiente": en_rev,
+                "mensaje": (
+                    "Los documentos y estado de tu Carro están en revisión por Administración. Te avisaremos al aprobarse."
+                    if en_rev
+                    else "Para cambiar a Carro debes registrar los papeles y video del estado de tu vehículo y esperar aprobación en el panel."
+                )
             }), 403
 
         if nuevo_vehiculo == 'moto' and not veh_estado["moto_aprobada"]:
+            en_rev = bool(veh_estado.get("moto_pendiente"))
             return jsonify({
                 "status": "error",
                 "exito": False,
-                "mensaje": "No puedes cambiar a Moto hasta que el administrador apruebe tu registro de Moto y cascos."
+                "codigo": "MOTO_EN_REVISION" if en_rev else "MOTO_NO_REGISTRADA",
+                "moto_pendiente": en_rev,
+                "mensaje": (
+                    "Los documentos de tu Moto están en revisión por Administración."
+                    if en_rev
+                    else "No puedes cambiar a Moto hasta registrar y aprobar tu Moto y cascos."
+                )
             }), 403
 
         conductor.vehiculo_activo = nuevo_vehiculo
@@ -3797,31 +4041,69 @@ def cambiar_vehiculo_activo():
 @app.route('/api/admin/conductores', methods=['GET'])
 def obtener_todos_conductores():
     try:
-        estado = request.args.get('estado')
+        estado = (request.args.get('estado') or '').strip().lower()
+        q_txt = (request.args.get('q') or '').strip().lower()
+        paginated = str(request.args.get('paginated', '')).strip().lower() in ('1', 'true', 'yes')
+        page = max(1, int(request.args.get('page', 1) or 1))
+        per_page = min(100, max(5, int(request.args.get('per_page', 18) or 18)))
+
+        q = Conductor.query
         if estado == 'pending':
-            conductores = Conductor.query.filter(
+            q = q.filter(
                 or_(
                     Conductor.estado == 'pending',
                     Conductor.moto_pendiente.is_(True),
                     Conductor.carro_pendiente.is_(True)
                 )
-            ).all()
-        elif estado:
-            conductores = Conductor.query.filter_by(estado=estado).all()
-        else:
-            conductores = Conductor.query.all()
+            )
+        elif estado in ('approved', 'suspended'):
+            q = q.filter_by(estado=estado)
 
-        resultado = []
+        conductores = q.order_by(Conductor.id.desc()).all()
+
+        filtrados = []
         for c in conductores:
             u = _get_by_id(Usuario, c.user_id)
-            veh_estado = _estado_vehiculos_conductor(c, u)
+            en_linea_u = bool(getattr(u, 'en_linea', True)) if u else False
             carrera_act = _obtener_carrera_activa_conductor(c.user_id) if u else None
+
+            if estado == 'en_linea' and not (c.estado == 'approved' and en_linea_u and not (u and getattr(u, 'cuenta_suspendida', False))):
+                continue
+            if estado == 'en_carrera' and not carrera_act:
+                continue
+
+            if q_txt:
+                blob = " ".join([
+                    str(c.id), str(c.user_id), c.nombres or "", c.apellidos or "",
+                    c.cedula_texto or "", c.telefono or "", c.direccion or "",
+                    (u.email or "") if u else "", c.placa_moto or "", c.placa_carro or "",
+                    getattr(c, 'modelo_carro', None) or "", getattr(c, 'color_carro', None) or ""
+                ]).lower()
+                if q_txt not in blob:
+                    continue
+
+            filtrados.append((c, u, carrera_act))
+
+        total_items = len(filtrados)
+        total_pages = max(1, math.ceil(total_items / per_page))
+        page = min(page, total_pages)
+        slice_items = filtrados[(page - 1) * per_page : page * per_page] if paginated else filtrados
+
+        resultado = []
+        for c, u, carrera_act in slice_items:
+            veh_estado = _estado_vehiculos_conductor(c, u)
             califs_c = [
                 int(p.calificacion_conductor)
                 for p in Pedido.query.filter_by(repartidor_id=c.user_id, estado='entregado').all()
                 if p.calificacion_conductor is not None
             ] if u else []
             prom_estrellas = round(sum(califs_c) / len(califs_c), 2) if califs_c else 5.0
+            docs_carro = {
+                "licencia_carro": get_presigned_url(getattr(c, 'licencia_carro_key', None)) if getattr(c, 'licencia_carro_key', None) else None,
+                "seguro_carro": get_presigned_url(getattr(c, 'seguro_carro_key', None)) if getattr(c, 'seguro_carro_key', None) else None,
+                "carnet_circulacion_carro": get_presigned_url(getattr(c, 'carnet_circulacion_carro_key', None)) if getattr(c, 'carnet_circulacion_carro_key', None) else None,
+                "video_carro": get_presigned_url(getattr(c, 'video_carro_key', None)) if getattr(c, 'video_carro_key', None) else None,
+            }
             resultado.append({
                 "conductor_id": c.id,
                 "user_id": c.user_id,
@@ -3832,8 +4114,14 @@ def obtener_todos_conductores():
                 "telefono": c.telefono,
                 "direccion": c.direccion,
                 "anio_vehiculo": c.anio_vehiculo,
+                "anio_carro": getattr(c, 'anio_carro', None),
+                "modelo_carro": (getattr(c, 'modelo_carro', None) or "").strip(),
+                "color_carro": (getattr(c, 'color_carro', None) or "").strip(),
+                "estado_carro_observaciones": (getattr(c, 'estado_carro_observaciones', None) or "").strip(),
                 "estado": c.estado,
                 "en_linea": bool(getattr(u, 'en_linea', True)) if u else False,
+                "latitud": u.latitud if (u and _coord_valida(u.latitud, u.longitud)) else None,
+                "longitud": u.longitud if (u and _coord_valida(u.latitud, u.longitud)) else None,
                 "ultima_conexion_ve": utc_a_venezuela_str(u.ultima_conexion) if (u and u.ultima_conexion) else "",
                 "carrera_activa_id": carrera_act.id if carrera_act else None,
                 "promedio_estrellas": prom_estrellas,
@@ -3868,8 +4156,21 @@ def obtener_todos_conductores():
                     "video_vehiculo": get_presigned_url(c.video_vehiculo_key) if c.video_vehiculo_key else None,
                     "casco_conductor": get_presigned_url(c.casco_conductor_key) if c.casco_conductor_key else None,
                     "casco_pasajero": get_presigned_url(c.casco_pasajero_key) if c.casco_pasajero_key else None,
-                }
+                },
+                "documentos_carro": docs_carro,
             })
+
+        if paginated:
+            return jsonify({
+                "status": "success",
+                "items": resultado,
+                "total": total_items,
+                "page": page,
+                "per_page": per_page,
+                "total_pages": total_pages,
+                "has_next": page < total_pages,
+                "has_prev": page > 1,
+            }), 200
         return jsonify(resultado), 200
     except Exception as e:
         return jsonify({"status": "error", "mensaje": str(e)}), 500
@@ -4447,7 +4748,8 @@ def login():
                 "es_verificado": usuario.verificado,
                 "acepto_terminos_cliente": bool(getattr(usuario, 'acepto_terminos_cliente', False)),
                 "terminos_cliente_version": getattr(usuario, 'terminos_cliente_version', None) or "",
-                "terminos_version_vigente": TERMINOS_VERSION_ACTUAL
+                "terminos_version_vigente": TERMINOS_VERSION_ACTUAL,
+                **_estado_requisitos_cliente(usuario, incluir_urls=False),
             }
             return jsonify({
                 "status": "success",
@@ -4517,6 +4819,10 @@ def _eliminar_cuenta_usuario(user_id):
                 conductor.video_vehiculo_key,
                 conductor.casco_conductor_key,
                 conductor.casco_pasajero_key,
+                getattr(conductor, 'licencia_carro_key', None),
+                getattr(conductor, 'seguro_carro_key', None),
+                getattr(conductor, 'carnet_circulacion_carro_key', None),
+                getattr(conductor, 'video_carro_key', None),
             ]
             for key in s3_keys:
                 delete_document_from_s3(key)
@@ -4563,6 +4869,8 @@ def _eliminar_cuenta_usuario(user_id):
             ).delete(synchronize_session=False)
 
         CodigoOTP.query.filter_by(email=email_usuario).delete(synchronize_session=False)
+        delete_document_from_s3(getattr(usuario, 'cedula_foto_cliente_key', None))
+        delete_document_from_s3(getattr(usuario, 'selfie_cedula_cliente_key', None))
 
         db.session.flush()
         db.session.delete(usuario)
@@ -4640,7 +4948,8 @@ def gestionar_perfil(user_id):
                 "acepto_terminos_conductor": bool(getattr(conductor, 'acepto_terminos_conductor', False)) if conductor else False,
                 "terminos_conductor_version": (getattr(conductor, 'terminos_conductor_version', None) or "") if conductor else "",
                 "terminos_conductor_aceptados_at": utc_a_venezuela_str(conductor.terminos_conductor_aceptados_at) if (conductor and getattr(conductor, 'terminos_conductor_aceptados_at', None)) else "",
-                "terminos_version_vigente": TERMINOS_VERSION_ACTUAL
+                "terminos_version_vigente": TERMINOS_VERSION_ACTUAL,
+                **_estado_requisitos_cliente(usuario, incluir_urls=False),
             }), 200
 
         if request.method == 'PUT':
@@ -5005,13 +5314,39 @@ def solicitar_viaje_o_envio():
                 lat_origen, lon_origen, lat_destino, lon_destino
             ) or 1.0
 
-        if tipo_vehiculo == 'carro' and distancia_km_num <= KM_MINIMO_CARRO:
+        validar_kyc_app = bool(_parsear_bool_estricto(datos.get('app_kyc_v2'))) or JAYDI_REQUIRE_CLIENT_KYC
+        req_cli_st = _estado_requisitos_cliente(usuario, incluir_urls=False)
+        if validar_kyc_app and not req_cli_st["kyc_cliente_completo"]:
             return jsonify({
                 "status": "error",
-                "mensaje": f"El servicio en Carro solo está disponible para recorridos mayores a {KM_MINIMO_CARRO:.0f} km."
-            }), 400
+                "codigo": "REQUISITOS_CLIENTE_INCOMPLETOS",
+                "mensaje": "Para pedir una carrera debes completar tus requisitos de seguridad (dirección de casa, foto de cédula y selfie con cédula)."
+            }), 403
 
-        tarifa_tabulador_srv = _calcular_tarifa_tabulador_usd(tipo_vehiculo, distancia_km_num)
+        raw_pax = datos.get('cantidad_pasajeros')
+        try:
+            cantidad_pasajeros = int(raw_pax) if raw_pax is not None and str(raw_pax).strip() != '' else 1
+        except (ValueError, TypeError):
+            cantidad_pasajeros = 1
+        if cantidad_pasajeros < 1:
+            cantidad_pasajeros = 1
+        if tipo_vehiculo == 'carro' and cantidad_pasajeros > MAX_PASAJEROS_CARRO:
+            return jsonify({
+                "status": "error",
+                "codigo": "EXCESO_PASAJEROS",
+                "mensaje": f"El límite máximo en Carro es de {MAX_PASAJEROS_CARRO} pasajeros aparte del conductor. Para 5 o más personas deben solicitar otro vehículo."
+            }), 400
+        if tipo_vehiculo == 'moto':
+            cantidad_pasajeros = 1
+
+        equipaje_pesado = bool(_parsear_bool_estricto(datos.get('equipaje_pesado')))
+        tipo_equipaje = str(datos.get('tipo_equipaje') or ('pesado' if equipaje_pesado else 'ligero')).strip().lower()
+        if tipo_equipaje == 'pesado':
+            equipaje_pesado = True
+
+        tarifa_base_km_usd = _calcular_tarifa_tabulador_usd(tipo_vehiculo, distancia_km_num)
+        recargo_equipaje_usd = _calcular_recargo_equipaje_carro(tipo_vehiculo, cantidad_pasajeros, equipaje_pesado)
+        tarifa_tabulador_srv = round(tarifa_base_km_usd + recargo_equipaje_usd, 2)
         tarifa_tabulador_req = float(datos.get('tarifa_tabulador_usd', 0.0) or 0.0)
         tarifa_tabulador_usd = round(max(tarifa_tabulador_srv, tarifa_tabulador_req), 2)
         piso_neg_usd, _ = _limites_negociacion_usd(tarifa_tabulador_usd)
@@ -5125,9 +5460,17 @@ def solicitar_viaje_o_envio():
             "telefono_pagador": tel_pagador_inicial,
             "tasa_bcv": tasa_bcv_req,
             "monto_ves": monto_ves_req,
+            "tarifa_base_km_usd": tarifa_base_km_usd,
+            "recargo_equipaje_usd": recargo_equipaje_usd,
             "tarifa_tabulador_usd": tarifa_tabulador_usd,
             "es_oferta_cliente": es_oferta_cliente,
             "oferta_cliente_usd": total_usd if es_oferta_cliente else None,
+            "cantidad_pasajeros": cantidad_pasajeros,
+            "equipaje_pesado": equipaje_pesado,
+            "tipo_equipaje": tipo_equipaje,
+            "es_nocturno": _estado_horario_nocturno()["es_horario_nocturno"],
+            "latitud_cliente_actual": lat_origen,
+            "longitud_cliente_actual": lon_origen,
             "distancia_km": f"{distancia_km_num:.2f}",
             "duracion_min": int(datos.get('duracion_min', 5)),
             "pasajero": datos.get('pasajero', 'Para mí'),
@@ -5157,11 +5500,18 @@ def solicitar_viaje_o_envio():
         db.session.add(nuevo_viaje)
         db.session.commit()
 
-        if estado_inicial == 'pendiente':
+        if estado_inicial in ('pendiente', 'agendado'):
+            es_ag_ini = (estado_inicial == 'agendado')
             socketio.emit('nuevo_viaje_disponible', {
                 'id': nuevo_viaje.id,
                 'tipo_servicio': tipo_servicio,
                 'tipo_vehiculo': tipo_vehiculo,
+                'es_agendado': es_ag_ini,
+                'fecha_programada': fecha_programada or '',
+                'hora_programada': hora_programada or '',
+                'cantidad_pasajeros': cantidad_pasajeros,
+                'equipaje_pesado': equipaje_pesado,
+                'recargo_equipaje_usd': recargo_equipaje_usd,
                 'es_envio': es_envio_req,
                 'objeto_descripcion': objeto_descripcion,
                 'foto_paquete_url': foto_paquete_url,
@@ -5183,6 +5533,9 @@ def solicitar_viaje_o_envio():
                 origen=origen_texto,
                 destino=destino_texto,
                 total_usd=total_usd,
+                es_agendado=es_ag_ini,
+                fecha_programada=str(fecha_programada or ''),
+                hora_programada=str(hora_programada or ''),
             )
 
         print(f"🚗 NUEVO {tipo_servicio.upper()} ({etiqueta_veh}) -> ID #{nuevo_viaje.id} | {distancia_km_num:.2f} km | {estado_inicial}", flush=True)
@@ -5275,6 +5628,10 @@ def obtener_mis_viajes_cliente(usuario_id):
                 "duracion_min": meta.get("duracion_min", 5),
                 "total": float(v.total),
                 "tarifa_tabulador_usd": round(float(meta.get("tarifa_tabulador_usd") or v.total or 0.0), 2),
+                "recargo_equipaje_usd": round(float(meta.get("recargo_equipaje_usd") or 0.0), 2),
+                "cantidad_pasajeros": int(meta.get("cantidad_pasajeros") or 1),
+                "equipaje_pesado": bool(meta.get("equipaje_pesado", False)),
+                "es_horario_nocturno": _estado_horario_nocturno()["es_horario_nocturno"],
                 "es_oferta_cliente": bool(meta.get("es_oferta_cliente", False)),
                 "ofertas_pendientes": _obtener_ofertas_pendientes_pedido(v.id) if v.estado == 'pendiente' else [],
                 "monto_ves": float(meta.get("monto_ves", 0.0)),
@@ -5798,6 +6155,12 @@ def obtener_pedido(pedido_id):
                 "estado": pedido.estado,
                 "total": pedido.total,
                 "tarifa_tabulador_usd": round(float(meta.get("tarifa_tabulador_usd") or pedido.total or 0.0), 2),
+                "recargo_equipaje_usd": round(float(meta.get("recargo_equipaje_usd") or 0.0), 2),
+                "cantidad_pasajeros": int(meta.get("cantidad_pasajeros") or 1),
+                "equipaje_pesado": bool(meta.get("equipaje_pesado", False)),
+                "es_horario_nocturno": _estado_horario_nocturno()["es_horario_nocturno"],
+                "latitud_cliente_actual": meta.get("latitud_cliente_actual"),
+                "longitud_cliente_actual": meta.get("longitud_cliente_actual"),
                 "es_oferta_cliente": bool(meta.get("es_oferta_cliente", False)),
                 "ofertas_pendientes": _obtener_ofertas_pendientes_pedido(pedido.id) if pedido.estado == 'pendiente' else [],
                 "propina_usd": round(float(pedido.propina_usd or 0.0), 2),
@@ -5930,8 +6293,10 @@ def pedidos_disponibles():
             if filtro_vehiculo == 'carro':
                 if vehiculo_pedido != 'carro':
                     continue
-                if dist_km is not None and dist_km <= KM_MINIMO_CARRO:
-                    continue
+                if rep_check:
+                    c_chk = Conductor.query.filter_by(user_id=rep_check.id).first()
+                    if not _estado_vehiculos_conductor(c_chk, rep_check)["carro_aprobado"]:
+                        continue
             elif filtro_vehiculo == 'moto':
                 if vehiculo_pedido != 'moto':
                     continue
@@ -6024,6 +6389,12 @@ def pedidos_disponibles():
                 "radio_normal_km": radio_normal_km,
                 "total": p.total,
                 "tarifa_tabulador_usd": tarifa_tab_p,
+                "tarifa_base_km_usd": round(float(meta.get("tarifa_base_km_usd") or tarifa_tab_p), 2),
+                "recargo_equipaje_usd": round(float(meta.get("recargo_equipaje_usd") or 0.0), 2),
+                "cantidad_pasajeros": int(meta.get("cantidad_pasajeros") or 1),
+                "equipaje_pesado": bool(meta.get("equipaje_pesado", False)),
+                "tipo_equipaje": str(meta.get("tipo_equipaje") or ("pesado" if meta.get("equipaje_pesado") else "ligero")),
+                "es_horario_nocturno": _estado_horario_nocturno()["es_horario_nocturno"],
                 "es_oferta_cliente": bool(meta.get("es_oferta_cliente", False)),
                 "mi_oferta_pendiente": mi_oferta_pend,
                 "estado": p.estado,
@@ -6115,11 +6486,7 @@ def aceptar_pedido(pedido_id=None):
                             "status": "error",
                             "mensaje": "Esta carrera es para Carro. Debes tener Carro aprobado y activo en tu perfil."
                         }), 403
-                    if dist_km is not None and dist_km <= KM_MINIMO_CARRO:
-                        return jsonify({
-                            "status": "error",
-                            "mensaje": f"Las carreras en Carro deben ser mayores a {KM_MINIMO_CARRO:.0f} km."
-                        }), 400
+                    # Carro habilitado desde cualquier distancia ($3.50 mín. 0-3 km; $1.20/km > 3 km)
                 else:
                     if not veh_estado["moto_aprobada"] or veh_estado["vehiculo_activo"] != 'moto':
                         return jsonify({
@@ -6345,6 +6712,12 @@ def estado_pedido(id_pedido):
                 "repartidor_sexo": (repartidor.sexo or "Prefiero no decir") if repartidor else "Prefiero no decir",
                 "total": float(pedido.total or 0.0),
                 "tarifa_tabulador_usd": round(float(meta.get("tarifa_tabulador_usd") or pedido.total or 0.0), 2),
+                "recargo_equipaje_usd": round(float(meta.get("recargo_equipaje_usd") or 0.0), 2),
+                "cantidad_pasajeros": int(meta.get("cantidad_pasajeros") or 1),
+                "equipaje_pesado": bool(meta.get("equipaje_pesado", False)),
+                "es_horario_nocturno": _estado_horario_nocturno()["es_horario_nocturno"],
+                "latitud_cliente_actual": meta.get("latitud_cliente_actual"),
+                "longitud_cliente_actual": meta.get("longitud_cliente_actual"),
                 "es_oferta_cliente": bool(meta.get("es_oferta_cliente", False)),
                 "ofertas_pendientes": _obtener_ofertas_pendientes_pedido(pedido.id) if pedido.estado == 'pendiente' else [],
                 "propina_usd": round(float(pedido.propina_usd or 0.0), 2),
@@ -6367,31 +6740,251 @@ def actualizar_ubicacion_post():
         if not datos:
             return jsonify({"mensaje": "Sin datos"}), 400
 
-        pedido = _get_by_id(Pedido, datos.get('id_pedido'))
+        lat = datos.get('latitud')
+        lng = datos.get('longitud')
+        rol = str(datos.get('rol') or 'conductor').strip().lower()
+        ahora_utc = datetime.utcnow()
+        nocturno = _estado_horario_nocturno()
+
+        pedido = _get_by_id(Pedido, datos.get('id_pedido') or datos.get('pedido_id'))
         if pedido:
-            pedido.latitud_actual = datos.get('latitud')
-            pedido.longitud_actual = datos.get('longitud')
+            meta = dict(pedido.datos_pago) if isinstance(pedido.datos_pago, dict) else {}
+            if rol == 'cliente':
+                cli_u = _get_by_id(Usuario, pedido.id_usuario)
+                if cli_u and _coord_valida(lat, lng):
+                    cli_u.latitud = float(lat)
+                    cli_u.longitud = float(lng)
+                    cli_u.ultima_conexion = ahora_utc
+                if _coord_valida(lat, lng):
+                    meta['latitud_cliente_actual'] = float(lat)
+                    meta['longitud_cliente_actual'] = float(lng)
+                    meta['ultima_ubicacion_cliente_ve'] = utc_a_venezuela_str(ahora_utc)
+                    pedido.datos_pago = dict(meta)
+                db.session.commit()
+
+                payload_cli = {
+                    'id_pedido': pedido.id,
+                    'pedido_id': pedido.id,
+                    'cliente_id': pedido.id_usuario,
+                    'latitud': float(lat) if _coord_valida(lat, lng) else None,
+                    'longitud': float(lng) if _coord_valida(lat, lng) else None,
+                    'rol': 'cliente',
+                    'es_horario_nocturno': nocturno['es_horario_nocturno'],
+                }
+                socketio.emit('ubicacion_cliente_tiempo_real', payload_cli, room=f"pedido_{pedido.id}")
+                socketio.emit('admin_gps_actualizado', payload_cli)
+                return jsonify({"status": "ok", "es_horario_nocturno": nocturno['es_horario_nocturno'], "mensaje": "Ubicación del cliente actualizada"}), 200
+
+            if _coord_valida(lat, lng):
+                pedido.latitud_actual = float(lat)
+                pedido.longitud_actual = float(lng)
             usuario = _get_by_id(Usuario, pedido.repartidor_id) if pedido.repartidor_id else None
-            if usuario:
-                usuario.latitud = datos.get('latitud')
-                usuario.longitud = datos.get('longitud')
+            if usuario and _coord_valida(lat, lng):
+                usuario.latitud = float(lat)
+                usuario.longitud = float(lng)
+                usuario.ultima_conexion = ahora_utc
+            meta['ultima_ubicacion_conductor_ve'] = utc_a_venezuela_str(ahora_utc)
+            if nocturno['es_horario_nocturno']:
+                meta['monitoreo_nocturno_activo'] = True
+            pedido.datos_pago = dict(meta)
             db.session.commit()
 
             payload_ubi = {
                 'id_pedido': pedido.id,
                 'pedido_id': pedido.id,
+                'repartidor_id': pedido.repartidor_id,
                 'latitud': pedido.latitud_actual,
                 'longitud': pedido.longitud_actual,
-                'estado': pedido.estado
+                'estado': pedido.estado,
+                'rol': 'conductor',
+                'es_horario_nocturno': nocturno['es_horario_nocturno'],
             }
             socketio.emit('ubicacion_tiempo_real', payload_ubi, room=f"pedido_{pedido.id}")
             socketio.emit('ubicacion_tiempo_real', payload_ubi)
-            return jsonify({"status": "ok", "mensaje": "Ubicación actualizada"}), 200
+            socketio.emit('admin_gps_actualizado', payload_ubi)
+            return jsonify({"status": "ok", "es_horario_nocturno": nocturno['es_horario_nocturno'], "mensaje": "Ubicación actualizada"}), 200
         return jsonify({"mensaje": "Pedido no encontrado"}), 404
     except Exception as e:
         db.session.rollback()
         print("ERROR EN ACTUALIZAR UBICACION:\n", traceback.format_exc(), flush=True)
         return jsonify({"mensaje": str(e)}), 500
+
+
+@app.route('/api/seguridad/horario_nocturno', methods=['GET'])
+def api_estado_horario_nocturno():
+    """Informa a la app (cliente y conductor) si aplica monitoreo nocturno (6 PM - 6 AM VE)."""
+    return jsonify({"status": "success", **_estado_horario_nocturno()}), 200
+
+
+@app.route('/api/conductor/gps_vivo', methods=['POST'])
+def actualizar_gps_vivo_conductor():
+    """Heartbeat GPS continuo del conductor en línea (especialmente en horario nocturno) para el mapa del panel admin."""
+    try:
+        datos = request.get_json(silent=True) or {}
+        uid = datos.get('user_id') or datos.get('conductor_id') or datos.get('repartidor_id')
+        lat = datos.get('latitud')
+        lng = datos.get('longitud')
+        if not uid or not _coord_valida(lat, lng):
+            return jsonify({"status": "error", "mensaje": "user_id y coordenadas válidas requeridas"}), 400
+        u = _get_by_id(Usuario, uid)
+        if not u:
+            return jsonify({"status": "error", "mensaje": "Conductor no encontrado"}), 404
+
+        ahora_utc = datetime.utcnow()
+        u.latitud = float(lat)
+        u.longitud = float(lng)
+        u.ultima_conexion = ahora_utc
+
+        carrera = _obtener_carrera_activa_conductor(u.id)
+        if carrera:
+            carrera.latitud_actual = float(lat)
+            carrera.longitud_actual = float(lng)
+            meta = dict(carrera.datos_pago) if isinstance(carrera.datos_pago, dict) else {}
+            meta['ultima_ubicacion_conductor_ve'] = utc_a_venezuela_str(ahora_utc)
+            carrera.datos_pago = dict(meta)
+
+        db.session.commit()
+        nocturno = _estado_horario_nocturno()
+        socketio.emit('admin_gps_actualizado', {
+            'repartidor_id': u.id,
+            'pedido_id': carrera.id if carrera else None,
+            'latitud': u.latitud,
+            'longitud': u.longitud,
+            'rol': 'conductor',
+            'es_horario_nocturno': nocturno['es_horario_nocturno'],
+        })
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "es_horario_nocturno": nocturno['es_horario_nocturno'],
+            "mensaje_nocturno": nocturno['mensaje_conductor'],
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/cliente/requisitos', methods=['POST'])
+def guardar_requisitos_cliente_s3():
+    """
+    Requisitos obligatorios de seguridad del cliente (dirección de casa + foto cédula + selfie con cédula en S3).
+    NO requiere aprobación manual de admin: al completarlos queda habilitado de inmediato para pedir carreras.
+    """
+    try:
+        raw_uid = request.form.get('user_id') or request.form.get('usuario_id')
+        if not raw_uid:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Falta user_id"}), 400
+        usuario = _get_by_id(Usuario, raw_uid)
+        if not usuario:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Usuario no encontrado"}), 404
+
+        direccion_casa = str(request.form.get('direccion_casa') or '').strip()
+        cedula_texto = str(request.form.get('cedula_texto') or request.form.get('cedula') or '').strip()[:30]
+        raw_lat = request.form.get('lat_casa')
+        raw_lng = request.form.get('lng_casa')
+
+        if len(direccion_casa) < 5:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Debes indicar la dirección exacta de tu casa."}), 400
+
+        foto_ced = request.files.get('foto_cedula') or request.files.get('cedula_img')
+        selfie_ced = request.files.get('selfie_cedula') or request.files.get('selfie')
+
+        ced_key = (getattr(usuario, 'cedula_foto_cliente_key', None) or '').strip()
+        selfie_key = (getattr(usuario, 'selfie_cedula_cliente_key', None) or '').strip()
+
+        if foto_ced and foto_ced.filename != '':
+            nueva_ced_key = upload_document_to_s3(foto_ced, foto_ced.filename)
+            if not nueva_ced_key:
+                return jsonify({"status": "error", "exito": False, "mensaje": "Error subiendo la foto de tu cédula a AWS S3."}), 500
+            if ced_key and ced_key != nueva_ced_key:
+                delete_document_from_s3(ced_key)
+            ced_key = nueva_ced_key
+
+        if selfie_ced and selfie_ced.filename != '':
+            nueva_selfie_key = upload_document_to_s3(selfie_ced, selfie_ced.filename)
+            if not nueva_selfie_key:
+                return jsonify({"status": "error", "exito": False, "mensaje": "Error subiendo tu selfie con cédula a AWS S3."}), 500
+            if selfie_key and selfie_key != nueva_selfie_key:
+                delete_document_from_s3(selfie_key)
+            selfie_key = nueva_selfie_key
+
+        if not ced_key:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Debes subir la foto de tu cédula de identidad."}), 400
+        if not selfie_key:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Debes subir una selfie sosteniendo tu cédula en la mano."}), 400
+
+        usuario.direccion_casa_cliente = direccion_casa
+        if cedula_texto:
+            usuario.cedula_cliente = cedula_texto
+        if _coord_valida(raw_lat, raw_lng):
+            usuario.lat_casa_cliente = float(raw_lat)
+            usuario.lng_casa_cliente = float(raw_lng)
+        usuario.cedula_foto_cliente_key = ced_key
+        usuario.selfie_cedula_cliente_key = selfie_key
+        usuario.kyc_cliente_completo = True
+        usuario.kyc_cliente_completado_at = datetime.utcnow()
+        db.session.commit()
+
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "mensaje": "¡Requisitos de seguridad completados! Ya puedes solicitar viajes y envíos inmediatamente.",
+            **_estado_requisitos_cliente(usuario, incluir_urls=False),
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        print("ERROR EN /api/cliente/requisitos:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
+
+
+@app.route('/api/cliente/requisitos/<int:user_id>', methods=['GET'])
+def obtener_requisitos_cliente(user_id):
+    usuario = _get_by_id(Usuario, user_id)
+    if not usuario:
+        return jsonify({"status": "error", "exito": False, "mensaje": "Usuario no encontrado"}), 404
+    return jsonify({"status": "success", "exito": True, **_estado_requisitos_cliente(usuario, incluir_urls=False)}), 200
+
+
+@app.route('/api/cliente/direcciones_favoritas', methods=['POST'])
+def guardar_direccion_favorita_cliente():
+    """Guarda dirección exacta de Casa o Trabajo con latitud y longitud reales en Neon."""
+    try:
+        datos = request.get_json(silent=True) or {}
+        uid = datos.get('user_id') or datos.get('usuario_id')
+        tipo = str(datos.get('tipo') or '').strip().lower()
+        nombre = str(datos.get('nombre') or datos.get('direccion') or '').strip()
+        lat = datos.get('lat') or datos.get('latitud')
+        lng = datos.get('lng') or datos.get('longitud')
+
+        if not uid or tipo not in ('casa', 'trabajo') or not nombre or not _coord_valida(lat, lng):
+            return jsonify({"status": "error", "exito": False, "mensaje": "Debes fijar una dirección válida con coordenadas exactas en el mapa."}), 400
+
+        usuario = _get_by_id(Usuario, uid)
+        if not usuario:
+            return jsonify({"status": "error", "exito": False, "mensaje": "Usuario no encontrado"}), 404
+
+        if tipo == 'casa':
+            usuario.direccion_casa_cliente = nombre
+            usuario.lat_casa_cliente = float(lat)
+            usuario.lng_casa_cliente = float(lng)
+        else:
+            usuario.direccion_trabajo_cliente = nombre
+            usuario.lat_trabajo_cliente = float(lat)
+            usuario.lng_trabajo_cliente = float(lng)
+
+        db.session.commit()
+        return jsonify({
+            "status": "success",
+            "exito": True,
+            "tipo": tipo,
+            "nombre": nombre,
+            "lat": float(lat),
+            "lng": float(lng),
+            "mensaje": f"Dirección exacta de {tipo} guardada correctamente."
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"status": "error", "exito": False, "mensaje": str(e)}), 500
 
 
 # --- HISTORIAL Y ADMINISTRACIÓN ---
@@ -6971,10 +7564,15 @@ def admin_listar_bloqueos():
 
 @app.route('/api/admin/usuarios', methods=['GET'])
 def admin_listar_usuarios():
-    """Lista cuentas (clientes y conductores) con filtro por suspendidos o búsqueda para gestión desde admin."""
+    """Directorio completo y paginado de TODOS los clientes y conductores con datos KYC S3 y búsqueda contextual."""
     try:
-        solo_susp = request.args.get('suspendidos', '').strip().lower()
-        q_txt = request.args.get('q', '').strip().lower()
+        solo_susp = (request.args.get('suspendidos') or '').strip().lower()
+        rol_filtro = (request.args.get('rol') or '').strip().lower()
+        kyc_filtro = (request.args.get('kyc') or '').strip().lower()
+        q_txt = (request.args.get('q') or '').strip().lower()
+        paginated = str(request.args.get('paginated', '')).strip().lower() in ('1', 'true', 'yes')
+        page = max(1, int(request.args.get('page', 1) or 1))
+        per_page = min(100, max(5, int(request.args.get('per_page', 25) or 25)))
 
         query = Usuario.query
         if solo_susp == 'true':
@@ -6984,26 +7582,61 @@ def admin_listar_usuarios():
 
         if q_txt:
             like = f"%{q_txt}%"
-            query = query.filter(or_(
+            condiciones_q = [
                 Usuario.nombre.ilike(like),
                 Usuario.apellido.ilike(like),
                 Usuario.email.ilike(like),
                 Usuario.telefono.ilike(like),
-            ))
+                Usuario.cedula_cliente.ilike(like),
+                Usuario.direccion_casa_cliente.ilike(like),
+            ]
+            if q_txt.isdigit():
+                condiciones_q.append(Usuario.id == int(q_txt))
+            query = query.filter(or_(*condiciones_q))
 
-        usuarios = query.order_by(Usuario.id.desc()).limit(120).all()
+        todos_u = query.order_by(Usuario.id.desc()).all()
+        conductores_map = {c.user_id: c for c in Conductor.query.all()}
+
+        filtrados = []
+        for u in todos_u:
+            cond = conductores_map.get(u.id)
+            es_cond = cond is not None
+            if rol_filtro == 'cliente' and es_cond:
+                continue
+            if rol_filtro == 'conductor' and not es_cond:
+                continue
+            req_st = _estado_requisitos_cliente(u, incluir_urls=False)
+            if kyc_filtro == 'completo' and not req_st["kyc_cliente_completo"]:
+                continue
+            if kyc_filtro == 'incompleto' and req_st["kyc_cliente_completo"]:
+                continue
+            filtrados.append((u, cond))
+
+        total_items = len(filtrados)
+        total_pages = max(1, math.ceil(total_items / per_page))
+        page = min(page, total_pages)
+        slice_u = filtrados[(page - 1) * per_page : page * per_page] if paginated else filtrados
+
         out = []
-        for u in usuarios:
-            cond = Conductor.query.filter_by(user_id=u.id).first()
+        for u, cond in slice_u:
+            req_full = _estado_requisitos_cliente(u, incluir_urls=True)
+            viajes_cli = Pedido.query.filter_by(id_usuario=u.id).count()
             out.append({
                 "id": u.id,
                 "nombre": f"{u.nombre} {u.apellido or ''}".strip(),
                 "email": u.email,
                 "telefono": u.telefono or "",
+                "sexo": u.sexo or "Prefiero no decir",
                 "rol": "conductor" if cond else (u.rol or "cliente"),
                 "verificado_conductor": bool(u.verificado),
                 "cuenta_suspendida": bool(getattr(u, 'cuenta_suspendida', False)),
                 "motivo_suspension": u.motivo_suspension or "",
+                "latitud": u.latitud if _coord_valida(u.latitud, u.longitud) else None,
+                "longitud": u.longitud if _coord_valida(u.latitud, u.longitud) else None,
+                "ultima_conexion_ve": utc_a_venezuela_str(u.ultima_conexion) if u.ultima_conexion else "",
+                "viajes_como_cliente": viajes_cli,
+                "viajes_como_conductor": int(u.viajes_completados or 0),
+                **req_full,
                 "pago_movil_cliente": {
                     "banco": u.banco_pago_cliente or "",
                     "cedula": u.cedula_pago_cliente or "",
@@ -7018,6 +7651,18 @@ def admin_listar_usuarios():
                 "terminos_conductor_version": (getattr(cond, 'terminos_conductor_version', None) or "") if cond else "",
                 "terminos_conductor_aceptados_at": utc_a_venezuela_str(cond.terminos_conductor_aceptados_at) if (cond and getattr(cond, 'terminos_conductor_aceptados_at', None)) else "",
             })
+
+        if paginated:
+            return jsonify({
+                "status": "success",
+                "items": out,
+                "total": total_items,
+                "page": page,
+                "per_page": per_page,
+                "total_pages": total_pages,
+                "has_next": page < total_pages,
+                "has_prev": page > 1,
+            }), 200
         return jsonify(out), 200
     except Exception as e:
         return jsonify({"status": "error", "mensaje": str(e)}), 500
@@ -11608,9 +12253,14 @@ def admin_dashboard_resumen_vivo():
         ofertas_pendientes = OfertaPrecio.query.filter_by(estado='pendiente').count()
         mapa_corr_pend = LugarVerificado.query.filter(LugarVerificado.aprobado.is_(False)).count()
 
+        clientes_kyc_ok = Usuario.query.filter(Usuario.kyc_cliente_completo.is_(True)).count()
+        nocturno_info = _estado_horario_nocturno()
         return jsonify({
             "status": "success",
             "hora_ve": ahora_ve.strftime("%d/%m/%Y %I:%M:%S %p"),
+            "es_horario_nocturno": nocturno_info["es_horario_nocturno"],
+            "horario_nocturno_texto": nocturno_info["rango_texto"],
+            "clientes_kyc_completos": clientes_kyc_ok,
             "tasa_bcv": round(float(tasa_bcv or 0.0), 4),
             "fuente_bcv": fuente_bcv,
             "fcm_activo": bool(FCM_ACTIVO),
@@ -11663,11 +12313,14 @@ def admin_dashboard_resumen_vivo():
 
 @app.route('/api/admin/carreras', methods=['GET'])
 def admin_listar_todas_las_carreras():
-    """Monitor completo en vivo de TODAS las carreras (activas e históricas) con cliente, chofer, pago, ofertas y ruta."""
+    """Monitor completo y paginado de TODAS las carreras (en vivo + historial permanente) con GPS de ambos, pasajeros, equipaje, horario nocturno y chat."""
     try:
         _expirar_pagos_bnc_vencidos()
         filtro = str(request.args.get('filtro') or 'activas').strip().lower()
         q_txt = str(request.args.get('q') or '').strip().lower()
+        paginated = str(request.args.get('paginated', '')).strip().lower() in ('1', 'true', 'yes')
+        page = max(1, int(request.args.get('page', 1) or 1))
+        per_page = min(100, max(5, int(request.args.get('per_page', 18) or 18)))
 
         query = Pedido.query
         if filtro == 'activas':
@@ -11687,17 +12340,52 @@ def admin_listar_todas_las_carreras():
         elif filtro == 'cancelado':
             query = query.filter(Pedido.estado == 'cancelado')
 
-        pedidos = query.order_by(Pedido.fecha_creacion.desc()).limit(150).all()
+        pedidos = query.order_by(Pedido.fecha_creacion.desc()).all()
         ahora_utc = datetime.utcnow()
-        resultado = []
 
+        pre_filtrados = []
         for p in pedidos:
+            meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
+            veh_tipo = _extraer_tipo_vehiculo_pedido(p)
+            dt_ve = (p.fecha_creacion - timedelta(hours=4)) if p.fecha_creacion else ahora_venezuela()
+            es_noc = bool(meta.get('es_nocturno')) or (dt_ve.hour >= HORARIO_NOCTURNO_INICIO_HORA or dt_ve.hour < HORARIO_NOCTURNO_FIN_HORA)
+
+            if filtro == 'nocturno' and not es_noc:
+                continue
+            if filtro == 'carro' and veh_tipo != 'carro':
+                continue
+            if filtro == 'moto' and veh_tipo != 'moto':
+                continue
+
             cli = _get_by_id(Usuario, p.id_usuario)
             rep = _get_by_id(Usuario, p.repartidor_id) if p.repartidor_id else None
+            origen = str(meta.get('origen') or 'Ubicación del cliente')
+            destino = str(meta.get('destino') or p.direccion_entrega or '')
+            cli_nombre = f"{cli.nombre} {cli.apellido or ''}".strip() if cli else f"Cliente #{p.id_usuario}"
+            rep_nombre = f"{rep.nombre} {rep.apellido or ''}".strip() if rep else ""
+            ref_bnc = str(meta.get('referencia') or meta.get('referencia_bnc') or '')
+
+            if q_txt:
+                blob = " ".join([
+                    str(p.id), cli_nombre, (cli.email or "") if cli else "",
+                    (cli.telefono or "") if cli else "", (getattr(cli, 'cedula_cliente', None) or "") if cli else "",
+                    rep_nombre, (rep.telefono or "") if rep else "",
+                    origen, destino, ref_bnc, p.estado or "", veh_tipo
+                ]).lower()
+                if q_txt not in blob:
+                    continue
+
+            pre_filtrados.append((p, cli, rep, meta, veh_tipo, es_noc))
+
+        total_items = len(pre_filtrados)
+        total_pages = max(1, math.ceil(total_items / per_page))
+        page = min(page, total_pages)
+        slice_pedidos = pre_filtrados[(page - 1) * per_page : page * per_page] if paginated else pre_filtrados[:150]
+
+        resultado = []
+        for p, cli, rep, meta, veh_tipo, es_noc in slice_pedidos:
             cond_perfil = Conductor.query.filter_by(user_id=p.repartidor_id).first() if p.repartidor_id else None
-            meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
             envio_info = _extraer_datos_envio_pedido(p)
-            veh_tipo = _extraer_tipo_vehiculo_pedido(p)
             dist_km = _extraer_distancia_km_pedido(p)
             metodo_p = str(meta.get('metodo') or meta.get('metodo_pago') or 'Pago Móvil BNC')
             es_efec = es_metodo_efectivo(metodo_p)
@@ -11714,11 +12402,6 @@ def admin_listar_todas_las_carreras():
                 placa_rep = (rep.placa or "").strip()
 
             ref_bnc = str(meta.get('referencia') or meta.get('referencia_bnc') or '')
-            if q_txt:
-                blob = f"{p.id} {cli_nombre} {cli.email if cli else ''} {rep_nombre} {origen} {destino} {ref_bnc} {p.estado}".lower()
-                if q_txt not in blob:
-                    continue
-
             mins_activo = int((ahora_utc - p.fecha_creacion).total_seconds() // 60) if p.fecha_creacion else 0
             cant_msgs = Mensaje.query.filter_by(pedido_id=p.id).count()
             ofertas_pend = _obtener_ofertas_pendientes_pedido(p.id) if p.estado == 'pendiente' else []
@@ -11730,11 +12413,20 @@ def admin_listar_todas_las_carreras():
             com_usd = round(float(p.comision_usd or (bruto_usd * COMISION_PLATAFORMA_PCT / 100.0)), 2)
             neto_usd = round(float(p.neto_conductor_usd or (bruto_usd - com_usd)), 2)
 
+            lat_cli_act = meta.get('latitud_cliente_actual') or meta.get('latitud_origen') or (cli.latitud if cli else None)
+            lng_cli_act = meta.get('longitud_cliente_actual') or meta.get('longitud_origen') or (cli.longitud if cli else None)
+            lat_cond_act = (rep.latitud if (rep and _coord_valida(rep.latitud, rep.longitud)) else p.latitud_actual)
+            lng_cond_act = (rep.longitud if (rep and _coord_valida(rep.latitud, rep.longitud)) else p.longitud_actual)
+
             resultado.append({
                 "id": p.id,
                 "estado": p.estado,
+                "es_nocturno": es_noc,
                 "tipo_servicio": str(meta.get('tipo_servicio') or 'Viajes'),
                 "tipo_vehiculo": veh_tipo,
+                "cantidad_pasajeros": int(meta.get('cantidad_pasajeros') or 1),
+                "equipaje_pesado": bool(meta.get('equipaje_pesado', False)),
+                "recargo_equipaje_usd": round(float(meta.get('recargo_equipaje_usd') or 0.0), 2),
                 "es_envio": envio_info["es_envio"],
                 "objeto_descripcion": envio_info["objeto_descripcion"],
                 "foto_paquete_url": envio_info["foto_paquete_url"],
@@ -11744,6 +12436,9 @@ def admin_listar_todas_las_carreras():
                 "cliente_nombre": cli_nombre,
                 "cliente_email": (cli.email or "") if cli else "",
                 "cliente_telefono": (cli.telefono or "") if cli else "",
+                "cliente_cedula": (getattr(cli, 'cedula_cliente', None) or "") if cli else "",
+                "cliente_direccion_casa": (getattr(cli, 'direccion_casa_cliente', None) or "") if cli else "",
+                "cliente_kyc_completo": bool(getattr(cli, 'kyc_cliente_completo', False)) if cli else False,
                 "repartidor_id": p.repartidor_id,
                 "repartidor_nombre": rep_nombre,
                 "repartidor_telefono": (rep.telefono or "") if rep else "",
@@ -11757,8 +12452,10 @@ def admin_listar_todas_las_carreras():
                 "lng_origen": float(meta.get('longitud_origen', p.longitud_actual or 0.0) or 0.0),
                 "lat_destino": float(meta.get('latitud_destino', p.latitud_destino or 0.0) or 0.0),
                 "lng_destino": float(meta.get('longitud_destino', p.longitud_destino or 0.0) or 0.0),
-                "lat_actual": float(p.latitud_actual or 0.0),
-                "lng_actual": float(p.longitud_actual or 0.0),
+                "lat_actual": float(lat_cond_act or 0.0),
+                "lng_actual": float(lng_cond_act or 0.0),
+                "lat_cliente": float(lat_cli_act or 0.0),
+                "lng_cliente": float(lng_cli_act or 0.0),
                 "total_usd": bruto_usd,
                 "tarifa_tabulador_usd": round(float(meta.get('tarifa_tabulador_usd') or bruto_usd), 2),
                 "es_oferta_cliente": bool(meta.get('es_oferta_cliente', False)),
@@ -11789,9 +12486,235 @@ def admin_listar_todas_las_carreras():
                 "eta_conductor_min": cercania["eta_conductor_min"],
             })
 
+        if paginated:
+            return jsonify({
+                "status": "success",
+                "items": resultado,
+                "total": total_items,
+                "page": page,
+                "per_page": per_page,
+                "total_pages": total_pages,
+                "has_next": page < total_pages,
+                "has_prev": page > 1,
+            }), 200
         return jsonify(resultado), 200
     except Exception as e:
         print("ERROR EN /api/admin/carreras:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/monitoreo/gps_vivo', methods=['GET'])
+def admin_monitoreo_gps_vivo():
+    """Torre de Control GPS en vivo: todos los conductores con ubicación real + carreras activas con ubicación de cliente y conductor."""
+    try:
+        _expirar_pagos_bnc_vencidos()
+        filtro = str(request.args.get('filtro') or 'todos').strip().lower()
+        q_txt = str(request.args.get('q') or '').strip().lower()
+        ahora_utc = datetime.utcnow()
+        nocturno = _estado_horario_nocturno()
+
+        conductores_aprobados = Conductor.query.filter_by(estado='approved').all()
+        flota_gps = []
+        for c in conductores_aprobados:
+            u = _get_by_id(Usuario, c.user_id)
+            if not u or getattr(u, 'cuenta_suspendida', False):
+                continue
+            carrera = _obtener_carrera_activa_conductor(u.id)
+            veh_st = _estado_vehiculos_conductor(c, u)
+            en_linea_u = bool(getattr(u, 'en_linea', True))
+
+            if filtro == 'en_carrera' and not carrera:
+                continue
+            if filtro == 'en_linea' and not en_linea_u:
+                continue
+            if filtro == 'moto' and veh_st['vehiculo_activo'] != 'moto':
+                continue
+            if filtro == 'carro' and veh_st['vehiculo_activo'] != 'carro':
+                continue
+
+            nombre_full = f"{c.nombres} {c.apellidos}".strip() or u.nombre
+            placa_act = veh_st['placa_carro'] if veh_st['vehiculo_activo'] == 'carro' else veh_st['placa_moto']
+            if q_txt:
+                blob = f"{u.id} {nombre_full} {c.cedula_texto} {c.telefono} {placa_act} {carrera.id if carrera else ''}".lower()
+                if q_txt not in blob:
+                    continue
+
+            lat_c = u.latitud if _coord_valida(u.latitud, u.longitud) else (carrera.latitud_actual if carrera else None)
+            lng_c = u.longitud if _coord_valida(u.latitud, u.longitud) else (carrera.longitud_actual if carrera else None)
+            mins_senal = int((ahora_utc - u.ultima_conexion).total_seconds() // 60) if u.ultima_conexion else None
+
+            flota_gps.append({
+                "user_id": u.id,
+                "conductor_id": c.id,
+                "nombre": nombre_full,
+                "cedula": c.cedula_texto,
+                "telefono": c.telefono or u.telefono or "",
+                "vehiculo_activo": veh_st["vehiculo_activo"],
+                "placa": placa_act or "",
+                "en_linea": en_linea_u,
+                "en_carrera": carrera is not None,
+                "carrera_activa_id": carrera.id if carrera else None,
+                "carrera_estado": carrera.estado if carrera else "",
+                "latitud": float(lat_c) if _coord_valida(lat_c, lng_c) else None,
+                "longitud": float(lng_c) if _coord_valida(lat_c, lng_c) else None,
+                "ultima_conexion_ve": utc_a_venezuela_str(u.ultima_conexion) if u.ultima_conexion else "Sin señal",
+                "minutos_sin_senal": mins_senal,
+            })
+
+        activas = Pedido.query.filter(
+            Pedido.estado.in_(['pendiente', 'listo_para_entrega', 'esperando_pago', 'aceptado', 'en camino', 'agendado'])
+        ).order_by(Pedido.fecha_creacion.desc()).all()
+
+        carreras_gps = []
+        for p in activas:
+            meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
+            cli = _get_by_id(Usuario, p.id_usuario)
+            rep = _get_by_id(Usuario, p.repartidor_id) if p.repartidor_id else None
+            veh_p = _extraer_tipo_vehiculo_pedido(p)
+            if filtro == 'moto' and veh_p != 'moto':
+                continue
+            if filtro == 'carro' and veh_p != 'carro':
+                continue
+            if filtro == 'en_carrera' and p.estado not in ('aceptado', 'en camino', 'esperando_pago'):
+                continue
+
+            cli_nom = f"{cli.nombre} {cli.apellido or ''}".strip() if cli else f"Cliente #{p.id_usuario}"
+            rep_nom = f"{rep.nombre} {rep.apellido or ''}".strip() if rep else "Sin asignar"
+            origen = str(meta.get('origen') or 'Origen')
+            destino = str(meta.get('destino') or p.direccion_entrega or '')
+            if q_txt:
+                if q_txt not in f"{p.id} {cli_nom} {rep_nom} {origen} {destino}".lower():
+                    continue
+
+            lat_cli = meta.get('latitud_cliente_actual') or meta.get('latitud_origen')
+            lng_cli = meta.get('longitud_cliente_actual') or meta.get('longitud_origen')
+            lat_cond = (rep.latitud if (rep and _coord_valida(rep.latitud, rep.longitud)) else p.latitud_actual)
+            lng_cond = (rep.longitud if (rep and _coord_valida(rep.latitud, rep.longitud)) else p.longitud_actual)
+
+            carreras_gps.append({
+                "pedido_id": p.id,
+                "estado": p.estado,
+                "tipo_vehiculo": veh_p,
+                "total_usd": round(float(p.total or 0.0), 2),
+                "cantidad_pasajeros": int(meta.get('cantidad_pasajeros') or 1),
+                "equipaje_pesado": bool(meta.get('equipaje_pesado', False)),
+                "cliente_id": p.id_usuario,
+                "cliente_nombre": cli_nom,
+                "cliente_telefono": (cli.telefono or "") if cli else "",
+                "repartidor_id": p.repartidor_id,
+                "repartidor_nombre": rep_nom,
+                "repartidor_telefono": (rep.telefono or "") if rep else "",
+                "origen": origen,
+                "destino": destino,
+                "lat_origen": float(meta.get('latitud_origen', 0.0) or 0.0),
+                "lng_origen": float(meta.get('longitud_origen', 0.0) or 0.0),
+                "lat_destino": float(meta.get('latitud_destino', p.latitud_destino or 0.0) or 0.0),
+                "lng_destino": float(meta.get('longitud_destino', p.longitud_destino or 0.0) or 0.0),
+                "lat_cliente": float(lat_cli) if _coord_valida(lat_cli, lng_cli) else None,
+                "lng_cliente": float(lng_cli) if _coord_valida(lat_cli, lng_cli) else None,
+                "lat_conductor": float(lat_cond) if _coord_valida(lat_cond, lng_cond) else None,
+                "lng_conductor": float(lng_cond) if _coord_valida(lat_cond, lng_cond) else None,
+                "cantidad_mensajes": Mensaje.query.filter_by(pedido_id=p.id).count(),
+                "fecha_ve": utc_a_venezuela_str(p.fecha_creacion),
+            })
+
+        return jsonify({
+            "status": "success",
+            "horario_nocturno": nocturno,
+            "conductores": flota_gps,
+            "carreras_activas": carreras_gps,
+        }), 200
+    except Exception as e:
+        print("ERROR EN /api/admin/monitoreo/gps_vivo:\n", traceback.format_exc(), flush=True)
+        return jsonify({"status": "error", "mensaje": str(e)}), 500
+
+
+@app.route('/api/admin/carrera_detalle/<int:pedido_id>', methods=['GET'])
+def admin_carrera_detalle_360(pedido_id):
+    """Vista 360° completa de una carrera para auditoría, seguridad y denuncia: datos KYC cliente + conductor + GPS ambos + finanzas + chat S3."""
+    try:
+        p = _get_by_id(Pedido, pedido_id)
+        if not p:
+            return jsonify({"status": "error", "mensaje": "Carrera no encontrada"}), 404
+
+        cli = _get_by_id(Usuario, p.id_usuario)
+        rep = _get_by_id(Usuario, p.repartidor_id) if p.repartidor_id else None
+        cond_perfil = Conductor.query.filter_by(user_id=p.repartidor_id).first() if p.repartidor_id else None
+        meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
+        mensajes = Mensaje.query.filter_by(pedido_id=p.id).order_by(Mensaje.fecha.asc()).all()
+        envio_info = _extraer_datos_envio_pedido(p)
+        veh_tipo = _extraer_tipo_vehiculo_pedido(p)
+        cli_kyc = _estado_requisitos_cliente(cli, incluir_urls=True)
+
+        lat_cli = meta.get('latitud_cliente_actual') or meta.get('latitud_origen')
+        lng_cli = meta.get('longitud_cliente_actual') or meta.get('longitud_origen')
+        lat_cond = (rep.latitud if (rep and _coord_valida(rep.latitud, rep.longitud)) else p.latitud_actual)
+        lng_cond = (rep.longitud if (rep and _coord_valida(rep.latitud, rep.longitud)) else p.longitud_actual)
+
+        return jsonify({
+            "status": "success",
+            "pedido": {
+                "id": p.id,
+                "estado": p.estado,
+                "tipo_servicio": str(meta.get('tipo_servicio') or 'Viajes'),
+                "tipo_vehiculo": veh_tipo,
+                "es_nocturno": bool(meta.get('es_nocturno', False)),
+                "cantidad_pasajeros": int(meta.get('cantidad_pasajeros') or 1),
+                "equipaje_pesado": bool(meta.get('equipaje_pesado', False)),
+                "recargo_equipaje_usd": round(float(meta.get('recargo_equipaje_usd') or 0.0), 2),
+                "tarifa_base_km_usd": round(float(meta.get('tarifa_base_km_usd') or p.total or 0.0), 2),
+                "total_usd": round(float(p.total or 0.0), 2),
+                "comision_usd": round(float(p.comision_usd or 0.0), 2),
+                "neto_conductor_usd": round(float(p.neto_conductor_usd or 0.0), 2),
+                "propina_usd": round(float(p.propina_usd or 0.0), 2),
+                "tasa_bcv": round(float(p.tasa_bcv_cierre or meta.get('tasa_bcv') or 0.0), 4),
+                "monto_ves": round(float(meta.get('monto_ves') or 0.0), 2),
+                "metodo_pago": str(meta.get('metodo') or 'Pago Móvil BNC'),
+                "pago_estado": str(meta.get('pago_estado') or p.estado),
+                "pago_referencia": str(meta.get('referencia') or meta.get('referencia_bnc') or ''),
+                "origen": str(meta.get('origen') or ''),
+                "destino": str(meta.get('destino') or p.direccion_entrega or ''),
+                "distancia_km": str(meta.get('distancia_km') or '--'),
+                "lat_origen": float(meta.get('latitud_origen', 0.0) or 0.0),
+                "lng_origen": float(meta.get('longitud_origen', 0.0) or 0.0),
+                "lat_destino": float(meta.get('latitud_destino', p.latitud_destino or 0.0) or 0.0),
+                "lng_destino": float(meta.get('longitud_destino', p.longitud_destino or 0.0) or 0.0),
+                "lat_cliente": float(lat_cli) if _coord_valida(lat_cli, lng_cli) else None,
+                "lng_cliente": float(lng_cli) if _coord_valida(lat_cli, lng_cli) else None,
+                "lat_conductor": float(lat_cond) if _coord_valida(lat_cond, lng_cond) else None,
+                "lng_conductor": float(lng_cond) if _coord_valida(lat_cond, lng_cond) else None,
+                "ultima_ubicacion_conductor_ve": str(meta.get('ultima_ubicacion_conductor_ve') or ''),
+                "ultima_ubicacion_cliente_ve": str(meta.get('ultima_ubicacion_cliente_ve') or ''),
+                "fecha_ve": utc_a_venezuela_str(p.fecha_creacion),
+                "fecha_culminacion_ve": utc_a_venezuela_str(p.fecha_culminacion) if p.fecha_culminacion else "",
+                "razon_cancelacion": p.razon_cancelacion or "",
+                "calificacion_conductor": p.calificacion_conductor,
+                "resena_conductor": p.resena_conductor or "",
+                "calificacion_cliente": p.calificacion_cliente,
+                "resena_cliente": p.resena_cliente or "",
+                **envio_info,
+            },
+            "cliente": {
+                "id": cli.id if cli else p.id_usuario,
+                "nombre": f"{cli.nombre} {cli.apellido or ''}".strip() if cli else f"Cliente #{p.id_usuario}",
+                "email": (cli.email or "") if cli else "",
+                "telefono": (cli.telefono or "") if cli else "",
+                **cli_kyc,
+            },
+            "conductor": {
+                "id": rep.id if rep else None,
+                "nombre": f"{cond_perfil.nombres} {cond_perfil.apellidos}".strip() if cond_perfil else (f"{rep.nombre} {rep.apellido or ''}".strip() if rep else "Sin asignar"),
+                "cedula": cond_perfil.cedula_texto if cond_perfil else "",
+                "telefono": (cond_perfil.telefono if cond_perfil else (rep.telefono if rep else "")) or "",
+                "email": (rep.email or "") if rep else "",
+                "placa": (cond_perfil.placa_carro if (cond_perfil and veh_tipo == 'carro') else (cond_perfil.placa_moto if cond_perfil else (rep.placa if rep else ""))) or "",
+                "modelo_carro": (getattr(cond_perfil, 'modelo_carro', None) or "") if cond_perfil else "",
+                "color_carro": (getattr(cond_perfil, 'color_carro', None) or "") if cond_perfil else "",
+            },
+            "mensajes": [_serializar_mensaje_chat(m, formato_flutter=False) for m in mensajes],
+        }), 200
+    except Exception as e:
+        print("ERROR EN /api/admin/carrera_detalle:\n", traceback.format_exc(), flush=True)
         return jsonify({"status": "error", "mensaje": str(e)}), 500
 
 
