@@ -1,6 +1,8 @@
 # Jaydi Express Backend — T&C v1.1 + Envíos AWS S3 + Negociación Libre + Auditoría Admin
 import os
 import re
+import csv
+import io
 import math
 import hmac
 import hashlib
@@ -19,7 +21,7 @@ import mimetypes
 import boto3
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from flask import Flask, jsonify, request, render_template, send_from_directory, session, redirect
+from flask import Flask, jsonify, request, render_template, send_from_directory, session, redirect, Response
 from flask_sqlalchemy import SQLAlchemy
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -148,7 +150,9 @@ app.config['SESSION_COOKIE_SECURE'] = (
 )
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=12)
 
-ADMIN_SUPREMO_EMAIL = (os.environ.get('ADMIN_SUPREMO_EMAIL') or 'lodavidvera@gmail.com').strip().lower()
+_RAW_SUPREMO_ENV = (os.environ.get('ADMIN_SUPREMO_EMAIL') or 'lodavidver@gmail.com').strip().lower()
+# Corrección automática del correo maestro real del dueño (lodavidver@gmail.com)
+ADMIN_SUPREMO_EMAIL = 'lodavidver@gmail.com' if _RAW_SUPREMO_ENV == 'lodavidvera@gmail.com' else _RAW_SUPREMO_ENV
 ADMIN_SUPREMO_PASSWORD = (os.environ.get('ADMIN_SUPREMO_PASSWORD') or '30328203').strip()
 
 ADMIN_PERMISOS_CATALOGO = [
@@ -1758,6 +1762,9 @@ def asegurar_admin_supremo():
         ).all()
         for o in otros_supremos:
             o.es_supremo = False
+            # Si fue creado por el typo anterior sin haber entrado nunca, lo eliminamos limpio
+            if (o.email or '').strip().lower() == 'lodavidvera@gmail.com' and o.creado_por == 'sistema' and o.ultimo_acceso is None:
+                db.session.delete(o)
 
         supremo = AdminUsuario.query.filter(
             func.lower(AdminUsuario.email) == ADMIN_SUPREMO_EMAIL
@@ -2178,6 +2185,7 @@ def _serializar_mensaje_chat(m, formato_flutter=True):
         'texto': texto_out,
         'texto_limpio': texto_limpio,
         'fecha': m.fecha.strftime('%Y-%m-%d %H:%M:%S') if m.fecha else '',
+        'fecha_ve': utc_a_venezuela_str(m.fecha, '%d/%m/%Y %H:%M:%S') if m.fecha else '',
         'hora': utc_a_venezuela_str(m.fecha, '%H:%M:%S') if m.fecha else '',
     }
 
@@ -12313,14 +12321,58 @@ def admin_dashboard_resumen_vivo():
 
 @app.route('/api/admin/carreras', methods=['GET'])
 def admin_listar_todas_las_carreras():
-    """Monitor completo y paginado de TODAS las carreras (en vivo + historial permanente) con GPS de ambos, pasajeros, equipaje, horario nocturno y chat."""
+    """Monitor Maestro e Historial Permanente de TODAS las carreras con auditoría total:
+    filtros por estado, vehículo, horario nocturno, fecha (desde/hasta VE), día de la semana,
+    rango de hora (VE, soporta cruces nocturnos), búsqueda global (incluyendo texto de mensajes de chat),
+    totales del filtro y exportación directa a CSV/Excel."""
     try:
         _expirar_pagos_bnc_vencidos()
-        filtro = str(request.args.get('filtro') or 'activas').strip().lower()
+        filtro = str(request.args.get('filtro') or 'todas').strip().lower()
         q_txt = str(request.args.get('q') or '').strip().lower()
+        fecha_desde_str = str(request.args.get('fecha_desde') or '').strip()
+        fecha_hasta_str = str(request.args.get('fecha_hasta') or '').strip()
+        hora_desde_str = str(request.args.get('hora_desde') or '').strip()
+        hora_hasta_str = str(request.args.get('hora_hasta') or '').strip()
+        dia_semana_raw = str(request.args.get('dia_semana') or '').strip()
+        solo_con_chat = str(request.args.get('solo_con_chat') or '').strip().lower() in ('1', 'true', 'yes', 'si')
+        export_fmt = str(request.args.get('export') or '').strip().lower()
         paginated = str(request.args.get('paginated', '')).strip().lower() in ('1', 'true', 'yes')
         page = max(1, int(request.args.get('page', 1) or 1))
         per_page = min(100, max(5, int(request.args.get('per_page', 18) or 18)))
+
+        fecha_desde = None
+        fecha_hasta = None
+        try:
+            if fecha_desde_str:
+                fecha_desde = datetime.strptime(fecha_desde_str, '%Y-%m-%d').date()
+        except Exception:
+            fecha_desde = None
+        try:
+            if fecha_hasta_str:
+                fecha_hasta = datetime.strptime(fecha_hasta_str, '%Y-%m-%d').date()
+        except Exception:
+            fecha_hasta = None
+
+        def _parse_hhmm_min(hhmm):
+            if not hhmm or ':' not in hhmm:
+                return None
+            try:
+                parts = hhmm.split(':')
+                h = int(parts[0])
+                m = int(parts[1])
+                if 0 <= h <= 23 and 0 <= m <= 59:
+                    return h * 60 + m
+            except Exception:
+                return None
+            return None
+
+        hora_desde_min = _parse_hhmm_min(hora_desde_str)
+        hora_hasta_min = _parse_hhmm_min(hora_hasta_str)
+        dia_semana_int = None
+        if dia_semana_raw.isdigit():
+            d_tmp = int(dia_semana_raw)
+            if 0 <= d_tmp <= 6:
+                dia_semana_int = d_tmp
 
         query = Pedido.query
         if filtro == 'activas':
@@ -12340,15 +12392,93 @@ def admin_listar_todas_las_carreras():
         elif filtro == 'cancelado':
             query = query.filter(Pedido.estado == 'cancelado')
 
+        if fecha_desde:
+            dt_ini_utc = datetime(fecha_desde.year, fecha_desde.month, fecha_desde.day) + timedelta(hours=4)
+            query = query.filter(Pedido.fecha_creacion >= dt_ini_utc)
+        if fecha_hasta:
+            dt_fin_utc = datetime(fecha_hasta.year, fecha_hasta.month, fecha_hasta.day, 23, 59, 59) + timedelta(hours=4)
+            query = query.filter(Pedido.fecha_creacion <= dt_fin_utc)
+
         pedidos = query.order_by(Pedido.fecha_creacion.desc()).all()
         ahora_utc = datetime.utcnow()
 
+        pedido_ids_all = [p.id for p in pedidos]
+        msg_count_map = {}
+        msg_last_map = {}
+        msg_match_ids = set()
+        apel_count_map = {}
+
+        if pedido_ids_all:
+            for pid, cnt in db.session.query(Mensaje.pedido_id, func.count(Mensaje.id)).filter(
+                Mensaje.pedido_id.in_(pedido_ids_all)
+            ).group_by(Mensaje.pedido_id).all():
+                msg_count_map[pid] = int(cnt or 0)
+
+            if q_txt:
+                for (pid_m,) in db.session.query(Mensaje.pedido_id).filter(
+                    Mensaje.pedido_id.in_(pedido_ids_all),
+                    func.lower(Mensaje.texto).contains(q_txt)
+                ).distinct().all():
+                    msg_match_ids.add(pid_m)
+
+            for pid_a, cnt_a in db.session.query(Apelacion.pedido_id, func.count(Apelacion.id)).filter(
+                Apelacion.pedido_id.in_(pedido_ids_all)
+            ).group_by(Apelacion.pedido_id).all():
+                apel_count_map[pid_a] = int(cnt_a or 0)
+
+        user_ids_needed = set()
+        for p in pedidos:
+            if p.id_usuario:
+                user_ids_needed.add(p.id_usuario)
+            if p.repartidor_id:
+                user_ids_needed.add(p.repartidor_id)
+        users_map = {
+            u.id: u for u in Usuario.query.filter(Usuario.id.in_(list(user_ids_needed))).all()
+        } if user_ids_needed else {}
+        conds_map = {
+            c.user_id: c for c in Conductor.query.filter(Conductor.user_id.in_(list(user_ids_needed))).all()
+        } if user_ids_needed else {}
+
+        DIAS_ES = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado', 'Domingo']
+
         pre_filtrados = []
+        resumen_filtro = {
+            "total_carreras": 0,
+            "total_bruto_usd": 0.0,
+            "total_comision_usd": 0.0,
+            "total_neto_chofer_usd": 0.0,
+            "total_propinas_usd": 0.0,
+            "total_mensajes": 0,
+            "entregadas": 0,
+            "canceladas": 0,
+            "activas": 0,
+        }
+
         for p in pedidos:
             meta = p.datos_pago if isinstance(p.datos_pago, dict) else {}
             veh_tipo = _extraer_tipo_vehiculo_pedido(p)
             dt_ve = (p.fecha_creacion - timedelta(hours=4)) if p.fecha_creacion else ahora_venezuela()
             es_noc = bool(meta.get('es_nocturno')) or (dt_ve.hour >= HORARIO_NOCTURNO_INICIO_HORA or dt_ve.hour < HORARIO_NOCTURNO_FIN_HORA)
+            cant_msgs = msg_count_map.get(p.id, 0)
+            cant_apels = apel_count_map.get(p.id, 0)
+            es_env = _es_servicio_envio(str(meta.get('tipo_servicio') or ''), p.direccion_entrega) or bool(getattr(p, 'objeto_descripcion', None) or meta.get('objeto_descripcion'))
+
+            if fecha_desde and dt_ve.date() < fecha_desde:
+                continue
+            if fecha_hasta and dt_ve.date() > fecha_hasta:
+                continue
+            if dia_semana_int is not None and dt_ve.weekday() != dia_semana_int:
+                continue
+            if hora_desde_min is not None or hora_hasta_min is not None:
+                cur_min = dt_ve.hour * 60 + dt_ve.minute
+                h_ini = hora_desde_min if hora_desde_min is not None else 0
+                h_fin = hora_hasta_min if hora_hasta_min is not None else 1439
+                if h_ini <= h_fin:
+                    if not (h_ini <= cur_min <= h_fin):
+                        continue
+                else:
+                    if not (cur_min >= h_ini or cur_min <= h_fin):
+                        continue
 
             if filtro == 'nocturno' and not es_noc:
                 continue
@@ -12356,35 +12486,142 @@ def admin_listar_todas_las_carreras():
                 continue
             if filtro == 'moto' and veh_tipo != 'moto':
                 continue
+            if (filtro == 'con_chat' or solo_con_chat) and cant_msgs <= 0:
+                continue
+            if filtro == 'con_apelacion' and cant_apels <= 0:
+                continue
+            if filtro == 'envios' and not es_env:
+                continue
 
-            cli = _get_by_id(Usuario, p.id_usuario)
-            rep = _get_by_id(Usuario, p.repartidor_id) if p.repartidor_id else None
+            cli = users_map.get(p.id_usuario)
+            rep = users_map.get(p.repartidor_id) if p.repartidor_id else None
+            cond_perfil = conds_map.get(p.repartidor_id) if p.repartidor_id else None
             origen = str(meta.get('origen') or 'Ubicación del cliente')
             destino = str(meta.get('destino') or p.direccion_entrega or '')
             cli_nombre = f"{cli.nombre} {cli.apellido or ''}".strip() if cli else f"Cliente #{p.id_usuario}"
             rep_nombre = f"{rep.nombre} {rep.apellido or ''}".strip() if rep else ""
             ref_bnc = str(meta.get('referencia') or meta.get('referencia_bnc') or '')
+            placa_tmp = ""
+            if cond_perfil:
+                veh_st_tmp = _estado_vehiculos_conductor(cond_perfil, rep)
+                placa_tmp = veh_st_tmp["placa_carro"] if veh_tipo == 'carro' else veh_st_tmp["placa_moto"]
+            if not placa_tmp and rep:
+                placa_tmp = (rep.placa or "").strip()
 
-            if q_txt:
+            coincidio_chat = p.id in msg_match_ids
+            if q_txt and not coincidio_chat:
                 blob = " ".join([
                     str(p.id), cli_nombre, (cli.email or "") if cli else "",
                     (cli.telefono or "") if cli else "", (getattr(cli, 'cedula_cliente', None) or "") if cli else "",
-                    rep_nombre, (rep.telefono or "") if rep else "",
-                    origen, destino, ref_bnc, p.estado or "", veh_tipo
+                    (getattr(cli, 'direccion_casa_cliente', None) or "") if cli else "",
+                    rep_nombre, (rep.email or "") if rep else "", (rep.telefono or "") if rep else "",
+                    (cond_perfil.cedula_texto or "") if cond_perfil else "",
+                    placa_tmp, origen, destino, ref_bnc, p.estado or "", veh_tipo,
+                    str(getattr(p, 'objeto_descripcion', None) or meta.get('objeto_descripcion') or ''),
+                    str(p.razon_cancelacion or ''),
+                    str(p.resena_conductor or ''), str(p.resena_cliente or ''),
+                    dt_ve.strftime('%d/%m/%Y %H:%M'), DIAS_ES[dt_ve.weekday()],
                 ]).lower()
                 if q_txt not in blob:
                     continue
 
-            pre_filtrados.append((p, cli, rep, meta, veh_tipo, es_noc))
+            bruto_u = round(float(p.total or 0.0), 2)
+            com_u = round(float(p.comision_usd or (bruto_u * COMISION_PLATAFORMA_PCT / 100.0)), 2)
+            neto_u = round(float(p.neto_conductor_usd or (bruto_u - com_u)), 2)
+            prop_u = round(float(p.propina_usd or 0.0), 2)
+
+            resumen_filtro["total_carreras"] += 1
+            resumen_filtro["total_mensajes"] += cant_msgs
+            if p.estado == 'entregado':
+                resumen_filtro["entregadas"] += 1
+                resumen_filtro["total_bruto_usd"] = round(resumen_filtro["total_bruto_usd"] + bruto_u, 2)
+                resumen_filtro["total_comision_usd"] = round(resumen_filtro["total_comision_usd"] + com_u, 2)
+                resumen_filtro["total_neto_chofer_usd"] = round(resumen_filtro["total_neto_chofer_usd"] + neto_u, 2)
+                resumen_filtro["total_propinas_usd"] = round(resumen_filtro["total_propinas_usd"] + prop_u, 2)
+            elif p.estado == 'cancelado':
+                resumen_filtro["canceladas"] += 1
+            else:
+                resumen_filtro["activas"] += 1
+
+            pre_filtrados.append((p, cli, rep, cond_perfil, meta, veh_tipo, es_noc, dt_ve, cant_msgs, cant_apels, coincidio_chat))
+
+        if export_fmt == 'csv':
+            buf = io.StringIO()
+            buf.write('\ufeff')
+            writer = csv.writer(buf)
+            writer.writerow([
+                'Orden ID', 'Fecha VE', 'Día', 'Hora VE', 'Culminación VE', 'Estado',
+                'Servicio', 'Vehículo', 'Nocturno', 'Pasajeros', 'Equipaje', 'Recargo Equipaje USD',
+                'Cliente ID', 'Cliente Nombre', 'Cliente CI', 'Cliente Teléfono', 'Cliente Correo',
+                'Conductor ID', 'Conductor Nombre', 'Conductor Teléfono', 'Placa',
+                'Origen', 'Destino', 'Distancia km', 'Método Pago', 'Estado Pago', 'Ref BNC',
+                'Total USD', 'Comisión Jaydi USD', 'Neto Chofer USD', 'Propina USD', 'Monto VES', 'Tasa BCV',
+                'Mensajes Chat', 'Apelaciones', 'Calif Chofer', 'Reseña al Chofer', 'Calif Cliente', 'Reseña al Cliente',
+                'Motivo Cancelación'
+            ])
+            for p, cli, rep, cond_perfil, meta, veh_tipo, es_noc, dt_ve, cant_msgs, cant_apels, _ in pre_filtrados:
+                cli_nombre = f"{cli.nombre} {cli.apellido or ''}".strip() if cli else f"Cliente #{p.id_usuario}"
+                rep_nombre = f"{rep.nombre} {rep.apellido or ''}".strip() if rep else "Sin asignar"
+                placa_rep = ""
+                if cond_perfil:
+                    veh_st = _estado_vehiculos_conductor(cond_perfil, rep)
+                    placa_rep = veh_st["placa_carro"] if veh_tipo == 'carro' else veh_st["placa_moto"]
+                if not placa_rep and rep:
+                    placa_rep = (rep.placa or "").strip()
+                bruto_usd = round(float(p.total or 0.0), 2)
+                com_usd = round(float(p.comision_usd or (bruto_usd * COMISION_PLATAFORMA_PCT / 100.0)), 2)
+                neto_usd = round(float(p.neto_conductor_usd or (bruto_usd - com_usd)), 2)
+                dist_km = _extraer_distancia_km_pedido(p)
+                writer.writerow([
+                    p.id, dt_ve.strftime('%d/%m/%Y'), DIAS_ES[dt_ve.weekday()], dt_ve.strftime('%H:%M:%S'),
+                    utc_a_venezuela_str(p.fecha_culminacion) if p.fecha_culminacion else '',
+                    p.estado or '', str(meta.get('tipo_servicio') or 'Viajes'), veh_tipo.upper(),
+                    'SI' if es_noc else 'NO', int(meta.get('cantidad_pasajeros') or 1),
+                    'Pesado' if meta.get('equipaje_pesado') else 'Ligero',
+                    round(float(meta.get('recargo_equipaje_usd') or 0.0), 2),
+                    p.id_usuario, cli_nombre, (getattr(cli, 'cedula_cliente', None) or '') if cli else '',
+                    (cli.telefono or '') if cli else '', (cli.email or '') if cli else '',
+                    p.repartidor_id or '', rep_nombre, (rep.telefono or '') if rep else '', placa_rep,
+                    str(meta.get('origen') or ''), str(meta.get('destino') or p.direccion_entrega or ''),
+                    f"{dist_km:.2f}" if dist_km is not None else str(meta.get('distancia_km') or ''),
+                    str(meta.get('metodo') or meta.get('metodo_pago') or 'Pago Móvil BNC'),
+                    str(meta.get('pago_estado') or p.estado or ''),
+                    str(meta.get('referencia') or meta.get('referencia_bnc') or ''),
+                    f"{bruto_usd:.2f}", f"{com_usd:.2f}", f"{neto_usd:.2f}",
+                    f"{float(p.propina_usd or 0.0):.2f}",
+                    f"{float(meta.get('monto_ves') or 0.0):.2f}",
+                    f"{float(p.tasa_bcv_cierre or meta.get('tasa_bcv') or 0.0):.4f}",
+                    cant_msgs, cant_apels,
+                    p.calificacion_conductor or '', p.resena_conductor or '',
+                    p.calificacion_cliente or '', p.resena_cliente or '',
+                    p.razon_cancelacion or ''
+                ])
+            fname = f"auditoria_jaydi_carreras_{ahora_venezuela().strftime('%Y%m%d_%H%M')}.csv"
+            return Response(
+                buf.getvalue(),
+                mimetype='text/csv; charset=utf-8',
+                headers={'Content-Disposition': f'attachment; filename={fname}'}
+            )
 
         total_items = len(pre_filtrados)
         total_pages = max(1, math.ceil(total_items / per_page))
         page = min(page, total_pages)
         slice_pedidos = pre_filtrados[(page - 1) * per_page : page * per_page] if paginated else pre_filtrados[:150]
 
+        slice_ids = [t[0].id for t in slice_pedidos if t[8] > 0]
+        if slice_ids:
+            ultimos_msgs = Mensaje.query.filter(Mensaje.pedido_id.in_(slice_ids)).order_by(Mensaje.fecha.desc()).all()
+            for m_u in ultimos_msgs:
+                if m_u.pedido_id not in msg_last_map:
+                    msg_last_map[m_u.pedido_id] = {
+                        "remitente": m_u.remitente_tipo,
+                        "texto": (m_u.texto or '')[:110],
+                        "tipo_mensaje": getattr(m_u, 'tipo_mensaje', 'texto') or 'texto',
+                        "fecha_ve": utc_a_venezuela_str(m_u.fecha, '%d/%m %H:%M') if m_u.fecha else '',
+                    }
+
         resultado = []
-        for p, cli, rep, meta, veh_tipo, es_noc in slice_pedidos:
-            cond_perfil = Conductor.query.filter_by(user_id=p.repartidor_id).first() if p.repartidor_id else None
+        for p, cli, rep, cond_perfil, meta, veh_tipo, es_noc, dt_ve, cant_msgs, cant_apels, coincidio_chat in slice_pedidos:
             envio_info = _extraer_datos_envio_pedido(p)
             dist_km = _extraer_distancia_km_pedido(p)
             metodo_p = str(meta.get('metodo') or meta.get('metodo_pago') or 'Pago Móvil BNC')
@@ -12403,7 +12640,6 @@ def admin_listar_todas_las_carreras():
 
             ref_bnc = str(meta.get('referencia') or meta.get('referencia_bnc') or '')
             mins_activo = int((ahora_utc - p.fecha_creacion).total_seconds() // 60) if p.fecha_creacion else 0
-            cant_msgs = Mensaje.query.filter_by(pedido_id=p.id).count()
             ofertas_pend = _obtener_ofertas_pendientes_pedido(p.id) if p.estado == 'pendiente' else []
             cercania = _extraer_info_cercania_conductor_pedido(p, rep) if p.repartidor_id else {
                 "distancia_conductor_km": None, "eta_conductor_min": None
@@ -12422,6 +12658,9 @@ def admin_listar_todas_las_carreras():
                 "id": p.id,
                 "estado": p.estado,
                 "es_nocturno": es_noc,
+                "dia_semana": DIAS_ES[dt_ve.weekday()],
+                "fecha_corta_ve": dt_ve.strftime('%d/%m/%Y'),
+                "hora_corta_ve": dt_ve.strftime('%I:%M %p'),
                 "tipo_servicio": str(meta.get('tipo_servicio') or 'Viajes'),
                 "tipo_vehiculo": veh_tipo,
                 "cantidad_pasajeros": int(meta.get('cantidad_pasajeros') or 1),
@@ -12481,6 +12720,9 @@ def admin_listar_todas_las_carreras():
                 "calificacion_cliente": p.calificacion_cliente,
                 "resena_cliente": p.resena_cliente or "",
                 "cantidad_mensajes": cant_msgs,
+                "ultimo_mensaje": msg_last_map.get(p.id),
+                "coincidio_en_chat": coincidio_chat,
+                "cantidad_apelaciones": cant_apels,
                 "ofertas_pendientes": ofertas_pend,
                 "distancia_conductor_km": cercania["distancia_conductor_km"],
                 "eta_conductor_min": cercania["eta_conductor_min"],
@@ -12496,6 +12738,7 @@ def admin_listar_todas_las_carreras():
                 "total_pages": total_pages,
                 "has_next": page < total_pages,
                 "has_prev": page > 1,
+                "resumen_filtro": resumen_filtro,
             }), 200
         return jsonify(resultado), 200
     except Exception as e:
@@ -12631,7 +12874,10 @@ def admin_monitoreo_gps_vivo():
 
 @app.route('/api/admin/carrera_detalle/<int:pedido_id>', methods=['GET'])
 def admin_carrera_detalle_360(pedido_id):
-    """Vista 360° completa de una carrera para auditoría, seguridad y denuncia: datos KYC cliente + conductor + GPS ambos + finanzas + chat S3."""
+    """Expediente Forense 360° completo de una carrera para auditoría total, control y respaldo legal:
+    KYC cliente y conductor S3, direcciones y GPS exactos de ambos, cronología completa,
+    finanzas + WalletTransaccion + TransaccionBNC, negociación (OfertaPrecio), apelaciones,
+    bloqueos mutuos, reseñas y chat íntegro con fotos S3."""
     try:
         p = _get_by_id(Pedido, pedido_id)
         if not p:
@@ -12651,30 +12897,147 @@ def admin_carrera_detalle_360(pedido_id):
         lat_cond = (rep.latitud if (rep and _coord_valida(rep.latitud, rep.longitud)) else p.latitud_actual)
         lng_cond = (rep.longitud if (rep and _coord_valida(rep.latitud, rep.longitud)) else p.longitud_actual)
 
+        ofertas_db = OfertaPrecio.query.filter_by(pedido_id=p.id).order_by(OfertaPrecio.created_at.asc()).all()
+        ofertas_list = []
+        for of in ofertas_db:
+            u_of = _get_by_id(Usuario, of.conductor_id)
+            ofertas_list.append({
+                "id": of.id,
+                "conductor_id": of.conductor_id,
+                "conductor_nombre": f"{u_of.nombre} {u_of.apellido or ''}".strip() if u_of else f"Conductor #{of.conductor_id}",
+                "monto_ofertado_usd": round(float(of.monto_ofertado_usd or 0.0), 2),
+                "monto_tabulador_usd": round(float(of.monto_tabulador_usd or 0.0), 2),
+                "tipo_propuesta": of.tipo_propuesta or 'nuevo_precio',
+                "distancia_conductor_km": of.distancia_conductor_km,
+                "eta_conductor_min": of.eta_conductor_min,
+                "estado": of.estado or '',
+                "created_at_ve": utc_a_venezuela_str(of.created_at) if of.created_at else "",
+                "resuelto_at_ve": utc_a_venezuela_str(of.resuelto_at) if of.resuelto_at else "",
+            })
+
+        ref_bnc = str(meta.get('referencia') or meta.get('referencia_bnc') or '').strip()
+        bnc_q = TransaccionBNC.query.filter(
+            or_(
+                TransaccionBNC.pedido_id == p.id,
+                TransaccionBNC.referencia == ref_bnc
+            ) if ref_bnc else (TransaccionBNC.pedido_id == p.id)
+        ).order_by(TransaccionBNC.procesado_en.desc()).all()
+        transacciones_bnc = [
+            {
+                "id": t.id,
+                "referencia": t.referencia,
+                "ambiente": t.ambiente,
+                "tipo_operacion": t.tipo_operacion,
+                "monto": round(float(t.monto or 0.0), 2),
+                "moneda": t.moneda or 'VES',
+                "telefono_emisor": t.telefono_emisor or '',
+                "banco_emisor": t.banco_emisor or '',
+                "procesado_en_ve": utc_a_venezuela_str(t.procesado_en) if t.procesado_en else "",
+            }
+            for t in bnc_q
+        ]
+
+        wallet_q = WalletTransaccion.query.filter_by(pedido_id=p.id).order_by(WalletTransaccion.created_at.asc()).all()
+        movimientos_wallet = [
+            {
+                "id": w.id,
+                "user_id": w.user_id,
+                "rol_cuenta": w.rol_cuenta,
+                "tipo": w.tipo,
+                "contraparte_nombre": w.contraparte_nombre or '',
+                "es_efectivo": bool(w.es_efectivo),
+                "monto_bruto_usd": round(float(w.monto_bruto_usd or 0.0), 2),
+                "comision_usd": round(float(w.comision_usd or 0.0), 2),
+                "monto_neto_usd": round(float(w.monto_neto_usd or 0.0), 2),
+                "monto_neto_ves": round(float(w.monto_neto_ves or 0.0), 2),
+                "tasa_bcv": round(float(w.tasa_bcv or 0.0), 4),
+                "metodo_pago": w.metodo_pago or '',
+                "numero_recibo": w.numero_recibo or '',
+                "descripcion": w.descripcion or '',
+                "estado": w.estado or '',
+                "fecha_ve": utc_a_venezuela_str(w.created_at) if w.created_at else "",
+            }
+            for w in wallet_q
+        ]
+
+        apels_q = Apelacion.query.filter_by(pedido_id=p.id).order_by(Apelacion.created_at.desc()).all()
+        apelaciones = [
+            {
+                "id": a.id,
+                "rol_iniciador": a.rol_iniciador,
+                "tipo_evento": a.tipo_evento,
+                "motivo": a.motivo,
+                "estrellas_otorgadas": a.estrellas_otorgadas,
+                "distancia_al_destino_m": a.distancia_al_destino_m,
+                "monto_viaje_usd": round(float(a.monto_viaje_usd or 0.0), 2),
+                "monto_reembolso_usd": round(float(a.monto_reembolso_usd or 0.0), 2),
+                "monto_descontado_conductor_usd": round(float(a.monto_descontado_conductor_usd or 0.0), 2),
+                "estado": getattr(a, 'estado', '') or '',
+                "nota_admin": getattr(a, 'nota_admin', '') or '',
+                "referencia_reembolso": getattr(a, 'referencia_reembolso', '') or '',
+                "fecha_ve": utc_a_venezuela_str(a.created_at) if getattr(a, 'created_at', None) else "",
+            }
+            for a in apels_q
+        ]
+
+        blqs_q = BloqueoUsuario.query.filter_by(pedido_id=p.id).order_by(BloqueoUsuario.created_at.desc()).all()
+        bloqueos = []
+        for b in blqs_q:
+            u_blq_por = _get_by_id(Usuario, b.bloqueador_id)
+            u_blq_a = _get_by_id(Usuario, b.bloqueado_id)
+            bloqueos.append({
+                "id": b.id,
+                "bloqueador": f"{u_blq_por.nombre} {u_blq_por.apellido or ''}".strip() if u_blq_por else f"#{b.bloqueador_id}",
+                "bloqueado": f"{u_blq_a.nombre} {u_blq_a.apellido or ''}".strip() if u_blq_a else f"#{b.bloqueado_id}",
+                "rol_bloqueador": b.rol_bloqueador,
+                "motivo": b.motivo,
+                "activo": bool(b.activo),
+                "fecha_ve": utc_a_venezuela_str(b.created_at) if b.created_at else "",
+            })
+
+        cond_foto_cedula = get_presigned_url(cond_perfil.foto_cedula, 3600) if (cond_perfil and cond_perfil.foto_cedula) else ""
+        cond_foto_rostro = get_presigned_url(cond_perfil.foto_rostro, 3600) if (cond_perfil and cond_perfil.foto_rostro) else ""
+        cond_foto_vehiculo = get_presigned_url(
+            cond_perfil.foto_carro if (veh_tipo == 'carro' and getattr(cond_perfil, 'foto_carro', None)) else cond_perfil.foto_vehiculo,
+            3600
+        ) if cond_perfil else ""
+
+        dt_ve = (p.fecha_creacion - timedelta(hours=4)) if p.fecha_creacion else ahora_venezuela()
+        DIAS_ES = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado', 'Domingo']
+        bruto_usd = round(float(p.total or 0.0), 2)
+        com_usd = round(float(p.comision_usd or (bruto_usd * COMISION_PLATAFORMA_PCT / 100.0)), 2)
+        neto_usd = round(float(p.neto_conductor_usd or (bruto_usd - com_usd)), 2)
+
         return jsonify({
             "status": "success",
             "pedido": {
                 "id": p.id,
                 "estado": p.estado,
+                "dia_semana": DIAS_ES[dt_ve.weekday()],
                 "tipo_servicio": str(meta.get('tipo_servicio') or 'Viajes'),
                 "tipo_vehiculo": veh_tipo,
+                "pasajero": str(meta.get('pasajero') or 'Para mí'),
                 "es_nocturno": bool(meta.get('es_nocturno', False)),
                 "cantidad_pasajeros": int(meta.get('cantidad_pasajeros') or 1),
                 "equipaje_pesado": bool(meta.get('equipaje_pesado', False)),
                 "recargo_equipaje_usd": round(float(meta.get('recargo_equipaje_usd') or 0.0), 2),
                 "tarifa_base_km_usd": round(float(meta.get('tarifa_base_km_usd') or p.total or 0.0), 2),
-                "total_usd": round(float(p.total or 0.0), 2),
-                "comision_usd": round(float(p.comision_usd or 0.0), 2),
-                "neto_conductor_usd": round(float(p.neto_conductor_usd or 0.0), 2),
+                "tarifa_tabulador_usd": round(float(meta.get('tarifa_tabulador_usd') or p.total or 0.0), 2),
+                "es_oferta_cliente": bool(meta.get('es_oferta_cliente', False)),
+                "total_usd": bruto_usd,
+                "comision_usd": com_usd,
+                "neto_conductor_usd": neto_usd,
                 "propina_usd": round(float(p.propina_usd or 0.0), 2),
                 "tasa_bcv": round(float(p.tasa_bcv_cierre or meta.get('tasa_bcv') or 0.0), 4),
                 "monto_ves": round(float(meta.get('monto_ves') or 0.0), 2),
-                "metodo_pago": str(meta.get('metodo') or 'Pago Móvil BNC'),
+                "metodo_pago": str(meta.get('metodo') or meta.get('metodo_pago') or 'Pago Móvil BNC'),
                 "pago_estado": str(meta.get('pago_estado') or p.estado),
-                "pago_referencia": str(meta.get('referencia') or meta.get('referencia_bnc') or ''),
+                "pago_referencia": ref_bnc,
+                "telefono_pagador": str(meta.get('telefono_pagador') or ''),
                 "origen": str(meta.get('origen') or ''),
                 "destino": str(meta.get('destino') or p.direccion_entrega or ''),
                 "distancia_km": str(meta.get('distancia_km') or '--'),
+                "duracion_min": int(meta.get('duracion_min') or 0),
                 "lat_origen": float(meta.get('latitud_origen', 0.0) or 0.0),
                 "lng_origen": float(meta.get('longitud_origen', 0.0) or 0.0),
                 "lat_destino": float(meta.get('latitud_destino', p.latitud_destino or 0.0) or 0.0),
@@ -12686,6 +13049,8 @@ def admin_carrera_detalle_360(pedido_id):
                 "ultima_ubicacion_conductor_ve": str(meta.get('ultima_ubicacion_conductor_ve') or ''),
                 "ultima_ubicacion_cliente_ve": str(meta.get('ultima_ubicacion_cliente_ve') or ''),
                 "fecha_ve": utc_a_venezuela_str(p.fecha_creacion),
+                "fecha_programada": str(meta.get('fecha_programada') or ''),
+                "hora_programada": str(meta.get('hora_programada') or ''),
                 "fecha_culminacion_ve": utc_a_venezuela_str(p.fecha_culminacion) if p.fecha_culminacion else "",
                 "razon_cancelacion": p.razon_cancelacion or "",
                 "calificacion_conductor": p.calificacion_conductor,
@@ -12699,6 +13064,7 @@ def admin_carrera_detalle_360(pedido_id):
                 "nombre": f"{cli.nombre} {cli.apellido or ''}".strip() if cli else f"Cliente #{p.id_usuario}",
                 "email": (cli.email or "") if cli else "",
                 "telefono": (cli.telefono or "") if cli else "",
+                "cuenta_suspendida": bool(getattr(cli, 'cuenta_suspendida', False)) if cli else False,
                 **cli_kyc,
             },
             "conductor": {
@@ -12710,8 +13076,16 @@ def admin_carrera_detalle_360(pedido_id):
                 "placa": (cond_perfil.placa_carro if (cond_perfil and veh_tipo == 'carro') else (cond_perfil.placa_moto if cond_perfil else (rep.placa if rep else ""))) or "",
                 "modelo_carro": (getattr(cond_perfil, 'modelo_carro', None) or "") if cond_perfil else "",
                 "color_carro": (getattr(cond_perfil, 'color_carro', None) or "") if cond_perfil else "",
+                "foto_cedula_url": cond_foto_cedula,
+                "foto_rostro_url": cond_foto_rostro,
+                "foto_vehiculo_url": cond_foto_vehiculo,
             },
             "mensajes": [_serializar_mensaje_chat(m, formato_flutter=False) for m in mensajes],
+            "ofertas": ofertas_list,
+            "transacciones_bnc": transacciones_bnc,
+            "movimientos_wallet": movimientos_wallet,
+            "apelaciones": apelaciones,
+            "bloqueos": bloqueos,
         }), 200
     except Exception as e:
         print("ERROR EN /api/admin/carrera_detalle:\n", traceback.format_exc(), flush=True)

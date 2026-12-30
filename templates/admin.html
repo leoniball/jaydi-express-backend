@@ -861,6 +861,122 @@
       gap: 12px;
     }
 
+    .audit-filter-panel {
+      background: #F8FAFC;
+      border: 1.5px solid #E2E8F0;
+      border-radius: 14px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .audit-filter-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: flex-end;
+    }
+
+    .audit-field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 125px;
+    }
+
+    .audit-field label {
+      font-size: 10px;
+      font-weight: 800;
+      color: #475569;
+      text-transform: uppercase;
+      letter-spacing: 0.3px;
+    }
+
+    .audit-field input,
+    .audit-field select {
+      border: 1.5px solid #CBD5E1;
+      border-radius: 9px;
+      padding: 6px 9px;
+      font-family: 'Montserrat', sans-serif;
+      font-size: 11.5px;
+      font-weight: 600;
+      background: #FFFFFF;
+      color: var(--texto);
+      outline: none;
+    }
+
+    .audit-field input:focus,
+    .audit-field select:focus {
+      border-color: var(--azul);
+    }
+
+    .audit-summary-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      justify-content: space-between;
+      background: linear-gradient(90deg, #EFF6FF, #F8FAFC);
+      border: 1.5px solid #BFDBFE;
+      border-radius: 12px;
+      padding: 9px 14px;
+      margin-bottom: 12px;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: #1E3A8A;
+    }
+
+    .audit-summary-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+
+    .chat-preview-strip {
+      background: #F1F5F9;
+      border-left: 3px solid var(--azul);
+      border-radius: 8px;
+      padding: 6px 9px;
+      font-size: 11px;
+      color: #334155;
+    }
+
+    #mapa-detalle-360 {
+      width: 100%;
+      height: 250px;
+      border-radius: 12px;
+      border: 1.5px solid #CBD5E1;
+      margin-top: 8px;
+      z-index: 1;
+    }
+
+    .tab-btn.tab-supremo {
+      background: #FFF7ED;
+      border: 1.5px solid #FDBA74;
+      color: #9A3412;
+    }
+
+    .tab-btn.tab-supremo.active {
+      background: linear-gradient(135deg, #C2410C, #EA580C);
+      color: #FFFFFF;
+      border-color: #EA580C;
+    }
+
+    .btn-filtro-activo {
+      box-shadow: 0 0 0 2.5px #0F172A, 0 4px 10px rgba(15, 23, 42, 0.25) !important;
+      transform: translateY(-1px);
+    }
+
+    @media print {
+      header, .container, #toast-container, .lightbox-overlay { display: none !important; }
+      #modal-historial { position: static !important; background: #FFF !important; display: block !important; padding: 0 !important; }
+      #modal-historial .modal-content { max-width: 100% !important; max-height: none !important; box-shadow: none !important; }
+      #modal-historial .modal-header button { display: none !important; }
+    }
+
     @media (max-width: 600px) {
       .grid-cards { grid-template-columns: 1fr; }
       .participants-grid { grid-template-columns: 1fr; }
@@ -883,6 +999,7 @@
       <p id="header-meta">THE JAYDI'S C.A. (J-50836065-6) • Control Total en Vivo: Carreras, Conductores, BNC SNP, Apelaciones, Retiros, Usuarios y Legal</p>
     </div>
     <div class="header-actions">
+      <button id="btn-equipo-header" class="btn btn-naranja hidden-perm" style="background:linear-gradient(135deg,#EA580C,#D97706);" onclick="irATabEquipoAdmin()">👑 Equipo / Permisos</button>
       <button id="btn-sync-bd" class="btn btn-blanco hidden-perm" onclick="sincronizarYLimpiarBD()">🔄 Sincronizar BD</button>
       <button id="btn-limpiar-bd" class="btn btn-rojo hidden-perm" onclick="limpiarCarrerasViejas()">🧹 Limpiar Carreras Viejas</button>
       <button class="btn btn-naranja" onclick="recargarTodo()">🔃 Actualizar</button>
@@ -926,8 +1043,8 @@
       <button class="tab-btn" data-tab="mapa_productos" data-perm="mapa_productos" onclick="cambiarTab('mapa_productos', this)">
         🗺️ Mapa &amp; Express <span id="badge-tab-mapa" class="tab-count">0</span>
       </button>
-      <button class="tab-btn hidden-perm" data-tab="equipo" data-perm="SOLO_SUPREMO" onclick="cambiarTab('equipo', this)">
-        👑 Equipo Admin
+      <button id="tab-btn-equipo" class="tab-btn tab-supremo hidden-perm" data-tab="equipo" data-perm="SOLO_SUPREMO" onclick="cambiarTab('equipo', this)">
+        👑 Equipo Admin (Correos y Permisos)
       </button>
     </div>
 
@@ -940,7 +1057,7 @@
             <p style="font-size:11.5px; color:#64748B; margin-top:2px;">Ubicación en vivo de todos los conductores activos y carreras en curso (cliente + chofer + origen/destino). Horario nocturno: 6:00 PM – 6:00 AM VE.</p>
           </div>
           <div class="filter-bar">
-            <input id="busqueda-gps" class="search-input" type="text" placeholder="🔍 Filtrar mapa por chofer, placa, cliente o #Orden..." oninput="filtrarGpsDebounce()" />
+            <input id="busqueda-gps" name="filtro_gps_no_autofill" class="search-input" type="search" autocomplete="off" data-lpignore="true" placeholder="🔍 Filtrar mapa por chofer, placa, cliente o #Orden..." oninput="filtrarGpsDebounce()" />
             <button class="btn btn-azul btn-sm" onclick="cargarMapaGpsVivo('todos')">Todos</button>
             <button class="btn btn-verde btn-sm" onclick="cargarMapaGpsVivo('en_carrera')">🚗 En Carrera</button>
             <button class="btn btn-teal btn-sm" onclick="cargarMapaGpsVivo('en_linea')">🟢 En Línea</button>
@@ -956,28 +1073,89 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <span class="card-title">📡 Monitor Maestro e Historial Permanente de Carreras</span>
-            <p style="font-size:11.5px; color:#64748B; margin-top:2px;">Todas las carreras en tiempo real y su historial completo paginado: cliente, chofer, GPS de ambos, pasajeros/equipaje, monto, BNC y chat.</p>
+            <span class="card-title">📡 Auditoría Total e Historial Permanente de Carreras</span>
+            <p style="font-size:11.5px; color:#64748B; margin-top:2px;">Control absoluto de TODA tu operación: filtra por fecha, día de la semana, rango de hora (VE), estado, vehículo o texto dentro de los mensajes de chat.</p>
           </div>
           <div class="filter-bar">
-            <input id="busqueda-carreras" class="search-input" type="text" placeholder="🔍 Buscar carrera por #ID, cliente, CI, chofer, destino o ref..." oninput="filtrarCarrerasDebounce()" />
+            <button class="btn btn-verde btn-sm" onclick="exportarCarrerasCsv()">📥 Exportar Excel (CSV)</button>
           </div>
         </div>
-        <div class="filter-bar" style="margin-bottom:14px;">
-          <button class="btn btn-verde" onclick="cargarCarreras('activas', 1)">🟢 Activas (Live)</button>
-          <button class="btn btn-naranja" onclick="cargarCarreras('pendiente', 1)">🔎 Buscando</button>
-          <button class="btn btn-naranja" style="background:#EA580C;" onclick="cargarCarreras('esperando_pago', 1)">⏳ Esperando BNC</button>
-          <button class="btn btn-azul" onclick="cargarCarreras('en_camino', 1)">🚗 En Camino</button>
-          <button class="btn btn-teal" onclick="cargarCarreras('agendado', 1)">📅 Agendadas</button>
-          <button class="btn btn-azul" style="background:#312E81;" onclick="cargarCarreras('nocturno', 1)">🌙 Nocturnas (6PM-6AM)</button>
-          <button class="btn btn-outline" onclick="cargarCarreras('carro', 1)">🚗 Carro</button>
-          <button class="btn btn-outline" onclick="cargarCarreras('moto', 1)">🏍️ Moto</button>
-          <button class="btn btn-gris" onclick="cargarCarreras('entregado', 1)">✅ Entregadas</button>
-          <button class="btn btn-rojo" onclick="cargarCarreras('cancelado', 1)">❌ Canceladas</button>
-          <button class="btn btn-outline" onclick="cargarCarreras('todas', 1)">📋 Historial Completo</button>
+
+        <div class="audit-filter-panel">
+          <div class="audit-filter-row">
+            <div class="audit-field" style="flex:2; min-width:240px;">
+              <label>🔍 Búsqueda Global (incluye texto dentro de chats)</label>
+              <input id="busqueda-carreras" name="filtro_carreras_no_autofill" type="search" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" placeholder="#ID, cliente, CI, tel, chofer, placa, dirección, ref BNC o palabra del chat..." oninput="filtrarCarrerasDebounce()" />
+            </div>
+            <div class="audit-field">
+              <label>📅 Fecha Desde (VE)</label>
+              <input id="filtro-fecha-desde" type="date" onchange="cargarCarreras(filtroCarrerasActual, 1)" />
+            </div>
+            <div class="audit-field">
+              <label>📅 Fecha Hasta (VE)</label>
+              <input id="filtro-fecha-hasta" type="date" onchange="cargarCarreras(filtroCarrerasActual, 1)" />
+            </div>
+            <div class="audit-field">
+              <label>📆 Día de Semana</label>
+              <select id="filtro-dia-semana" onchange="cargarCarreras(filtroCarrerasActual, 1)">
+                <option value="">Todos los días</option>
+                <option value="0">Lunes</option>
+                <option value="1">Martes</option>
+                <option value="2">Miércoles</option>
+                <option value="3">Jueves</option>
+                <option value="4">Viernes</option>
+                <option value="5">Sábado</option>
+                <option value="6">Domingo</option>
+              </select>
+            </div>
+            <div class="audit-field" style="min-width:110px;">
+              <label>🕒 Hora Desde</label>
+              <input id="filtro-hora-desde" type="time" onchange="cargarCarreras(filtroCarrerasActual, 1)" />
+            </div>
+            <div class="audit-field" style="min-width:110px;">
+              <label>🕒 Hora Hasta</label>
+              <input id="filtro-hora-hasta" type="time" onchange="cargarCarreras(filtroCarrerasActual, 1)" />
+            </div>
+          </div>
+
+          <div class="audit-filter-row" style="align-items:center; justify-content:space-between;">
+            <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+              <span style="font-size:10.5px; font-weight:800; color:#475569;">Atajos rápidos:</span>
+              <button type="button" class="btn btn-outline btn-sm" onclick="aplicarRangoFechaRapido('hoy')">Hoy</button>
+              <button type="button" class="btn btn-outline btn-sm" onclick="aplicarRangoFechaRapido('ayer')">Ayer</button>
+              <button type="button" class="btn btn-outline btn-sm" onclick="aplicarRangoFechaRapido('7d')">Últimos 7 días</button>
+              <button type="button" class="btn btn-outline btn-sm" onclick="aplicarRangoFechaRapido('mes')">Este mes</button>
+              <button type="button" class="btn btn-outline btn-sm" onclick="aplicarRangoFechaRapido('nocturno_hoy')">🌙 Turno Nocturno (6PM-6AM)</button>
+              <label style="display:inline-flex; align-items:center; gap:5px; font-size:11px; font-weight:700; color:var(--azul); cursor:pointer; margin-left:4px;">
+                <input id="filtro-solo-chat" type="checkbox" onchange="cargarCarreras(filtroCarrerasActual, 1)" style="width:15px; height:15px; accent-color:var(--azul);" />
+                💬 Solo con chat
+              </label>
+            </div>
+            <button type="button" class="btn btn-gris btn-sm" onclick="limpiarFiltrosCarreras()">✕ Limpiar Filtros</button>
+          </div>
         </div>
+
+        <div id="barra-botones-estado-carreras" class="filter-bar" style="margin-bottom:12px;">
+          <button data-flt="todas" class="btn btn-azul btn-filtro-activo" onclick="cargarCarreras('todas', 1)">📋 Historial Completo</button>
+          <button data-flt="activas" class="btn btn-verde" onclick="cargarCarreras('activas', 1)">🟢 Activas (Live)</button>
+          <button data-flt="pendiente" class="btn btn-naranja" onclick="cargarCarreras('pendiente', 1)">🔎 Buscando</button>
+          <button data-flt="esperando_pago" class="btn btn-naranja" style="background:#EA580C;" onclick="cargarCarreras('esperando_pago', 1)">⏳ Esperando BNC</button>
+          <button data-flt="en_camino" class="btn btn-azul" onclick="cargarCarreras('en_camino', 1)">🚗 En Camino</button>
+          <button data-flt="agendado" class="btn btn-teal" onclick="cargarCarreras('agendado', 1)">📅 Agendadas</button>
+          <button data-flt="nocturno" class="btn btn-azul" style="background:#312E81;" onclick="cargarCarreras('nocturno', 1)">🌙 Nocturnas</button>
+          <button data-flt="carro" class="btn btn-outline" onclick="cargarCarreras('carro', 1)">🚗 Carro</button>
+          <button data-flt="moto" class="btn btn-outline" onclick="cargarCarreras('moto', 1)">🏍️ Moto</button>
+          <button data-flt="envios" class="btn btn-outline" onclick="cargarCarreras('envios', 1)">📦 Envíos</button>
+          <button data-flt="con_chat" class="btn btn-outline" onclick="cargarCarreras('con_chat', 1)">💬 Con Chat</button>
+          <button data-flt="con_apelacion" class="btn btn-outline" onclick="cargarCarreras('con_apelacion', 1)">⚖️ Con Apelación</button>
+          <button data-flt="entregado" class="btn btn-gris" onclick="cargarCarreras('entregado', 1)">✅ Entregadas</button>
+          <button data-flt="cancelado" class="btn btn-rojo" onclick="cargarCarreras('cancelado', 1)">❌ Canceladas</button>
+        </div>
+
+        <div id="resumen-filtro-carreras" class="audit-summary-bar" style="display:none;"></div>
+
         <div id="lista-carreras" class="grid-cards">
-          <p class="empty-msg">Cargando carreras en tiempo real desde Neon...</p>
+          <p class="empty-msg">Cargando historial maestro desde Neon...</p>
         </div>
         <div id="paginacion-carreras" class="pagination-bar"></div>
       </div>
@@ -992,7 +1170,7 @@
             <p style="font-size:11.5px; color:#64748B; margin-top:2px;">Busca conductores por nombre, cédula, placa, teléfono o correo. Revisa papeles independientes de Moto y Carro antes de aprobar.</p>
           </div>
           <div class="filter-bar">
-            <input id="busqueda-conductores" class="search-input" type="text" placeholder="🔍 Buscar conductor (nombre, CI, placa, tel)..." oninput="filtrarConductoresDebounce()" />
+            <input id="busqueda-conductores" name="filtro_cond_no_autofill" class="search-input" type="search" autocomplete="off" data-lpignore="true" placeholder="🔍 Buscar conductor (nombre, CI, placa, tel)..." oninput="filtrarConductoresDebounce()" />
           </div>
         </div>
         <div class="filter-bar" style="margin-bottom:14px;">
@@ -1110,7 +1288,7 @@
             <p style="font-size:11.5px; color:#64748B; margin-top:2px;">Todos los clientes registrados con dirección de casa, cédula, foto de cédula y selfie en S3 listos para respaldo o denuncia.</p>
           </div>
           <div class="filter-bar">
-            <input id="busqueda-usuarios" class="search-input" type="text" placeholder="🔍 Buscar cliente/usuario (nombre, CI, dirección, tel, correo)..." oninput="filtrarUsuariosDebounce()" />
+            <input id="busqueda-usuarios" name="filtro_usr_no_autofill" class="search-input" type="search" autocomplete="off" data-lpignore="true" placeholder="🔍 Buscar cliente/usuario (nombre, CI, dirección, tel, correo)..." oninput="filtrarUsuariosDebounce()" />
           </div>
         </div>
         <div class="filter-bar" style="margin-bottom:14px;">
@@ -1370,7 +1548,8 @@
       if (permKey === 'SOLO_SUPREMO') return false;
       return Boolean((adminActual.permisos || {})[permKey]);
     }
-    let filtroCarrerasActual = 'activas';
+    let filtroCarrerasActual = 'todas';
+    let mapaDetalle360 = null;
     let pageCarrerasActual = 1;
     let filtroConductoresActual = '';
     let pageConductoresActual = 1;
@@ -1774,6 +1953,103 @@
       }
     }
 
+    function irATabEquipoAdmin() {
+      const btn = document.getElementById('tab-btn-equipo');
+      if (btn) cambiarTab('equipo', btn);
+    }
+
+    function _obtenerFechaVeYmd(offsetDias = 0) {
+      const ahoraUtc = new Date();
+      const veMs = ahoraUtc.getTime() - (4 * 60 * 60 * 1000) + (offsetDias * 86400000);
+      const d = new Date(veMs);
+      const y = d.getUTCFullYear();
+      const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+      const day = String(d.getUTCDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
+    }
+
+    function _construirParamsFiltrosCarreras(filtro, page, extras = {}) {
+      const params = new URLSearchParams();
+      params.set('filtro', filtro || 'todas');
+      const q = (document.getElementById('busqueda-carreras')?.value || '').trim();
+      const fDesde = (document.getElementById('filtro-fecha-desde')?.value || '').trim();
+      const fHasta = (document.getElementById('filtro-fecha-hasta')?.value || '').trim();
+      const hDesde = (document.getElementById('filtro-hora-desde')?.value || '').trim();
+      const hHasta = (document.getElementById('filtro-hora-hasta')?.value || '').trim();
+      const diaSem = (document.getElementById('filtro-dia-semana')?.value || '').trim();
+      const soloChat = Boolean(document.getElementById('filtro-solo-chat')?.checked);
+      if (q) params.set('q', q);
+      if (fDesde) params.set('fecha_desde', fDesde);
+      if (fHasta) params.set('fecha_hasta', fHasta);
+      if (hDesde) params.set('hora_desde', hDesde);
+      if (hHasta) params.set('hora_hasta', hHasta);
+      if (diaSem !== '') params.set('dia_semana', diaSem);
+      if (soloChat) params.set('solo_con_chat', '1');
+      if (page) {
+        params.set('paginated', '1');
+        params.set('page', String(page));
+        params.set('per_page', '18');
+      }
+      Object.entries(extras).forEach(([k, v]) => params.set(k, String(v)));
+      return params;
+    }
+
+    function aplicarRangoFechaRapido(tipo) {
+      const elDesde = document.getElementById('filtro-fecha-desde');
+      const elHasta = document.getElementById('filtro-fecha-hasta');
+      const elHDesde = document.getElementById('filtro-hora-desde');
+      const elHHasta = document.getElementById('filtro-hora-hasta');
+      const elDia = document.getElementById('filtro-dia-semana');
+      if (elDia) elDia.value = '';
+      if (tipo === 'hoy') {
+        const hoy = _obtenerFechaVeYmd(0);
+        elDesde.value = hoy;
+        elHasta.value = hoy;
+        elHDesde.value = '';
+        elHHasta.value = '';
+      } else if (tipo === 'ayer') {
+        const ayer = _obtenerFechaVeYmd(-1);
+        elDesde.value = ayer;
+        elHasta.value = ayer;
+        elHDesde.value = '';
+        elHHasta.value = '';
+      } else if (tipo === '7d') {
+        elDesde.value = _obtenerFechaVeYmd(-6);
+        elHasta.value = _obtenerFechaVeYmd(0);
+        elHDesde.value = '';
+        elHHasta.value = '';
+      } else if (tipo === 'mes') {
+        const hoy = _obtenerFechaVeYmd(0);
+        elDesde.value = hoy.slice(0, 8) + '01';
+        elHasta.value = hoy;
+        elHDesde.value = '';
+        elHHasta.value = '';
+      } else if (tipo === 'nocturno_hoy') {
+        elDesde.value = _obtenerFechaVeYmd(-1);
+        elHasta.value = _obtenerFechaVeYmd(0);
+        elHDesde.value = '18:00';
+        elHHasta.value = '06:00';
+      }
+      cargarCarreras('todas', 1);
+    }
+
+    function limpiarFiltrosCarreras() {
+      const ids = ['busqueda-carreras', 'filtro-fecha-desde', 'filtro-fecha-hasta', 'filtro-hora-desde', 'filtro-hora-hasta', 'filtro-dia-semana'];
+      ids.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
+      });
+      const chk = document.getElementById('filtro-solo-chat');
+      if (chk) chk.checked = false;
+      cargarCarreras('todas', 1);
+    }
+
+    function exportarCarrerasCsv() {
+      const params = _construirParamsFiltrosCarreras(filtroCarrerasActual, null, { export: 'csv' });
+      window.open(`/api/admin/carreras?${params.toString()}`, '_blank');
+      mostrarToast('📥 Descargando reporte CSV (Excel) con el filtro actual...');
+    }
+
     function filtrarCarrerasDebounce() {
       clearTimeout(timerDebounceCarreras);
       timerDebounceCarreras = setTimeout(() => cargarCarreras(filtroCarrerasActual, 1), 280);
@@ -1783,23 +2059,49 @@
       cargarCarreras(filtroCarrerasActual, p);
     }
 
-    async function cargarCarreras(filtro = 'activas', page = 1) {
+    function _marcarBotonFiltroCarreras(filtro) {
+      document.querySelectorAll('#barra-botones-estado-carreras button[data-flt]').forEach(b => {
+        if (b.dataset.flt === filtro) b.classList.add('btn-filtro-activo');
+        else b.classList.remove('btn-filtro-activo');
+      });
+    }
+
+    async function cargarCarreras(filtro = 'todas', page = 1) {
       filtroCarrerasActual = filtro;
       pageCarrerasActual = Math.max(1, Number(page || 1));
+      _marcarBotonFiltroCarreras(filtro);
       const cont = document.getElementById('lista-carreras');
-      const q = (document.getElementById('busqueda-carreras')?.value || '').trim();
+      const resBar = document.getElementById('resumen-filtro-carreras');
       try {
-        const url = `/api/admin/carreras?filtro=${encodeURIComponent(filtro)}&q=${encodeURIComponent(q)}&paginated=1&page=${pageCarrerasActual}&per_page=18`;
-        const res = await fetch(url);
+        const params = _construirParamsFiltrosCarreras(filtro, pageCarrerasActual);
+        const res = await fetch(`/api/admin/carreras?${params.toString()}`);
         const data = await res.json();
         const lista = Array.isArray(data) ? data : (data.items || []);
 
         if (!Array.isArray(data)) {
           renderPaginacion('paginacion-carreras', data, 'irPaginaCarreras');
+          const rf = data.resumen_filtro;
+          if (rf && resBar) {
+            resBar.style.display = 'flex';
+            resBar.innerHTML = `
+              <div class="audit-summary-pills">
+                <span>📊 Resultado del filtro: <strong>${rf.total_carreras}</strong> carreras</span>
+                <span>✅ Entregadas: <strong>${rf.entregadas}</strong></span>
+                <span>🟢 Activas: <strong>${rf.activas}</strong></span>
+                <span>❌ Canceladas: <strong>${rf.canceladas}</strong></span>
+                <span>💬 Mensajes Chat: <strong>${rf.total_mensajes}</strong></span>
+              </div>
+              <div class="audit-summary-pills">
+                <span>💰 Bruto: <strong>${fmtUsd(rf.total_bruto_usd)}</strong></span>
+                <span>🏛️ Jaydi (15%): <strong style="color:var(--verde);">${fmtUsd(rf.total_comision_usd)}</strong></span>
+                <span>🏍️ Choferes: <strong>${fmtUsd(rf.total_neto_chofer_usd)}</strong></span>
+                <span>🎁 Propinas: <strong style="color:var(--teal);">${fmtUsd(rf.total_propinas_usd)}</strong></span>
+              </div>`;
+          }
         }
 
         if (lista.length === 0) {
-          cont.innerHTML = '<p class="empty-msg">No hay carreras en este filtro ahora mismo.</p>';
+          cont.innerHTML = '<p class="empty-msg">No hay carreras que coincidan con estos filtros. Prueba pulsar "✕ Limpiar Filtros" o "📋 Historial Completo".</p>';
           return;
         }
 
@@ -1849,6 +2151,14 @@
                </div>`
             : '';
 
+          const chatPreviewHtml = r.ultimo_mensaje
+            ? `<div class="chat-preview-strip">
+                <strong>💬 Último chat (${r.cantidad_mensajes} msgs • ${escapeHtml(r.ultimo_mensaje.fecha_ve)}):</strong>
+                <span style="color:var(--azul); font-weight:700;">${escapeHtml((r.ultimo_mensaje.remitente || '').toUpperCase())}:</span>
+                ${r.ultimo_mensaje.tipo_mensaje === 'imagen' ? '📷 [Foto enviada]' : escapeHtml(r.ultimo_mensaje.texto)}
+               </div>`
+            : '';
+
           return `
             <div class="ride-card st-${escapeHtml(estSlug)}">
               <div class="ride-top">
@@ -1857,8 +2167,10 @@
                   <div style="display:flex; gap:5px; flex-wrap:wrap; margin-top:4px;">
                     <span class="badge badge-${escapeHtml(estSlug)}">${escapeHtml(r.estado)}</span>
                     ${r.es_nocturno ? '<span class="badge badge-nocturno">🌙 Nocturno GPS</span>' : ''}
+                    ${r.cantidad_apelaciones > 0 ? `<span class="badge badge-cancelado">⚖️ ${r.cantidad_apelaciones} Apelación</span>` : ''}
+                    ${r.coincidio_en_chat ? '<span class="badge badge-approved">💬 Coincidencia en Chat</span>' : ''}
                     ${paxEquipajeHtml}
-                    <span class="badge badge-offline">🕒 ${escapeHtml(r.fecha_ve)} ${esActiva ? `(${r.minutos_activo} min)` : ''}</span>
+                    <span class="badge badge-offline">📆 ${escapeHtml(r.dia_semana || '')} ${escapeHtml(r.fecha_ve)} ${esActiva ? `(${r.minutos_activo} min)` : ''}</span>
                     ${r.fecha_programada ? `<span class="badge badge-agendado">📅 ${escapeHtml(r.fecha_programada)} ${escapeHtml(r.hora_programada)}</span>` : ''}
                   </div>
                 </div>
@@ -1886,7 +2198,7 @@
                        ${r.repartidor_placa ? `<br/>Placa: <strong>${escapeHtml(r.repartidor_placa)}</strong>` : ''}
                        ${r.repartidor_telefono ? `<br/>📱 ${escapeHtml(r.repartidor_telefono)}` : ''}
                        ${r.distancia_conductor_km ? `<br/><span style="color:var(--teal); font-weight:700;">A ${r.distancia_conductor_km} km (~${r.eta_conductor_min || 0} min)</span>` : ''}`
-                    : `<span style="color:#D97706; font-weight:700;">🔎 Esperando que un conductor acepte...</span>`
+                    : `<span style="color:#D97706; font-weight:700;">🔎 Sin conductor asignado</span>`
                   }
                 </div>
               </div>
@@ -1897,6 +2209,7 @@
                 <div style="margin-top:4px; font-size:11px; color:#475569;">
                   Distancia: <strong>${escapeHtml(r.distancia_km)} km</strong>
                   ${r.duracion_min ? ` • ETA: <strong>~${r.duracion_min} min</strong>` : ''}
+                  ${r.fecha_culminacion_ve ? ` • Culminó: <strong>${escapeHtml(r.fecha_culminacion_ve)}</strong>` : ''}
                 </div>
               </div>
 
@@ -1916,12 +2229,13 @@
 
               ${ofertasHtml}
               ${envioHtml}
+              ${chatPreviewHtml}
 
               ${r.razon_cancelacion ? `<div style="font-size:11.5px; color:var(--rojo); background:#FEF2F2; padding:7px 10px; border-radius:8px;"><strong>Motivo cancelación:</strong> ${escapeHtml(r.razon_cancelacion)}</div>` : ''}
               ${r.calificacion_conductor ? `<div style="font-size:11.5px; color:#1E40AF;">⭐ Cliente calificó: <span class="stars">${renderEstrellas(r.calificacion_conductor)}</span> ${r.resena_conductor ? `"${escapeHtml(r.resena_conductor)}"` : ''}</div>` : ''}
 
               <div class="card-actions">
-                <button class="btn btn-azul btn-sm" onclick="verDetalleCarrera360(${r.id})">🔍 Ficha 360° + Chat (${r.cantidad_mensajes || 0})</button>
+                <button class="btn btn-azul btn-sm" onclick="verDetalleCarrera360(${r.id})">🔍 Expediente 360° + Chat (${r.cantidad_mensajes || 0})</button>
                 ${mapsCondUrl ? `<a class="btn btn-teal btn-sm" href="${mapsCondUrl}" target="_blank">📍 GPS Chofer</a>` : ''}
                 ${mapsCliUrl ? `<a class="btn btn-outline btn-sm" href="${mapsCliUrl}" target="_blank">📍 GPS Cliente</a>` : ''}
                 ${esActiva ? `<button class="btn btn-rojo btn-sm" onclick="forzarCancelarCarrera(${r.id})">⚠️ Forzar Cancelación</button>` : ''}
@@ -1930,16 +2244,74 @@
           `;
         }).join('');
       } catch (e) {
-        cont.innerHTML = '<p class="empty-msg">Error consultando carreras en vivo.</p>';
+        cont.innerHTML = '<p class="empty-msg">Error consultando historial maestro de carreras.</p>';
       }
+    }
+
+    function _renderMiniMapaDetalle360(p) {
+      if (mapaDetalle360) {
+        try { mapaDetalle360.remove(); } catch (_) {}
+        mapaDetalle360 = null;
+      }
+      const el = document.getElementById('mapa-detalle-360');
+      if (!el || typeof L === 'undefined') return;
+
+      const pts = [];
+      const hasOrig = p.lat_origen && p.lng_origen;
+      const hasDest = p.lat_destino && p.lng_destino;
+      const hasCond = p.lat_conductor && p.lng_conductor;
+      const hasCli = p.lat_cliente && p.lng_cliente;
+
+      if (!hasOrig && !hasDest && !hasCond && !hasCli) {
+        el.innerHTML = '<p class="empty-msg" style="padding:30px;">Sin coordenadas GPS registradas en esta orden.</p>';
+        return;
+      }
+
+      mapaDetalle360 = L.map('mapa-detalle-360').setView([hasOrig ? p.lat_origen : (hasCond ? p.lat_conductor : 10.3445), hasOrig ? p.lng_origen : (hasCond ? p.lng_conductor : -67.0432)], 13);
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap • Auditoría Jaydi 360°'
+      }).addTo(mapaDetalle360);
+
+      if (hasOrig) {
+        L.circleMarker([p.lat_origen, p.lng_origen], { radius: 8, color: '#047857', fillColor: '#10B981', fillOpacity: 0.95, weight: 2.5 })
+          .bindPopup(`🟢 <strong>Origen:</strong><br/>${escapeHtml(p.origen)}`)
+          .addTo(mapaDetalle360);
+        pts.push([p.lat_origen, p.lng_origen]);
+      }
+      if (hasDest) {
+        L.circleMarker([p.lat_destino, p.lng_destino], { radius: 8, color: '#B91C1C', fillColor: '#EF4444', fillOpacity: 0.95, weight: 2.5 })
+          .bindPopup(`🔴 <strong>Destino:</strong><br/>${escapeHtml(p.destino)}`)
+          .addTo(mapaDetalle360);
+        pts.push([p.lat_destino, p.lng_destino]);
+      }
+      if (hasOrig && hasDest) {
+        L.polyline([[p.lat_origen, p.lng_origen], [p.lat_destino, p.lng_destino]], { color: '#00337C', weight: 3, dashArray: '6,6' }).addTo(mapaDetalle360);
+      }
+      if (hasCond) {
+        L.circleMarker([p.lat_conductor, p.lng_conductor], { radius: 9, color: '#1D4ED8', fillColor: '#3B82F6', fillOpacity: 0.95, weight: 2.5 })
+          .bindPopup(`🚗 <strong>Último GPS Chofer</strong><br/>${escapeHtml(p.ultima_ubicacion_conductor_ve || '')}`)
+          .addTo(mapaDetalle360);
+        pts.push([p.lat_conductor, p.lng_conductor]);
+      }
+      if (hasCli) {
+        L.circleMarker([p.lat_cliente, p.lng_cliente], { radius: 7, color: '#C2410C', fillColor: '#F97316', fillOpacity: 0.95, weight: 2 })
+          .bindPopup(`👤 <strong>Último GPS Cliente</strong><br/>${escapeHtml(p.ultima_ubicacion_cliente_ve || '')}`)
+          .addTo(mapaDetalle360);
+        pts.push([p.lat_cliente, p.lng_cliente]);
+      }
+      if (pts.length >= 2) {
+        mapaDetalle360.fitBounds(pts, { padding: [30, 30] });
+      }
+      setTimeout(() => { if (mapaDetalle360) mapaDetalle360.invalidateSize(); }, 180);
     }
 
     async function verDetalleCarrera360(pedidoId) {
       const modal = document.getElementById('modal-historial');
       const titulo = document.getElementById('modal-titulo');
       const cuerpo = document.getElementById('modal-cuerpo');
-      titulo.textContent = `🔍 Auditoría 360° y Respaldo Legal • Orden #${pedidoId}`;
-      cuerpo.innerHTML = '<p class="empty-msg">Cargando ficha completa desde Neon y AWS S3...</p>';
+      titulo.textContent = `🔍 Expediente Forense 360° • Orden #${pedidoId}`;
+      cuerpo.innerHTML = '<p class="empty-msg">Cargando expediente completo (GPS, KYC S3, BNC, Wallet, Ofertas, Apelaciones y Chat)...</p>';
       modal.classList.add('open');
 
       try {
@@ -1953,31 +2325,41 @@
         const c = data.cliente || {};
         const d = data.conductor || {};
         const msgs = data.mensajes || [];
+        const ofertas = data.ofertas || [];
+        const bncs = data.transacciones_bnc || [];
+        const wallets = data.movimientos_wallet || [];
+        const apels = data.apelaciones || [];
+        const blqs = data.bloqueos || [];
 
         const urlCliGps = (p.lat_cliente && p.lng_cliente) ? `https://www.google.com/maps/search/?api=1&query=${p.lat_cliente},${p.lng_cliente}` : '';
         const urlCondGps = (p.lat_conductor && p.lng_conductor) ? `https://www.google.com/maps/search/?api=1&query=${p.lat_conductor},${p.lng_conductor}` : '';
+        const urlOrig = (p.lat_origen && p.lng_origen) ? `https://www.google.com/maps/search/?api=1&query=${p.lat_origen},${p.lng_origen}` : '';
+        const urlDest = (p.lat_destino && p.lng_destino) ? `https://www.google.com/maps/search/?api=1&query=${p.lat_destino},${p.lng_destino}` : '';
         const urlCasaCli = (c.lat_casa_cliente && c.lng_casa_cliente) ? `https://www.google.com/maps/search/?api=1&query=${c.lat_casa_cliente},${c.lng_casa_cliente}` : '';
+        const urlTrabCli = (c.lat_trabajo_cliente && c.lng_trabajo_cliente) ? `https://www.google.com/maps/search/?api=1&query=${c.lat_trabajo_cliente},${c.lng_trabajo_cliente}` : '';
 
         cuerpo.innerHTML = `
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-            <div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
               <span class="badge badge-${escapeHtml((p.estado || '').replace(/\s+/g, '-'))}">${escapeHtml(p.estado)}</span>
+              <span class="badge badge-activo">${escapeHtml((p.tipo_vehiculo || '').toUpperCase())} • ${escapeHtml(p.tipo_servicio || 'Viajes')}</span>
               ${p.es_nocturno ? '<span class="badge badge-nocturno">🌙 Horario Nocturno</span>' : ''}
-              <span class="badge badge-offline">🕒 ${escapeHtml(p.fecha_ve)}</span>
+              <span class="badge badge-offline">📆 ${escapeHtml(p.dia_semana || '')} ${escapeHtml(p.fecha_ve)}</span>
+              ${p.fecha_culminacion_ve ? `<span class="badge badge-approved">🏁 Fin: ${escapeHtml(p.fecha_culminacion_ve)}</span>` : ''}
             </div>
-            <button class="btn btn-naranja btn-sm" onclick="window.print()">🖨️ Imprimir / Guardar PDF Denuncia</button>
+            <button class="btn btn-naranja btn-sm" onclick="window.print()">🖨️ Imprimir / Guardar PDF Expediente</button>
           </div>
 
           <div class="ficha-grid">
             <div class="trip-item">
-              <strong style="color:var(--azul); display:block; margin-bottom:6px;">👤 Datos Completos del Cliente (KYC S3)</strong>
-              <p style="font-size:12px; line-height:1.5;">
-                <strong>Nombre:</strong> ${escapeHtml(c.nombre)} (#${c.id})<br/>
-                <strong>Cédula:</strong> ${escapeHtml(c.cedula_cliente || 'No registrada')}<br/>
+              <strong style="color:var(--azul); display:block; margin-bottom:6px;">👤 Cliente (Identidad y KYC S3)</strong>
+              <p style="font-size:12px; line-height:1.55;">
+                <strong>Nombre:</strong> ${escapeHtml(c.nombre)} (#${c.id}) ${c.cuenta_suspendida ? '<span class="badge badge-cancelado">SUSPENDIDO</span>' : ''}<br/>
+                <strong>Cédula:</strong> ${escapeHtml(c.cedula_cliente || 'No registrada')} • <strong>Para:</strong> ${escapeHtml(p.pasajero || 'Para mí')}<br/>
                 <strong>Teléfono:</strong> ${escapeHtml(c.telefono || 'N/A')} • <strong>Correo:</strong> ${escapeHtml(c.email)}<br/>
-                <strong>Dirección Casa:</strong> ${escapeHtml(c.direccion_casa_cliente || 'Sin registrar')}
-                ${urlCasaCli ? ` <a href="${urlCasaCli}" target="_blank" style="color:var(--azul); font-weight:700;">[Mapa]</a>` : ''}<br/>
-                ${urlCliGps ? `<strong>Último GPS Cliente:</strong> <a href="${urlCliGps}" target="_blank" style="color:var(--teal); font-weight:700;">${p.lat_cliente}, ${p.lng_cliente}</a>` : ''}
+                <strong>Casa:</strong> ${escapeHtml(c.direccion_casa_cliente || 'Sin registrar')} ${urlCasaCli ? `<a href="${urlCasaCli}" target="_blank" style="color:var(--azul); font-weight:700;">[Mapa]</a>` : ''}<br/>
+                ${c.direccion_trabajo_cliente ? `<strong>Trabajo:</strong> ${escapeHtml(c.direccion_trabajo_cliente)} ${urlTrabCli ? `<a href="${urlTrabCli}" target="_blank" style="color:var(--azul); font-weight:700;">[Mapa]</a>` : ''}<br/>` : ''}
+                ${urlCliGps ? `<strong>Último GPS Cliente:</strong> <a href="${urlCliGps}" target="_blank" style="color:var(--teal); font-weight:700;">${p.lat_cliente}, ${p.lng_cliente}</a> ${p.ultima_ubicacion_cliente_ve ? `(${escapeHtml(p.ultima_ubicacion_cliente_ve)})` : ''}` : ''}
               </p>
               <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;">
                 ${c.cedula_foto_url ? `<img class="kyc-thumb" src="${escapeHtml(c.cedula_foto_url)}" data-url="${escapeHtml(c.cedula_foto_url)}" data-caption="Cédula Cliente ${escapeHtml(c.nombre)}" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" />` : ''}
@@ -1987,43 +2369,95 @@
             </div>
 
             <div class="trip-item">
-              <strong style="color:var(--azul); display:block; margin-bottom:6px;">🚗 Datos del Conductor y Recorrido</strong>
-              <p style="font-size:12px; line-height:1.5;">
+              <strong style="color:var(--azul); display:block; margin-bottom:6px;">🚗 Conductor y Vehículo (KYC S3)</strong>
+              <p style="font-size:12px; line-height:1.55;">
                 <strong>Conductor:</strong> ${escapeHtml(d.nombre)}${d.id ? ` (#${d.id})` : ''}<br/>
                 <strong>Cédula:</strong> ${escapeHtml(d.cedula || 'N/A')} • <strong>Tel:</strong> ${escapeHtml(d.telefono || 'N/A')}<br/>
+                <strong>Correo:</strong> ${escapeHtml(d.email || 'N/A')}<br/>
                 <strong>Vehículo:</strong> ${escapeHtml((p.tipo_vehiculo || '').toUpperCase())} ${d.placa ? `• Placa: <strong>${escapeHtml(d.placa)}</strong>` : ''} ${d.modelo_carro ? `(${escapeHtml(d.modelo_carro)} ${escapeHtml(d.color_carro)})` : ''}<br/>
                 <strong>Pasajeros:</strong> ${p.cantidad_pasajeros || 1} • <strong>Equipaje:</strong> ${p.equipaje_pesado ? `Pesado (+${fmtUsd(p.recargo_equipaje_usd)})` : 'Ligero ($0.00)'}<br/>
-                ${urlCondGps ? `<strong>Último GPS Chofer:</strong> <a href="${urlCondGps}" target="_blank" style="color:var(--teal); font-weight:700;">${p.lat_conductor}, ${p.lng_conductor}</a>` : ''}
+                ${urlCondGps ? `<strong>Último GPS Chofer:</strong> <a href="${urlCondGps}" target="_blank" style="color:var(--teal); font-weight:700;">${p.lat_conductor}, ${p.lng_conductor}</a> ${p.ultima_ubicacion_conductor_ve ? `(${escapeHtml(p.ultima_ubicacion_conductor_ve)})` : ''}` : ''}
               </p>
+              <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;">
+                ${d.foto_rostro_url ? `<img class="kyc-thumb" src="${escapeHtml(d.foto_rostro_url)}" data-url="${escapeHtml(d.foto_rostro_url)}" data-caption="Rostro Chofer ${escapeHtml(d.nombre)}" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" />` : ''}
+                ${d.foto_cedula_url ? `<img class="kyc-thumb" src="${escapeHtml(d.foto_cedula_url)}" data-url="${escapeHtml(d.foto_cedula_url)}" data-caption="Cédula Chofer ${escapeHtml(d.nombre)}" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" />` : ''}
+                ${d.foto_vehiculo_url ? `<img class="kyc-thumb" src="${escapeHtml(d.foto_vehiculo_url)}" data-url="${escapeHtml(d.foto_vehiculo_url)}" data-caption="Vehículo Chofer ${escapeHtml(d.nombre)}" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" />` : ''}
+              </div>
             </div>
           </div>
 
           <div class="trip-item">
-            <strong style="color:var(--azul);">🗺️ Ruta y Finanzas:</strong>
+            <strong style="color:var(--azul);">🗺️ Ruta Exacta, Direcciones y Mapa GPS de la Carrera:</strong>
             <p style="font-size:12px; margin-top:4px; line-height:1.55;">
-              🟢 <strong>Origen:</strong> ${escapeHtml(p.origen)}<br/>
-              🔴 <strong>Destino:</strong> ${escapeHtml(p.destino)} (${escapeHtml(p.distancia_km)} km)<br/>
-              💰 <strong>Total:</strong> ${fmtUsd(p.total_usd)} (${fmtBs(p.monto_ves)} @ BCV ${Number(p.tasa_bcv || 0).toFixed(2)}) • Base km: ${fmtUsd(p.tarifa_base_km_usd)} • Equipaje: ${fmtUsd(p.recargo_equipaje_usd)}<br/>
-              💳 <strong>Pago:</strong> ${escapeHtml(p.metodo_pago)} (${escapeHtml(p.pago_estado)}) ${p.pago_referencia ? `• Ref BNC: <strong>${escapeHtml(p.pago_referencia)}</strong>` : ''}
+              🟢 <strong>Origen:</strong> ${escapeHtml(p.origen)} ${urlOrig ? `<a href="${urlOrig}" target="_blank" style="color:var(--azul); font-weight:700;">[${p.lat_origen}, ${p.lng_origen}]</a>` : ''}<br/>
+              🔴 <strong>Destino:</strong> ${escapeHtml(p.destino)} ${urlDest ? `<a href="${urlDest}" target="_blank" style="color:var(--azul); font-weight:700;">[${p.lat_destino}, ${p.lng_destino}]</a>` : ''}<br/>
+              📏 <strong>Distancia:</strong> ${escapeHtml(p.distancia_km)} km ${p.duracion_min ? `• ⏱️ ETA: ~${p.duracion_min} min` : ''}
+              ${p.fecha_programada ? ` • 📅 Programada: <strong>${escapeHtml(p.fecha_programada)} ${escapeHtml(p.hora_programada)}</strong>` : ''}
             </p>
-            ${p.razon_cancelacion ? `<p style="font-size:12px; color:var(--rojo); margin-top:4px;"><strong>Motivo cancelación:</strong> ${escapeHtml(p.razon_cancelacion)}</p>` : ''}
+            <div id="mapa-detalle-360"></div>
           </div>
+
+          <div class="trip-item">
+            <strong style="color:var(--azul);">💰 Finanzas, Pago BNC y Libro Contable:</strong>
+            <p style="font-size:12px; margin-top:4px; line-height:1.6;">
+              <strong>Total Carrera:</strong> ${fmtUsd(p.total_usd)} (${fmtBs(p.monto_ves)} @ BCV ${Number(p.tasa_bcv || 0).toFixed(2)}) •
+              <strong>Comisión Jaydi:</strong> ${fmtUsd(p.comision_usd)} •
+              <strong>Neto Chofer:</strong> ${fmtUsd(p.neto_conductor_usd)} •
+              <strong>Propina:</strong> ${fmtUsd(p.propina_usd)}<br/>
+              <strong>Base km:</strong> ${fmtUsd(p.tarifa_base_km_usd)} • <strong>Tabulador:</strong> ${fmtUsd(p.tarifa_tabulador_usd)} ${p.es_oferta_cliente ? '<span class="badge badge-approved">Oferta Cliente</span>' : ''} • <strong>Equipaje:</strong> ${fmtUsd(p.recargo_equipaje_usd)}<br/>
+              <strong>Método:</strong> ${escapeHtml(p.metodo_pago)} (${escapeHtml(p.pago_estado)}) ${p.pago_referencia ? `• Ref BNC: <strong>${escapeHtml(p.pago_referencia)}</strong>` : ''} ${p.telefono_pagador ? `• Tel Pagador: ${escapeHtml(p.telefono_pagador)}` : ''}
+            </p>
+            ${bncs.length > 0 ? `<div style="margin-top:6px; font-size:11.5px; background:#EFF6FF; padding:8px 10px; border-radius:8px;"><strong>💳 Conciliación BNC (${bncs.length}):</strong>${bncs.map(b => `<div>• Ref <strong>${escapeHtml(b.referencia)}</strong> (${escapeHtml(b.ambiente)} / ${escapeHtml(b.tipo_operacion)}) — ${fmtBs(b.monto)} • Emisor: ${escapeHtml(b.telefono_emisor)} (${escapeHtml(b.banco_emisor)}) • ${escapeHtml(b.procesado_en_ve)}</div>`).join('')}</div>` : ''}
+            ${wallets.length > 0 ? `<div style="margin-top:6px; font-size:11.5px; background:#F0FDF4; padding:8px 10px; border-radius:8px;"><strong>📒 Asientos Contables Wallet (${wallets.length}):</strong>${wallets.map(w => `<div>• [${escapeHtml(w.fecha_ve)}] <strong>${escapeHtml(w.tipo)}</strong> (${escapeHtml(w.rol_cuenta)}) • Bruto ${fmtUsd(w.monto_bruto_usd)} / Com ${fmtUsd(w.comision_usd)} / Neto <strong>${fmtUsd(w.monto_neto_usd)}</strong> • Recibo: ${escapeHtml(w.numero_recibo)}</div>`).join('')}</div>` : ''}
+          </div>
+
+          ${p.es_envio ? `
+          <div class="trip-item">
+            <strong style="color:var(--azul);">📦 Paquete de Envío (AWS S3):</strong>
+            <div style="display:flex; gap:10px; align-items:center; margin-top:6px; flex-wrap:wrap;">
+              ${p.foto_paquete_url ? `<img class="envio-thumb" src="${escapeHtml(p.foto_paquete_url)}" data-url="${escapeHtml(p.foto_paquete_url)}" data-caption="Paquete Orden #${pedidoId}" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" />` : ''}
+              <div style="font-size:12px;">
+                <strong>Objeto declarado:</strong> ${escapeHtml(p.objeto_descripcion || 'Sin descripción')}<br/>
+                <strong>Verificado por conductor:</strong> ${p.paquete_verificado_conductor ? `✅ SÍ (${escapeHtml(p.paquete_verificado_at)})` : '⏳ Pendiente'}
+              </div>
+            </div>
+          </div>` : ''}
+
+          ${ofertas.length > 0 ? `
+          <div class="trip-item">
+            <strong style="color:var(--azul);">🤝 Historial de Negociación / Contraofertas (${ofertas.length}):</strong>
+            <div style="font-size:11.5px; margin-top:5px;">
+              ${ofertas.map(o => `<div style="padding:4px 0; border-bottom:1px dashed #E2E8F0;">• [${escapeHtml(o.created_at_ve)}] <strong>${escapeHtml(o.conductor_nombre)}</strong> propuso <strong>${fmtUsd(o.monto_ofertado_usd)}</strong> (Tab: ${fmtUsd(o.monto_tabulador_usd)}) → Estado: <strong>${escapeHtml(o.estado)}</strong> ${o.resuelto_at_ve ? `(resuelto ${escapeHtml(o.resuelto_at_ve)})` : ''}</div>`).join('')}
+            </div>
+          </div>` : ''}
+
+          ${(apels.length > 0 || blqs.length > 0 || p.razon_cancelacion || p.calificacion_conductor || p.calificacion_cliente) ? `
+          <div class="trip-item">
+            <strong style="color:var(--azul);">⚖️ Incidencias, Apelaciones, Bloqueos y Reseñas:</strong>
+            ${p.razon_cancelacion ? `<p style="font-size:12px; color:var(--rojo); margin-top:5px;"><strong>❌ Motivo cancelación:</strong> ${escapeHtml(p.razon_cancelacion)}</p>` : ''}
+            ${p.calificacion_conductor ? `<p style="font-size:12px; margin-top:4px;">⭐ <strong>Cliente calificó al chofer:</strong> ${renderEstrellas(p.calificacion_conductor)} ${p.resena_conductor ? `"${escapeHtml(p.resena_conductor)}"` : ''}</p>` : ''}
+            ${p.calificacion_cliente ? `<p style="font-size:12px; margin-top:4px;">⭐ <strong>Chofer calificó al cliente:</strong> ${renderEstrellas(p.calificacion_cliente)} ${p.resena_cliente ? `"${escapeHtml(p.resena_cliente)}"` : ''}</p>` : ''}
+            ${apels.map(a => `<div style="margin-top:6px; font-size:11.5px; background:#FEF2F2; padding:8px 10px; border-radius:8px;"><strong>⚖️ Apelación #${a.id} (${escapeHtml(a.rol_iniciador)} • ${escapeHtml(a.estado)}):</strong> "${escapeHtml(a.motivo)}" • Reembolso: ${fmtUsd(a.monto_reembolso_usd)} • Desc. chofer: ${fmtUsd(a.monto_descontado_conductor_usd)} ${a.nota_admin ? `<br/>Nota admin: ${escapeHtml(a.nota_admin)}` : ''} ${a.referencia_reembolso ? `• Ref: ${escapeHtml(a.referencia_reembolso)}` : ''}</div>`).join('')}
+            ${blqs.map(b => `<div style="margin-top:6px; font-size:11.5px; background:#FFF7ED; padding:7px 10px; border-radius:8px;"><strong>🚫 Bloqueo #${b.id} (${escapeHtml(b.fecha_ve)}):</strong> ${escapeHtml(b.bloqueador)} bloqueó a ${escapeHtml(b.bloqueado)} — "${escapeHtml(b.motivo)}"</div>`).join('')}
+          </div>` : ''}
 
           <div class="trip-item">
             <strong style="color:var(--azul);">💬 Historial Completo de Chat (${msgs.length} mensajes):</strong>
             ${msgs.length > 0
-              ? `<div class="chat-box" style="max-height:320px;">
+              ? `<div class="chat-box" style="max-height:360px;">
                   ${msgs.map(m => `
                     <div class="chat-msg ${escapeHtml(m.remitente)}">
-                      <strong>[${escapeHtml(m.hora)}] ${escapeHtml((m.remitente || '').toUpperCase())}:</strong> ${escapeHtml(m.texto)}
-                      ${m.imagen_url ? `<div style="margin-top:5px;"><img src="${escapeHtml(m.imagen_url)}" data-url="${escapeHtml(m.imagen_url)}" data-caption="Foto chat Orden #${pedidoId}" style="max-width:180px; max-height:140px; border-radius:8px; cursor:zoom-in;" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" /></div>` : ''}
+                      <strong>[${escapeHtml(m.fecha_ve || m.hora)}] ${escapeHtml((m.remitente || '').toUpperCase())}:</strong> ${escapeHtml(m.texto)}
+                      ${m.imagen_url ? `<div style="margin-top:5px;"><img src="${escapeHtml(m.imagen_url)}" data-url="${escapeHtml(m.imagen_url)}" data-caption="Foto chat Orden #${pedidoId}" style="max-width:200px; max-height:150px; border-radius:8px; cursor:zoom-in;" onclick="abrirFotoZoom(this.dataset.url, this.dataset.caption)" /></div>` : ''}
                     </div>`).join('')}
                  </div>`
-              : '<p class="empty-msg" style="padding:14px;">Sin mensajes de chat registrados.</p>'
+              : '<p class="empty-msg" style="padding:14px;">Sin mensajes de chat registrados en esta carrera.</p>'
             }
           </div>`;
+
+        _renderMiniMapaDetalle360(p);
       } catch (e) {
-        cuerpo.innerHTML = '<p class="empty-msg">Error cargando ficha 360°.</p>';
+        cuerpo.innerHTML = '<p class="empty-msg">Error cargando expediente forense 360°.</p>';
       }
     }
 
@@ -2992,6 +3426,10 @@
     }
 
     function cerrarModalHistorial() {
+      if (mapaDetalle360) {
+        try { mapaDetalle360.remove(); } catch (_) {}
+        mapaDetalle360 = null;
+      }
       document.getElementById('modal-historial').classList.remove('open');
     }
 
@@ -3293,9 +3731,20 @@
         if (adminActual.es_supremo) {
           pill.classList.add('supremo');
           pill.textContent = `👑 Admin Supremo • ${adminActual.email}`;
+          const btnEqHdr = document.getElementById('btn-equipo-header');
+          if (btnEqHdr) btnEqHdr.classList.remove('hidden-perm');
         } else {
           pill.textContent = `🛡️ ${adminActual.nombre} (${adminActual.email})`;
         }
+
+        // Evitar que el autocompletado del navegador meta el correo del admin en los buscadores
+        const emailLower = (adminActual.email || '').trim().toLowerCase();
+        ['busqueda-carreras', 'busqueda-gps', 'busqueda-conductores', 'busqueda-usuarios'].forEach(id => {
+          const el = document.getElementById(id);
+          if (el && el.value && el.value.trim().toLowerCase() === emailLower) {
+            el.value = '';
+          }
+        });
 
         if (tienePermiso('mantenimiento')) {
           document.getElementById('btn-sync-bd').classList.remove('hidden-perm');
